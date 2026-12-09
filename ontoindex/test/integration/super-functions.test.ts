@@ -1,7 +1,7 @@
 /**
  * Integration tests for gn_* super-functions (Phase 1 W1d + Phase 3 W3d + Phase 4 W4d).
  *
- * Runs against the OntoIndex self-index (repoId "OntoIndex") using the real
+ * Runs against the current checkout's OntoIndex self-index using the real
  * LadybugDB on disk.  Results are asserted on shape and basic invariants —
  * not on exact symbol counts, because the index content depends on when the
  * last `ontoindex analyze` was run.
@@ -41,8 +41,8 @@ import { gnProposeLocation } from '../../src/mcp/super/propose-location.js';
 // Repo under test — the OntoIndex monorepo self-index.
 // ---------------------------------------------------------------------------
 
-const REPO_ID = 'OntoIndex';
 const CHECKOUT_ROOT = fileURLToPath(new URL('../../../', import.meta.url));
+let REPO_ID = CHECKOUT_ROOT;
 const LBUG_PATH = path.join(CHECKOUT_ROOT, '.ontoindex/lbug');
 const SLOW_SUPER_FUNCTION_TIMEOUT_MS = 60_000;
 const SLOW_PROPOSE_LOCATION_TIMEOUT_MS = 90_000;
@@ -61,7 +61,7 @@ let fixtureMetadata: Awaited<ReturnType<typeof readActiveGenerationMeta>> | unde
 beforeAll(async () => {
   if (!HAS_SELF_INDEX) return;
   const repos = await listRegisteredRepos();
-  const selection = resolveRegistryEntry(repos, REPO_ID);
+  const selection = resolveRegistryEntry(repos, CHECKOUT_ROOT);
   if (selection.status !== 'ok') throw new Error('Self-index repository must resolve uniquely');
   expect(realpathSync(selection.entry.path)).toBe(realpathSync(CHECKOUT_ROOT));
   expect(realpathSync(selection.entry.storagePath)).toBe(
@@ -79,6 +79,7 @@ beforeAll(async () => {
   committedGeneration = selected.activeGeneration?.generationId ?? selected.meta.lastCommit;
   fixtureMetadata = selected;
   committedRepoId = registryRepoIds(repos).get(selection.entry)!;
+  REPO_ID = committedRepoId;
   await initLbug(REPO_ID, LBUG_PATH);
 }, 30_000);
 

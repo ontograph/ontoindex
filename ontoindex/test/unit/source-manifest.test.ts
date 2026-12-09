@@ -152,6 +152,30 @@ describe('source manifest', () => {
     expect(changedPolicy.scopeDigest).not.toBe(full.scopeDigest);
   });
 
+  it('indexes only explicit bin source files and binds the opt-in to freshness identity', async () => {
+    const repo = await makeRepo();
+    await fs.mkdir(path.join(repo, 'bin', 'private'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'bin', 'my-script.py'), 'print(1)\n');
+    await fs.writeFile(path.join(repo, 'bin', 'other.py'), 'print(2)\n');
+    await fs.writeFile(path.join(repo, 'bin', 'private', 'credentials.py'), 'secret = 1\n');
+    await fs.writeFile(path.join(repo, 'bin', '.env'), 'TOKEN=secret\n');
+    await fs.writeFile(path.join(repo, '.gitignore'), 'bin/\n');
+    await fs.writeFile(path.join(repo, '.ontoindexignore'), '!bin/\n!bin/my-script.py\n');
+
+    const oneFile = await computeSourceManifest(repo);
+    expect(oneFile.sourceEntryCount).toBe(1);
+
+    await fs.writeFile(
+      path.join(repo, '.ontoindexignore'),
+      '!bin/\n!bin/my-script.py\n!bin/other.py\n',
+    );
+    const twoFiles = await computeSourceManifest(repo);
+    expect(twoFiles.sourceEntryCount).toBe(2);
+    expect(twoFiles.sourceDigest).not.toBe(oneFile.sourceDigest);
+    expect(twoFiles.ignorePolicyDigest).not.toBe(oneFile.ignorePolicyDigest);
+    expect(twoFiles.scopeDigest).not.toBe(oneFile.scopeDigest);
+  });
+
   it('is deterministic across checkout paths and distinguishes coverage from source identity', async () => {
     const left = await makeRepo();
     const right = await makeRepo();

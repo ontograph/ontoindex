@@ -8,6 +8,7 @@ import {
   shouldIgnorePath,
   isHardcodedIgnoredDirectory,
   loadIgnoreRules,
+  loadIncludedBinSourcePaths,
   createIgnoreFilter,
   explainPathScope,
 } from '../../src/config/ignore-service.js';
@@ -690,6 +691,61 @@ describe('explainPathScope', () => {
 
     expect(result.included).toBe(false);
     expect(result.reason).toBe('missing');
+  });
+});
+
+describe('repository-root bin source opt-in', () => {
+  let repo: string;
+
+  beforeEach(async () => {
+    repo = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-bin-scope-test-'));
+    await fs.mkdir(path.join(repo, 'bin'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'bin', 'entry.py'), 'print(1)\n');
+    await fs.writeFile(path.join(repo, 'bin', 'other.py'), 'print(2)\n');
+    await fs.writeFile(path.join(repo, 'bin', '.env'), 'TOKEN=secret\n');
+    await fs.writeFile(path.join(repo, 'bin', 'secret.key'), 'secret\n');
+    await fs.writeFile(path.join(repo, '.gitignore'), 'bin/\n');
+  });
+
+  afterEach(async () => {
+    await fs.rm(repo, { recursive: true, force: true });
+  });
+
+  it('only includes exact source paths when the directory traversal rule is present', async () => {
+    await fs.writeFile(
+      path.join(repo, '.ontoindexignore'),
+      '!bin/\n!bin/entry.py\n!bin/*.py\n!bin/.env\n!bin/secret.key\n',
+    );
+
+    const included = await loadIncludedBinSourcePaths(repo);
+    expect([...included]).toEqual(['bin/entry.py']);
+    expect(await explainPathScope(repo, 'bin/entry.py')).toMatchObject({
+      included: true,
+      reason: 'included-extension',
+    });
+    expect(await explainPathScope(repo, 'bin/other.py')).toMatchObject({
+      included: false,
+      reason: 'builtin-ignore',
+      matchedPattern: 'bin',
+    });
+    expect(await explainPathScope(repo, 'bin/.env')).toMatchObject({
+      included: false,
+      reason: 'builtin-ignore',
+    });
+    expect(await explainPathScope(repo, 'bin/secret.key')).toMatchObject({
+      included: false,
+      reason: 'builtin-ignore',
+    });
+  });
+
+  it('keeps bin excluded when only a wildcard file rule is present', async () => {
+    await fs.writeFile(path.join(repo, '.ontoindexignore'), '!bin/\n!bin/*.py\n');
+
+    expect(await loadIncludedBinSourcePaths(repo)).toEqual(new Set());
+    expect(await explainPathScope(repo, 'bin/entry.py')).toMatchObject({
+      included: false,
+      reason: 'builtin-ignore',
+    });
   });
 });
 

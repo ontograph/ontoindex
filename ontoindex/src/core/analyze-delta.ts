@@ -11,7 +11,11 @@ import { performance } from 'node:perf_hooks';
 import { globStream } from 'glob';
 import { ANALYSIS_MANIFEST_PATTERNS } from '../analysis-packs/catalog.js';
 import { execFileText } from './process/exec-file.js';
-import { createIgnoreFilter, loadIgnoreRules, shouldIgnorePath } from '../config/ignore-service.js';
+import {
+  createIgnoreFilter,
+  loadIgnorePolicy,
+  shouldIgnorePath,
+} from '../config/ignore-service.js';
 import { getCurrentCommit } from '../storage/git.js';
 import { getStoragePaths, loadMeta, readActiveGenerationMeta } from '../storage/repo-manager.js';
 import { workspaceParserIdentity } from './tree-sitter/parser-identity.js';
@@ -450,10 +454,29 @@ async function untrackedIgnoreControls(
   return paths;
 }
 
+async function untrackedIncludedBinSources(
+  repoPath: string,
+  entries: readonly TrackedIndexEntry[],
+  includedPaths: ReadonlySet<string>,
+): Promise<string[]> {
+  const tracked = new Set(entries.map((entry) => entry.path));
+  const paths: string[] = [];
+  for (const filePath of includedPaths) {
+    if (tracked.has(filePath)) continue;
+    try {
+      const stat = await fs.lstat(path.join(repoPath, filePath));
+      if (stat.isFile()) paths.push(filePath);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+  return paths;
+}
+
 export async function workingTreeMatchesHead(
   repoPath: string,
 ): Promise<{ clean: boolean; changedPathCount: number; changedPaths: string[] }> {
-  const ignoreRules = await loadIgnoreRules(repoPath);
+  const { ignoreRules, includedBinSourcePaths } = await loadIgnorePolicy(repoPath);
   const statusOutput = await execFileText(
     'git',
     ['status', '--porcelain=v1', '--untracked-files=all'],
@@ -465,7 +488,8 @@ export async function workingTreeMatchesHead(
       if (
         filePath &&
         (isConsumedIgnoreControl(filePath) ||
-          (!shouldIgnorePath(filePath) && !ignoreRules?.ignores(filePath)))
+          (!shouldIgnorePath(filePath, { includedBinSourcePaths }) &&
+            !ignoreRules?.ignores(filePath)))
       ) {
         changedPaths.add(filePath);
       }
@@ -475,13 +499,20 @@ export async function workingTreeMatchesHead(
   for (const { path: filePath } of await hiddenIndexPaths(repoPath, entries)) {
     if (
       isConsumedIgnoreControl(filePath) ||
-      (!shouldIgnorePath(filePath) && !ignoreRules?.ignores(filePath))
+      (!shouldIgnorePath(filePath, { includedBinSourcePaths }) && !ignoreRules?.ignores(filePath))
     ) {
       changedPaths.add(filePath);
     }
   }
   for (const filePath of await untrackedIgnoreControls(repoPath, entries)) {
     changedPaths.add(filePath);
+  }
+  for (const filePath of await untrackedIncludedBinSources(
+    repoPath,
+    entries,
+    includedBinSourcePaths,
+  )) {
+    if (!ignoreRules?.ignores(filePath)) changedPaths.add(filePath);
   }
   return {
     clean: changedPaths.size === 0,
@@ -570,9 +601,12 @@ export async function planDirtyOverlay(repoPath: string): Promise<DirtyOverlayPl
   const includePaths = new Set<string>();
   const tombstones = new Set<string>();
   const skipped = new Set<string>();
-  const ignoreRules = await loadIgnoreRules(repoPath);
+  const { ignoreRules, includedBinSourcePaths } = await loadIgnorePolicy(repoPath);
   const isIgnored = (filePath: string): boolean =>
-    shouldIgnorePath(filePath) || (ignoreRules?.ignores(filePath) ?? false);
+    shouldIgnorePath(filePath, { includedBinSourcePaths }) ||
+    (ignoreRules?.ignores(filePath) ?? false);
+  const isEligibleSource = (filePath: string): boolean =>
+    isSourceFilePath(filePath) || includedBinSourcePaths.has(filePath);
 
   const statusOutput = await execFileText(
     'git',
@@ -585,9 +619,9 @@ export async function planDirtyOverlay(repoPath: string): Promise<DirtyOverlayPl
     if (!oldPath) continue;
 
     if (paths.length > 1) {
-      if (!isSourceFilePath(oldPath) || isIgnored(oldPath)) skipped.add(oldPath);
+      if (!isEligibleSource(oldPath) || isIgnored(oldPath)) skipped.add(oldPath);
       else tombstones.add(oldPath);
-      if (newPath && isSourceFilePath(newPath) && !isIgnored(newPath)) {
+      if (newPath && isEligibleSource(newPath) && !isIgnored(newPath)) {
         includePaths.add(newPath);
       } else if (newPath) {
         skipped.add(newPath);
@@ -595,7 +629,7 @@ export async function planDirtyOverlay(repoPath: string): Promise<DirtyOverlayPl
       continue;
     }
 
-    if (!isSourceFilePath(oldPath) || isIgnored(oldPath)) {
+    if (!isEligibleSource(oldPath) || isIgnored(oldPath)) {
       skipped.add(oldPath);
     } else if (status.includes('D')) {
       tombstones.add(oldPath);
@@ -613,10 +647,17 @@ export async function planDirtyOverlay(repoPath: string): Promise<DirtyOverlayPl
   }
 
   const entries = await readIndexEntries(repoPath);
+  for (const filePath of await untrackedIncludedBinSources(
+    repoPath,
+    entries,
+    includedBinSourcePaths,
+  )) {
+    if (!isIgnored(filePath)) includePaths.add(filePath);
+  }
   const hidden = await hiddenIndexPaths(repoPath, entries);
   const hiddenPaths = hidden.map((entry) => entry.path);
   for (const { path: filePath, present } of hidden) {
-    if (isSourceFilePath(filePath) && !isIgnored(filePath)) {
+    if (isEligibleSource(filePath) && !isIgnored(filePath)) {
       if (present) includePaths.add(filePath);
       else tombstones.add(filePath);
     }
@@ -1410,21 +1451,17 @@ export async function captureWorkspaceInputs(
       check();
       const captured = new Set(capturedPaths);
       const tombstoneRoot = await openCaptureRoot(captureRoot);
-      let ignore: Awaited<ReturnType<typeof loadIgnoreRules>>;
+      let ignore: Awaited<ReturnType<typeof loadIgnorePolicy>>['ignoreRules'];
+      let includedBinSourcePaths: ReadonlySet<string>;
       try {
-        ignore = await loadIgnoreRules(captureRoot, {
-          readFile: async (relativePath, maxBytes) =>
-            (
-              await readCaptureInput(
-                captureRoot,
-                tombstoneRoot,
-                relativePath,
-                false,
-                check,
-                maxBytes,
-              )
-            ).content,
+        const readCapturedIgnore = async (relativePath: string, maxBytes?: number) =>
+          (await readCaptureInput(captureRoot, tombstoneRoot, relativePath, false, check, maxBytes))
+            .content;
+        const ignorePolicy = await loadIgnorePolicy(captureRoot, {
+          readFile: readCapturedIgnore,
         });
+        ignore = ignorePolicy.ignoreRules;
+        includedBinSourcePaths = ignorePolicy.includedBinSourcePaths;
       } finally {
         tombstoneRoot.close();
       }
@@ -1434,8 +1471,8 @@ export async function captureWorkspaceInputs(
           (file) =>
             file &&
             !captured.has(file) &&
-            isSourceFilePath(file) &&
-            !shouldIgnorePath(file) &&
+            (isSourceFilePath(file) || includedBinSourcePaths.has(file)) &&
+            !shouldIgnorePath(file, { includedBinSourcePaths }) &&
             !ignore?.ignores(file),
         )
         .sort();

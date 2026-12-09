@@ -442,6 +442,18 @@ echo "vendor/" >> .ontoindexignore
 echo "dist/" >> .ontoindexignore
 ```
 
+`bin/` is ignored by default. To index one source file from the repository-root
+`bin/` directory, add an exact opt-in to `.ontoindexignore`:
+
+```gitignore
+!bin/
+!bin/my-script.py
+```
+
+The first rule lets the scanner enter `bin/`; only exact source-file entries
+are included. Wildcards, data files, and other built-in ignored directories
+remain excluded.
+
 ## Privacy
 
 - All processing happens locally on your machine

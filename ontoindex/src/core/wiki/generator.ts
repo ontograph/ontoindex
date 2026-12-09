@@ -58,7 +58,7 @@ import {
 import { pageKey, getCachedPage, setCachedPage, evictStaleCache } from './wiki-cache.js';
 import { processMarkdownForLiveDiagrams } from './live-mermaid.js';
 
-import { shouldIgnorePath } from '../../config/ignore-service.js';
+import { loadIncludedBinSourcePaths, shouldIgnorePath } from '../../config/ignore-service.js';
 
 const WIKI_GIT_TIMEOUT_MS = 5_000;
 const WIKI_GIT_MAX_BUFFER = 1024 * 1024;
@@ -302,9 +302,10 @@ export class WikiGenerator {
     this.onProgress('gather', 5, 'Querying graph for file structure...');
     const filesWithExports = await getFilesWithExports();
     const allFiles = await getAllFiles();
+    const includedBinSourcePaths = await loadIncludedBinSourcePaths(this.repoPath);
 
     // Filter to source files only
-    const sourceFiles = allFiles.filter((f) => !shouldIgnorePath(f));
+    const sourceFiles = allFiles.filter((f) => !shouldIgnorePath(f, { includedBinSourcePaths }));
     if (sourceFiles.length === 0) {
       throw new Error('No source files found in the knowledge graph. Nothing to document.');
     }
@@ -795,6 +796,7 @@ export class WikiGenerator {
     // Determine affected modules
     const affectedModules = new Set<string>();
     const newFiles: string[] = [];
+    const includedBinSourcePaths = await loadIncludedBinSourcePaths(this.repoPath);
 
     for (const fp of changedFiles) {
       let found = false;
@@ -805,7 +807,7 @@ export class WikiGenerator {
           break;
         }
       }
-      if (!found && !shouldIgnorePath(fp)) {
+      if (!found && !shouldIgnorePath(fp, { includedBinSourcePaths })) {
         newFiles.push(fp);
       }
     }

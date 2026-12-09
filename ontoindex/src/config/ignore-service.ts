@@ -317,6 +317,11 @@ const INDEXABLE_EXTENSIONS = new Set([
   '.gql',
 ]);
 
+const NON_SOURCE_INDEXABLE_EXTENSIONS = new Set(['.md', '.markdown', '.mdx', '.ipynb']);
+const SOURCE_FILE_EXTENSIONS = new Set(
+  [...INDEXABLE_EXTENSIONS].filter((extension) => !NON_SOURCE_INDEXABLE_EXTENSIONS.has(extension)),
+);
+
 const includeThirdPartyGeneratedCode = (): boolean =>
   process.env.ONTOINDEX_INCLUDE_THIRD_PARTY === '1';
 
@@ -378,25 +383,31 @@ const IGNORED_FILES = new Set([
   '.env.example',
 ]);
 
-// NOTE: Negation patterns in .ontoindexignore (e.g. `!vendor/`) cannot override
-// entries in DEFAULT_IGNORE_LIST — this is intentional. The hardcoded list protects
-// against indexing directories that are almost never source code (node_modules, .git, etc.).
-// Users who need to include such directories should remove them from the hardcoded list.
-export const shouldIgnorePath = (filePath: string): boolean => {
+export interface BuiltinIgnoreOptions {
+  /** Exact source files opted into the otherwise ignored repository-root `bin/` directory. */
+  includedBinSourcePaths?: ReadonlySet<string>;
+}
+
+export const shouldIgnorePath = (filePath: string, options?: BuiltinIgnoreOptions): boolean => {
   const normalizedPath = filePath.replace(/\\/g, '/');
-  return explainBuiltinPathScope(normalizedPath).ignored;
+  return explainBuiltinPathScope(
+    normalizedPath,
+    options?.includedBinSourcePaths?.has(normalizedPath) ?? false,
+  ).ignored;
 };
 
 const explainBuiltinPathScope = (
   normalizedPath: string,
+  includeRootBinFile = false,
 ): { ignored: boolean; reason?: FileScopeReason; matchedPattern?: string; source?: 'builtin' } => {
   const parts = normalizedPath.split('/');
   const fileName = parts[parts.length - 1] ?? '';
   const fileNameLower = fileName.toLowerCase();
 
   // Check if any path segment is in ignore list
-  for (const part of parts) {
+  for (const [index, part] of parts.entries()) {
     if (shouldIgnoreDirectoryName(part)) {
+      if (includeRootBinFile && index === 0 && part === 'bin') continue;
       return { ignored: true, reason: 'builtin-ignore', matchedPattern: part, source: 'builtin' };
     }
   }
@@ -506,8 +517,21 @@ export const loadIgnoreRules = async (
   repoPath: string,
   options?: IgnoreOptions,
 ): Promise<Ignore | null> => {
+  return (await loadIgnorePolicy(repoPath, options)).ignoreRules;
+};
+
+export interface LoadedIgnorePolicy {
+  ignoreRules: Ignore | null;
+  includedBinSourcePaths: ReadonlySet<string>;
+}
+
+export const loadIgnorePolicy = async (
+  repoPath: string,
+  options?: IgnoreOptions,
+): Promise<LoadedIgnorePolicy> => {
   const ig = ignore();
   let hasRules = false;
+  let includedBinSourcePaths: ReadonlySet<string> = new Set();
 
   // Allow users to bypass .gitignore parsing (e.g. when .gitignore accidentally excludes source files)
   const skipGitignore = options?.noGitignore ?? !!process.env.ONTOINDEX_NO_GITIGNORE;
@@ -519,6 +543,9 @@ export const loadIgnoreRules = async (
         ? (await options.readFile(filename)).toString('utf8')
         : await readIgnoreFile(nodePath.join(repoPath, filename));
       ig.add(content);
+      if (filename === '.ontoindexignore') {
+        includedBinSourcePaths = parseIncludedBinSourcePaths(content);
+      }
       hasRules = true;
     } catch (err: unknown) {
       const code = (err as NodeJS.ErrnoException).code;
@@ -529,7 +556,55 @@ export const loadIgnoreRules = async (
     }
   }
 
-  return hasRules ? ig : null;
+  return { ignoreRules: hasRules ? ig : null, includedBinSourcePaths };
+};
+
+/**
+ * Read exact source-file opt-ins from `.ontoindexignore` for the otherwise ignored
+ * repository-root `bin/` directory. The explicit `!bin/` rule enables traversal;
+ * only exact `!bin/path/to/source.py` rules opt files in. Patterns, data files, and
+ * paths hidden by other built-in rules do not become exceptions.
+ */
+export const loadIncludedBinSourcePaths = async (
+  repoPath: string,
+  options?: IgnoreOptions,
+): Promise<ReadonlySet<string>> => {
+  try {
+    const content = options?.readFile
+      ? (await options.readFile('.ontoindexignore')).toString('utf8')
+      : await readIgnoreFile(nodePath.join(repoPath, '.ontoindexignore'));
+    return parseIncludedBinSourcePaths(content);
+  } catch (err: unknown) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === 'ENOENT') return new Set();
+    if (options?.readFile) throw err;
+    console.warn(`  Warning: could not read .ontoindexignore: ${(err as Error).message}`);
+    return new Set();
+  }
+};
+
+const parseIncludedBinSourcePaths = (content: string): ReadonlySet<string> => {
+  const lines = content.split(/\r?\n/).map((line) => line.trim());
+  if (!lines.includes('!bin/')) return new Set();
+
+  const included = new Set<string>();
+  for (const line of lines) {
+    if (!line.startsWith('!bin/') || line === '!bin/') continue;
+    const relativePath = line.slice(1);
+    const sourcePath = relativePath.slice('bin/'.length);
+    if (
+      relativePath.includes('\\') ||
+      nodePath.posix.normalize(relativePath) !== relativePath ||
+      sourcePath.split('/').some((part) => !part || part === '.' || part === '..') ||
+      /[*?\[\]#]/.test(relativePath) ||
+      !SOURCE_FILE_EXTENSIONS.has(extensionOf(sourcePath)) ||
+      explainBuiltinPathScope(sourcePath).ignored
+    ) {
+      continue;
+    }
+    included.add(relativePath);
+  }
+  return included;
 };
 
 const loadNamedIgnoreRules = async (
@@ -588,7 +663,8 @@ export const explainPathScope = async (
     throw err;
   }
 
-  const builtin = explainBuiltinPathScope(relativePath);
+  const { ignoreRules, includedBinSourcePaths } = await loadIgnorePolicy(repoPath, options);
+  const builtin = explainBuiltinPathScope(relativePath, includedBinSourcePaths.has(relativePath));
   if (builtin.ignored) {
     return {
       repoPath,
@@ -602,18 +678,32 @@ export const explainPathScope = async (
     };
   }
 
-  const namedRules = await loadNamedIgnoreRules(repoPath, options);
-  for (const rule of namedRules) {
-    if (rule.ignore.ignores(relativePath)) {
+  if (includedBinSourcePaths.has(relativePath)) {
+    if (ignoreRules?.ignores(relativePath)) {
       return {
         repoPath,
         filePath: relativePath,
         included: false,
-        reason: rule.source === '.gitignore' ? 'gitignore' : 'ontoindexignore',
+        reason: 'ontoindexignore',
         matchedPattern: relativePath,
-        source: rule.source,
-        suggestedFix: `adjust ${rule.source} if this file should be indexed`,
+        source: '.ontoindexignore',
+        suggestedFix: 'adjust .ontoindexignore if this file should be indexed',
       };
+    }
+  } else {
+    const namedRules = await loadNamedIgnoreRules(repoPath, options);
+    for (const rule of namedRules) {
+      if (rule.ignore.ignores(relativePath)) {
+        return {
+          repoPath,
+          filePath: relativePath,
+          included: false,
+          reason: rule.source === '.gitignore' ? 'gitignore' : 'ontoindexignore',
+          matchedPattern: relativePath,
+          source: rule.source,
+          suggestedFix: `adjust ${rule.source} if this file should be indexed`,
+        };
+      }
     }
   }
 
@@ -659,7 +749,14 @@ export const createIgnoreFilter = async (
   repoPath: string,
   options?: IgnoreOptions & { includeFiles?: readonly string[] },
 ) => {
-  const ig = await loadIgnoreRules(repoPath, options);
+  const { ignoreRules: ig, includedBinSourcePaths } = await loadIgnorePolicy(repoPath, options);
+  const includedBinDirectories = new Set<string>();
+  for (const filePath of includedBinSourcePaths) {
+    const parts = filePath.split('/');
+    for (let index = 1; index < parts.length; index++) {
+      includedBinDirectories.add(parts.slice(0, index).join('/'));
+    }
+  }
   const includeFiles = new Set(
     (options?.includeFiles ?? []).filter((name) => ROOT_DOCUMENT_INCLUDE_ALLOWLIST.includes(name)),
   );
@@ -672,16 +769,21 @@ export const createIgnoreFilter = async (
       if (!rel) return false;
       // Check .gitignore / .ontoindexignore patterns
       if (ig && ig.ignores(rel)) return true;
+      if (includedBinDirectories.has(rel) && p.isDirectory()) return false;
       if (!rel.includes('/') && includeFiles.has(rel) && p.isFile()) return false;
       // Fall back to hardcoded rules
-      return shouldIgnorePath(rel);
+      return shouldIgnorePath(rel, { includedBinSourcePaths });
     },
     childrenIgnored(p: Path): boolean {
       // Fast path: check directory name against hardcoded list. The walker
       // enables dot-directory traversal so docs folders like `.memory-bank/`
       // can be indexed; operational dot-dirs must stay listed here.
-      if (shouldIgnoreDirectoryName(p.name)) return true;
-      if (isThirdPartyGeneratedPath(p.relative())) return true;
+      const rel = p.relative();
+      const includedBinDirectory = includedBinDirectories.has(rel);
+      if (shouldIgnoreDirectoryName(p.name) && !(rel === 'bin' && includedBinDirectory))
+        return true;
+      if (rel.startsWith('bin/') && !includedBinDirectory) return true;
+      if (isThirdPartyGeneratedPath(rel)) return true;
       // Check against .gitignore / .ontoindexignore patterns.
       // Since childrenIgnored is only called for directories, always test with
       // a trailing slash. This ensures directory-only negation patterns (e.g.
@@ -691,7 +793,6 @@ export const createIgnoreFilter = async (
       // the `ignore` package normalizes `dir` and `dir/` to match directories.
       // See: https://github.com/kaelzhang/node-ignore#2-filenames-and-dirnames
       if (ig) {
-        const rel = p.relative();
         if (rel && ig.ignores(rel + '/')) return true;
       }
       return false;
