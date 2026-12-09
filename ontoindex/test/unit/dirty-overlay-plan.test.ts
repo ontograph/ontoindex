@@ -42,6 +42,24 @@ function withGitRepo(test: (repoPath: string) => Promise<void>): () => Promise<v
 }
 
 describe('dirty overlay planner', () => {
+  it(
+    'includes explicitly opted-in bin sources even when Git ignores them',
+    withGitRepo(async (repoDir) => {
+      writeFile(repoDir, '.gitignore', 'bin/\n');
+      writeFile(repoDir, '.ontoindexignore', '!bin/\n!bin/example.py\n!bin/example.vue\n');
+      commitFiles(repoDir);
+      writeFile(repoDir, 'bin/example.py', 'print(1)\n');
+      writeFile(repoDir, 'bin/example.vue', '<template>Hello</template>\n');
+      expect(runGit(repoDir, ['status', '--porcelain'])).toBe('');
+      expect((await workingTreeMatchesHead(repoDir)).changedPaths).toContain('bin/example.py');
+      expect((await workingTreeMatchesHead(repoDir)).changedPaths).toContain('bin/example.vue');
+      expect((await planDirtyOverlay(repoDir)).includePaths).toEqual([
+        'bin/example.py',
+        'bin/example.vue',
+      ]);
+    }),
+  );
+
   it.each(['.ontoindexignore', '.gitignore'])(
     'classifies consumed root %s controls independently of source ignores',
     (control) =>

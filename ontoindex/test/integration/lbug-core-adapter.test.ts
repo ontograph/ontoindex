@@ -62,8 +62,11 @@ withTestLbugDB(
       });
 
       it('streams every cached vector and normalizes legacy null chunk metadata', async () => {
-        const { countCachedEmbeddings, executeQuery: coreExecuteQuery, streamCachedEmbeddings } =
-          await import('../../src/core/lbug/lbug-adapter.js');
+        const {
+          countCachedEmbeddings,
+          executeQuery: coreExecuteQuery,
+          streamCachedEmbeddings,
+        } = await import('../../src/core/lbug/lbug-adapter.js');
         const { EMBEDDING_DIMS, EMBEDDING_TABLE_NAME } =
           await import('../../src/core/lbug/schema.js');
         const vector = `[${Array.from({ length: EMBEDDING_DIMS }, () => '0.25').join(',')}]`;
@@ -89,9 +92,7 @@ withTestLbugDB(
             startLine: embedding.startLine,
             endLine: embedding.endLine,
             ...(embedding.contentHash ? { contentHash: embedding.contentHash } : {}),
-            ...(embedding.chunkContentHash
-              ? { chunkContentHash: embedding.chunkContentHash }
-              : {}),
+            ...(embedding.chunkContentHash ? { chunkContentHash: embedding.chunkContentHash } : {}),
           });
         });
 
@@ -421,7 +422,14 @@ withTestLbugDB('native-schema-parity', (handle) => {
   it('round-trips every string-array column through typed COPY restoration', async () => {
     const { executePrepared, loadGraphToLbug } =
       await import('../../src/core/lbug/lbug-adapter.js');
-    const values = ['withAuth', "O'Reilly", 'double"quote', 'comma,inside', 'close]bracket', 'back\\slash'];
+    const values = [
+      'withAuth',
+      "O'Reilly",
+      'double"quote',
+      'comma,inside',
+      'close]bracket',
+      'back\\slash',
+    ];
     const routeResponseKeys = ['items', ...values.slice(1)];
     const previous = process.env.ONTOINDEX_NATIVE_GRAPH_WRITER;
 
@@ -542,18 +550,18 @@ withTestLbugDB('native-schema-parity', (handle) => {
       }
 
       for (const probe of values) {
-        const rows = await executePrepared<{ count?: unknown }>(
+        const rows = await executePrepared<{ count?: number }>(
           'MATCH (r:Route) WHERE r.id = $id AND $probe IN r.middleware RETURN count(r) AS count',
           { id: ids.route, probe },
         );
         expect(Number(rows[0]?.count)).toBe(1);
       }
-      const responseMembership = await executePrepared<{ count?: unknown }>(
+      const responseMembership = await executePrepared<{ count?: number }>(
         'MATCH (r:Route) WHERE r.id = $id AND $probe IN r.responseKeys RETURN count(r) AS count',
         { id: ids.route, probe: 'items' },
       );
       expect(Number(responseMembership[0]?.count)).toBe(1);
-      const absentResponseMembership = await executePrepared<{ count?: unknown }>(
+      const absentResponseMembership = await executePrepared<{ count?: number }>(
         'MATCH (r:Route) WHERE r.id = $id AND $probe IN r.responseKeys RETURN count(r) AS count',
         { id: ids.route, probe: 'withAuth' },
       );

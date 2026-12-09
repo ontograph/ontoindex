@@ -10,6 +10,45 @@ import {
 import { SupportedLanguages } from 'ontoindex-shared';
 
 describe('filesystem-walker', () => {
+  it('includes only exact opt-in source files under repository-root bin', async () => {
+    const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-walker-bin-'));
+    try {
+      await fs.mkdir(path.join(repo, 'bin', 'private'), { recursive: true });
+      await fs.mkdir(path.join(repo, 'src'), { recursive: true });
+      await fs.mkdir(path.join(repo, 'node_modules', 'pkg'), { recursive: true });
+      await fs.writeFile(path.join(repo, 'bin', 'my-script.py'), 'print(1)\n');
+      await fs.writeFile(path.join(repo, 'bin', 'private', 'credentials.py'), 'secret = 1\n');
+      await fs.writeFile(path.join(repo, 'bin', 'private', '.env'), 'TOKEN=secret\n');
+      await fs.writeFile(path.join(repo, 'bin', '.env'), 'TOKEN=secret\n');
+      await fs.writeFile(path.join(repo, 'bin', 'secret.key'), 'secret\n');
+      await fs.writeFile(path.join(repo, 'bin', 'report.json'), '{}\n');
+      await fs.writeFile(path.join(repo, 'src', 'main.py'), 'print(2)\n');
+      await fs.writeFile(path.join(repo, 'node_modules', 'pkg', 'index.py'), 'print(3)\n');
+      await fs.writeFile(path.join(repo, '.gitignore'), 'bin/\n');
+      await fs.writeFile(
+        path.join(repo, '.ontoindexignore'),
+        '!bin/\n' +
+          '!bin/my-script.py\n' +
+          '!bin/private/*.py\n' +
+          '!bin/.env\n' +
+          '!bin/secret.key\n',
+      );
+
+      const files = await walkRepositoryPaths(repo);
+      const paths = new Set(files.map((file) => file.path.replace(/\\/g, '/')));
+      expect(paths).toContain('bin/my-script.py');
+      expect(paths).toContain('src/main.py');
+      expect(paths).not.toContain('bin/private/credentials.py');
+      expect(paths).not.toContain('bin/private/.env');
+      expect(paths).not.toContain('bin/.env');
+      expect(paths).not.toContain('bin/secret.key');
+      expect(paths).not.toContain('bin/report.json');
+      expect(paths).not.toContain('node_modules/pkg/index.py');
+    } finally {
+      await fs.rm(repo, { recursive: true, force: true });
+    }
+  });
+
   it('uses the secure reader for bounded shebang probes and ignore rules', async () => {
     const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-walker-secure-'));
     try {

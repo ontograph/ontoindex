@@ -117,7 +117,12 @@ const STALE_INDEXED_COMMIT = 'deadbeefdeadbeefdeadbeefdeadbeefdeadbeef';
 
 function makeRuntimeHealth(
   freshnessState:
-    'clean' | 'stale' | 'dirty' | 'degraded' | 'untrusted' | 'failed-after-partial-run' = 'clean',
+    | 'clean'
+    | 'stale'
+    | 'dirty'
+    | 'degraded'
+    | 'untrusted'
+    | 'failed-after-partial-run' = 'clean',
 ) {
   return {
     version: 1 as const,
@@ -853,7 +858,11 @@ describe('gnEnsureFresh', () => {
       });
 
       expect(report.analysisSubmission).toEqual({ status: 'queued', jobId: 'job-1' });
-      expect(report.embeddingsStatus).toMatchObject({ count: 0, required: false, status: 'missing' });
+      expect(report.embeddingsStatus).toMatchObject({
+        count: 0,
+        required: false,
+        status: 'missing',
+      });
       expect(mockSubmitAnalysisJob).toHaveBeenCalledTimes(1);
       expect(mockSubmitAnalysisJob.mock.calls[0][0].args).not.toContain('--embeddings');
       expect(mockSubmitAnalysisJob.mock.calls[0][0].options.withEmbeddings).toBe(false);
@@ -1025,7 +1034,7 @@ describe('gnEnsureFresh', () => {
 
     expect(mockSubmitAnalysisJob).not.toHaveBeenCalled();
     expect(report.runtimeHealth?.freshnessState).toBe('untrusted');
-    expect(report.analysisSubmission.reasonCode).toBe('untrusted');
+    expect(report.analysisSubmission).toMatchObject({ status: 'blocked', reasonCode: 'untrusted' });
   });
 
   it('routes stale-lock recovery through one managed analyze invocation', async () => {
@@ -1745,10 +1754,7 @@ describe('gnEnsureFresh', () => {
       untrackedCount: 3,
     });
     expect(mockExecFile.mock.calls).toContainEqual(
-      expect.arrayContaining([
-        'git',
-        ['status', '--porcelain=v1', '--untracked-files=all'],
-      ]),
+      expect.arrayContaining(['git', ['status', '--porcelain=v1', '--untracked-files=all']]),
     );
   });
 

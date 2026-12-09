@@ -17,7 +17,11 @@ import {
   type AuditDirtyFile,
   type GitPorcelainWorkspaceSummary,
 } from '../../core/audit-lifecycle/freshness.js';
-import { loadIgnoreRules, shouldIgnorePath } from '../../config/ignore-service.js';
+import {
+  loadIgnoreRules,
+  loadIncludedBinSourcePaths,
+  shouldIgnorePath,
+} from '../../config/ignore-service.js';
 import {
   loadMeta,
   readIndexGenerationMeta,
@@ -214,6 +218,7 @@ export interface ResolveTargetContextDeps {
   readRegistry?: () => Promise<RegistryEntry[]>;
   execGit?: (cwd: string, args: string[]) => Promise<string>;
   loadIgnoreRules?: typeof loadIgnoreRules;
+  loadIncludedBinSourcePaths?: typeof loadIncludedBinSourcePaths;
   loadSidecarState?: typeof loadSidecarStoreState;
   loadMeta?: typeof loadMeta;
   computeSourceManifest?: typeof computeSourceManifest;
@@ -347,10 +352,10 @@ export async function resolveTargetContext(
     ? { activeGeneration: null, meta: null, authority: 'legacy-root' }
     : await readGenerationMetaPair(entry.storagePath, deps);
   let queriedGenerationId = generationMeta.activeGeneration?.generationId;
-  const pinnedGenerationDir = admittedWorkspace
-    || options.ignorePinnedGraphContext
-    ? undefined
-    : (deps.getPinnedGenerationDir ?? getPinnedGenerationDir)(repoId);
+  const pinnedGenerationDir =
+    admittedWorkspace || options.ignorePinnedGraphContext
+      ? undefined
+      : (deps.getPinnedGenerationDir ?? getPinnedGenerationDir)(repoId);
   const pinnedGenerationId = pinnedGenerationDir ? path.basename(pinnedGenerationDir) : undefined;
   if (pinnedGenerationDir && pinnedGenerationId !== generationMeta.activeGeneration?.generationId) {
     queriedGenerationId = pinnedGenerationId;
@@ -998,11 +1003,14 @@ async function resolveScopedWorkspaceSummary(
   warnings: string[],
 ): Promise<GitPorcelainWorkspaceSummary | null> {
   if (summary === null) return null;
-  const ignoreRules = await loadIgnoreRulesSafely(repoPath, deps, warnings);
+  const [ignoreRules, includedBinSourcePaths] = await Promise.all([
+    loadIgnoreRulesSafely(repoPath, deps, warnings),
+    loadIncludedBinSourcePathsSafely(repoPath, deps, warnings),
+  ]);
   const dirtyFiles = summary.dirtyFiles.filter((file) => {
     const normalizedPath = normalizeRepoRelativePath(file.path);
     if (!matchesAnyScope(normalizedPath, scopePaths)) return false;
-    if (shouldIgnorePath(normalizedPath)) return false;
+    if (shouldIgnorePath(normalizedPath, { includedBinSourcePaths })) return false;
     return !(ignoreRules?.ignores(normalizedPath) ?? false);
   });
 
@@ -1019,6 +1027,19 @@ async function loadIgnoreRulesSafely(
   } catch (err) {
     warnings.push(`target context ignore probe failed: ${formatError(err)}`);
     return null;
+  }
+}
+
+async function loadIncludedBinSourcePathsSafely(
+  repoPath: string,
+  deps: ResolveTargetContextDeps,
+  warnings: string[],
+): Promise<ReadonlySet<string>> {
+  try {
+    return await (deps.loadIncludedBinSourcePaths ?? loadIncludedBinSourcePaths)(repoPath);
+  } catch (err) {
+    warnings.push(`target context bin source opt-in probe failed: ${formatError(err)}`);
+    return new Set();
   }
 }
 
