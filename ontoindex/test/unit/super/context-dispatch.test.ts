@@ -13,6 +13,17 @@ async function listChangeSpools(): Promise<string[]> {
   );
 }
 
+async function listContextSpools(): Promise<string[]> {
+  const prefixes = [
+    `ontoindex-context-changes-${process.pid}-`,
+    `ontoindex-context-pages-${process.pid}-`,
+    `ontoindex-context-read-${process.pid}-`,
+  ];
+  return (await fs.readdir(os.tmpdir())).filter((name) =>
+    prefixes.some((prefix) => name.startsWith(prefix)),
+  );
+}
+
 interface ContextHandlerResponse {
   isError?: boolean;
   content: Array<{ text: string }>;
@@ -30,6 +41,7 @@ async function createGitRoot(): Promise<string> {
 async function createContextCall(
   root: string | Record<string, string>,
   defaultRepo = 'fixture',
+  backendOverrides: Record<string, unknown> = {},
 ): Promise<(args: Record<string, unknown>) => Promise<ContextHandlerResponse>> {
   const { Server } = await import('@modelcontextprotocol/sdk/server/index.js');
   const { CallToolRequestSchema } = await import('@modelcontextprotocol/sdk/types.js');
@@ -45,6 +57,7 @@ async function createContextCall(
     }),
     ensureRepoInitialized: vi.fn(),
     callTool: vi.fn(async () => ({})),
+    ...backendOverrides,
   };
   createMCPServer(backend as never);
   const handler = registrations.mock.calls.find(
@@ -70,7 +83,7 @@ afterEach(async () => {
   vi.restoreAllMocks();
   vi.unstubAllEnvs();
   vi.useRealTimers();
-  const createdSpools = (await listChangeSpools()).filter(
+  const createdSpools = (await listContextSpools()).filter(
     (name) => !spoolDirectoriesBefore.has(name),
   );
   await Promise.all(
@@ -84,7 +97,7 @@ afterEach(async () => {
 });
 
 beforeEach(async () => {
-  spoolDirectoriesBefore = new Set(await listChangeSpools());
+  spoolDirectoriesBefore = new Set(await listContextSpools());
 });
 
 describe('gn_context MCP dispatch for Git changes', () => {
@@ -114,6 +127,78 @@ describe('gn_context MCP dispatch for Git changes', () => {
       'newdir/one.ts',
     ]);
     expect(files.every(({ status }) => status === 'added')).toBe(true);
+  });
+
+  it.each([
+    ['context', 'ctx-page-v2-invalid'],
+    ['read', 'ctx-read-page-v1-invalid'],
+    ['changes', 'ctx-change-v1-invalid'],
+  ] as const)('does not prepare a graph for a %s cursor continuation', async (action, cursor) => {
+    const root = await createGitRoot();
+    const ensureRepoInitialized = vi.fn(async () => undefined);
+    const withPreparedRepoRead = vi.fn(
+      async (_repo: unknown, _options: unknown, operation: () => Promise<unknown>) => operation(),
+    );
+    const callContext = await createContextCall(root, 'fixture', {
+      ensureRepoInitialized,
+      withPreparedRepoRead,
+    });
+
+    const response = await callContext({ action, cursor });
+
+    expect(response.isError).toBe(true);
+    expect(response.content[0].text.toLowerCase()).toContain('continuation');
+    expect(ensureRepoInitialized).not.toHaveBeenCalled();
+    expect(withPreparedRepoRead).not.toHaveBeenCalled();
+  });
+
+  it('continues a full read cursor without graph preparation or changing its pinned source', async () => {
+    const root = await createGitRoot();
+    const file = path.join(root, 'pinned.ts');
+    const original = Array.from(
+      { length: 80 },
+      (_, index) => `const originalLine${index} = "${'o'.repeat(120)}";`,
+    ).join('\n');
+    await fs.writeFile(file, `${original}\n`);
+
+    const ensureRepoInitialized = vi.fn(async () => {
+      throw new Error('graph unavailable');
+    });
+    const withPreparedRepoRead = vi.fn(
+      async (_repo: unknown, _options: unknown, operation: () => Promise<unknown>) => {
+        await operation();
+        throw new Error('graph unavailable');
+      },
+    );
+    const callContext = await createContextCall(root, 'fixture', {
+      ensureRepoInitialized,
+      withPreparedRepoRead,
+    });
+    const first = parseResponse(
+      await callContext({
+        action: 'read',
+        path: 'pinned.ts',
+        format: 'full',
+        budget_bytes: 2_048,
+      }),
+    );
+    const cursor = first.continuationCursor as string;
+    expect(cursor).toBeTypeOf('string');
+
+    await fs.writeFile(file, `${original.replaceAll('originalLine', 'mutatedLine')}\n`);
+    const continued = await callContext({
+      action: 'read',
+      cursor,
+      budget_bytes: 2_048,
+    });
+    const payload = JSON.parse(continued.content[0].text) as Record<string, unknown>;
+
+    expect(continued.isError).toBeUndefined();
+    expect(payload.snapshotId).toBe(first.snapshotId);
+    expect(JSON.stringify(payload)).toContain('originalLine');
+    expect(JSON.stringify(payload)).not.toContain('mutatedLine');
+    expect(ensureRepoInitialized).not.toHaveBeenCalled();
+    expect(withPreparedRepoRead).not.toHaveBeenCalled();
   });
 
   it('continues a Git changes cursor in the explicitly selected repository', async () => {

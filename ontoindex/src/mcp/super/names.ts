@@ -103,6 +103,7 @@ export async function withPreparedSuperRead<T>(
     name === 'gn_docs' && (args.action === undefined || args.action === 'readiness');
   const taskContextGraphRead =
     name === 'gn_context' &&
+    !args.cursor &&
     (args.action === 'context' ||
       (args.action === 'read' &&
         ((args.format ?? 'outline') !== 'full' || args.read_mode === 'committed')));
