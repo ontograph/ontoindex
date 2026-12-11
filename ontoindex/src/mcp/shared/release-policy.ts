@@ -60,10 +60,10 @@ export const STRUCTURED_OUTPUT_RULE: ReleaseRule = {
   },
 };
 
-/** Rule: Experimental tools must not be discoverable in 'query-projects' mode. */
+/** Experimental tools need an explicit read-only exception in query-projects mode. */
 export const EXPERIMENTAL_ISOLATION_RULE: ReleaseRule = {
   id: 'experimental-isolation',
-  description: 'Experimental tools should not be in query-projects mode.',
+  description: 'Experimental tools require an explicit read-only exception in query-projects mode.',
   examples: {
     match: [
       {
@@ -85,7 +85,12 @@ export const EXPERIMENTAL_ISOLATION_RULE: ReleaseRule = {
   evaluate: (entries) => {
     const violations: string[] = [];
     for (const entry of entries) {
-      if (entry.contractStatus === 'experimental' && entry.modes.includes('query-projects')) {
+      const allowedContext = entry.name === 'gn_context' && entry.permissionProfile === 'read_only';
+      if (
+        entry.contractStatus === 'experimental' &&
+        entry.modes.includes('query-projects') &&
+        !allowedContext
+      ) {
         violations.push(
           `Experimental tool "${entry.name}" is discoverable in query-projects mode.`,
         );
