@@ -71,6 +71,7 @@ const COMMITTED_READ_OPERATIONS: ReadonlyArray<{ tool: string; actions?: readonl
   { tool: 'search', actions: ['semantic', 'cypher'] },
   { tool: 'audit', actions: ['safe_edit_check', 'can_delete'] },
   { tool: 'gn_explore' },
+  { tool: 'gn_context', actions: ['context', 'read'] },
   { tool: 'gn_find_related' },
   { tool: 'gn_safe_edit_check' },
   { tool: 'gn_can_delete' },
@@ -78,6 +79,7 @@ const COMMITTED_READ_OPERATIONS: ReadonlyArray<{ tool: string; actions?: readonl
 const WORKSPACE_READ_OPERATIONS = [
   { tool: 'search', actions: ['semantic'] },
   { tool: 'inspect', actions: ['context'] },
+  { tool: 'gn_context', actions: ['context', 'read'] },
   { tool: 'impact', actions: ['symbol'] },
 ] as const;
 const WORKSPACE_READ_SUPPORTED = WORKSPACE_READ_OPERATIONS.map(
@@ -95,6 +97,7 @@ const READ_ONLY_TOOL_NAMES = new Set([
   'gn_help',
   'gn_tool_contract',
   'gn_explore',
+  'gn_context',
   'gn_find_related',
   'gn_explain_module',
 ]);
@@ -356,7 +359,13 @@ export function getNextStepHint(
               : undefined;
       const sourceParam = source ? ', source: "' + source + '"' : '';
       const diagnosticRepoParam = repo ? ', repo: "' + repo + '"' : '';
-      return '\n\n---\n**Next:** Continue with inspect({action: "diagnostics"' + sourceParam + ', generation: "<generation>", cursor: "<cursor>"' + diagnosticRepoParam + '}) to page the same diagnostic source. Keep the returned generation and cursor together when continuing.';
+      return (
+        '\n\n---\n**Next:** Continue with inspect({action: "diagnostics"' +
+        sourceParam +
+        ', generation: "<generation>", cursor: "<cursor>"' +
+        diagnosticRepoParam +
+        '}) to page the same diagnostic source. Keep the returned generation and cursor together when continuing.'
+      );
     }
 
     case 'context':
@@ -525,7 +534,7 @@ async function dispatchLazySuper(
   context?: { repoPath: string; projectCwd?: string | null },
   readBackend?: Pick<
     LocalBackend,
-    'resolveRepo' | 'ensureRepoInitialized' | 'withPreparedRepoRead'
+    'resolveRepo' | 'ensureRepoInitialized' | 'withPreparedRepoRead' | 'callTool'
   >,
 ): Promise<unknown> {
   const { dispatchSuper } = await import('./super/dispatch.js');
@@ -883,7 +892,9 @@ export function createMCPServer(
                           : name === 'gn_audit_logic'
                             ? { repoPath: repo.repoPath }
                             : undefined,
-                        name === 'gn_test_gap' || name === 'gn_verify_diff' ? backend : undefined,
+                        name === 'gn_test_gap' || name === 'gn_verify_diff' || name === 'gn_context'
+                          ? backend
+                          : undefined,
                       );
                     const superResult = await withPreparedSuperRead(
                       name as SuperTool,
@@ -906,7 +917,12 @@ export function createMCPServer(
                 return result;
               };
               let result: unknown;
-              if (committedRead || workspaceRead) {
+              const workspaceSourceOnlyRead =
+                name === 'gn_context' &&
+                typedArgs.action === 'read' &&
+                typedArgs.format === 'full' &&
+                workspaceRead;
+              if (committedRead || (workspaceRead && !workspaceSourceOnlyRead)) {
                 const repo = await backend.resolveRepo(typedArgs.repo as string);
                 repoIdentity = { repoLabel: repo.name ?? repo.id, repoPath: repo.repoPath };
                 await backend.ensureRepoInitialized(repo.id);

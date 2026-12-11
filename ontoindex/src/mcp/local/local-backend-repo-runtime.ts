@@ -177,11 +177,24 @@ export class WorkspacePreparationError extends Error {
 }
 
 const WORKSPACE_BUILD_TIMEOUT_MS = 120_000;
+const WORKSPACE_PREPARATION_MARGIN_MS = 60_000;
+const MAX_TIMEOUT_MS = 2_147_483_647;
 // Half the 131072-byte Linux MAX_ARG_STRLEN (including its NUL), leaving room
 // for the environment within ARG_MAX.
 export const MAX_SYMBOL_PATHS_ARGUMENT_BYTES = 64 * 1024;
-/** Each caller has its own wait budget; the shared build may continue for other callers. */
-export const WORKSPACE_PREPARATION_DEADLINE_MS = 60_000;
+/** Each caller gets the configured build window plus capture, verification, and release time. */
+export function workspacePreparationDeadlineMs(env = process.env): number {
+  return Math.min(MAX_TIMEOUT_MS, workspaceBuildTimeoutMs(env) + WORKSPACE_PREPARATION_MARGIN_MS);
+}
+
+export const WORKSPACE_PREPARATION_DEADLINE_MS = workspacePreparationDeadlineMs();
+
+function workspaceBuildTimeoutMs(env = process.env): number {
+  const configured = Number(env.ONTOINDEX_WORKSPACE_BUILD_TIMEOUT_MS);
+  return Number.isSafeInteger(configured) && configured > 0 && configured <= MAX_TIMEOUT_MS
+    ? configured
+    : WORKSPACE_BUILD_TIMEOUT_MS;
+}
 
 export function workspaceBuildChildEnv(
   logicalCpuCount = os.availableParallelism?.() ?? os.cpus().length,
@@ -238,8 +251,7 @@ export async function buildWorkspaceGraph(
       storagePath: repo.storagePath,
       signal,
       retryNativeCrash: true,
-      timeoutMs:
-        Number(process.env.ONTOINDEX_WORKSPACE_BUILD_TIMEOUT_MS) || WORKSPACE_BUILD_TIMEOUT_MS,
+      timeoutMs: workspaceBuildTimeoutMs(),
     });
     return;
   }
@@ -539,7 +551,7 @@ export async function prepareWorkspaceRead(options: {
   const startedAt = performance.now();
   const deadline = Math.min(
     options.deadline ?? Infinity,
-    startedAt + WORKSPACE_PREPARATION_DEADLINE_MS,
+    startedAt + workspacePreparationDeadlineMs(),
   );
   let phase: WorkspaceTimeoutDiagnostics['phase'] = 'planning';
   const timeoutError = (cause?: unknown) =>
@@ -1228,7 +1240,7 @@ const preparations = new WeakMap<Map<string, Promise<void>>, Map<string, RepoPre
 
 export function ensureRepoInitialized(options: EnsureRepoInitializedOptions): Promise<void> {
   const now = performance.now();
-  const deadline = Math.min(options.deadline ?? Infinity, now + 60_000);
+  const deadline = Number.isFinite(options.deadline) ? options.deadline! : now + 60_000;
   if (options.signal?.aborted) return Promise.reject(new RepoPreparationWaitError('cancelled'));
   if (!(deadline > now)) return Promise.reject(new RepoPreparationWaitError('timeout'));
   const state = getRepoPreparation(options);

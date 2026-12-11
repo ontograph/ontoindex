@@ -158,6 +158,30 @@ describe('pageMcpResponse', () => {
     expect(serializedMcpToolResultBytes(result.text)).toBeLessThanOrEqual(budget);
   });
 
+  it('projects gn_context detail collections while preserving source and budget diagnostics', async () => {
+    const warnings = ['Embeddings unavailable; graph and lexical retrieval remain active.'];
+    const text = JSON.stringify({
+      version: 1,
+      action: 'context',
+      graph: { status: 'available', indexedCommit: 'abc123' },
+      warnings,
+      files: [{ path: 'src/a.ts', reason: 'top-ranked symbol file' }],
+      symbols: [{ name: 'a', path: 'src/a.ts' }],
+      excerpts: [{ path: 'src/a.ts', content: 'x'.repeat(1600) }],
+    });
+    const result = await pageMcpResponse({
+      tool: 'gn_context',
+      args: { action: 'context', response_budget_bytes: 700 },
+      text,
+      responseBudgetBytes: 700,
+    });
+    const projected = JSON.parse(result.text);
+    expect(projected.graph).toEqual({ status: 'available', indexedCommit: 'abc123' });
+    expect(projected.warnings).toEqual(warnings);
+    expect(projected.responseBudget.omittedFields).toContain('excerpts');
+    expect(serializedMcpToolResultBytes(result.text)).toBeLessThanOrEqual(700);
+  });
+
   it('binds cursor replay to the requested logical budget', async () => {
     const first = await pageMcpResponse({
       tool: 'gn_explore',

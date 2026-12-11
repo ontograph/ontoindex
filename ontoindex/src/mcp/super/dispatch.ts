@@ -13,10 +13,12 @@
  */
 
 import type { SuperTool } from './names.js';
+import { getCommittedRead } from '../local/backend-overlay.js';
 import type { LocalBackend } from '../local/local-backend.js';
 import { resolveMaxArgChars } from '../shared/arg-limits.js';
 import { ONTOINDEX_SUPER_TOOLS } from './tool-definitions.js';
 import type { ExploreParams } from './explore.js';
+import type { ContextParams } from './context.js';
 import type { ExplainModuleParams } from './explain-module.js';
 import type { FindRelatedParams } from './find-related.js';
 import type { SafeEditCheckParams } from './safe-edit-check.js';
@@ -207,12 +209,22 @@ export async function dispatchSuper(
   context?: { repoPath: string; projectCwd?: string | null },
   readBackend?: Pick<
     LocalBackend,
-    'resolveRepo' | 'ensureRepoInitialized' | 'withPreparedRepoRead'
+    'resolveRepo' | 'ensureRepoInitialized' | 'withPreparedRepoRead' | 'callTool'
   >,
 ): Promise<unknown> {
   validateSuperParams(name, params);
   params = clampSuperParams(name, params);
   switch (name) {
+    case 'gn_context': {
+      const { gnContext } = await import('./context.js');
+      if (!readBackend) throw new Error('gn_context requires the local MCP read backend.');
+      return gnContext(repoId, params as unknown as ContextParams, {
+        resolveRepo: readBackend.resolveRepo.bind(readBackend),
+        callTool: readBackend.callTool.bind(readBackend),
+        getPinnedCommittedGeneration: (id) => getCommittedRead(id)?.generation,
+      });
+    }
+
     case 'gn_explore': {
       const { gnExplore } = await import('./explore.js');
       return gnExplore(repoId, params as unknown as ExploreParams);

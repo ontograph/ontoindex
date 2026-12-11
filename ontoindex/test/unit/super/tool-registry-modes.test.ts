@@ -99,6 +99,9 @@ describe('tool-registry — mode-filtered helpers (SERENA-REV1)', () => {
       expect.arrayContaining(['general', 'audit', 'refactor', 'query-projects']),
     );
     expect(modes.length).toBe(4);
+    expect(getToolModes('gn_context')).toEqual(
+      expect.arrayContaining(['general', 'audit', 'refactor', 'query-projects']),
+    );
   });
 
   it('getToolModes returns all agent modes for a known facade tool in query-projects', () => {
@@ -337,14 +340,14 @@ describe('tool-registry — MCP startup profiles (ADR 0027)', () => {
     });
 
     expect(publicFull.map((entry) => entry.name)).toEqual(current.map((entry) => entry.name));
-    expect(publicFull).toHaveLength(62);
-    expect(publicFull.filter((entry) => entry.kind === 'super')).toHaveLength(54);
+    expect(publicFull).toHaveLength(63);
+    expect(publicFull.filter((entry) => entry.kind === 'super')).toHaveLength(55);
     expect(publicFullDefinitions.map((definition) => definition.name)).toEqual(
       currentDefinitions.map((definition) => definition.name),
     );
   });
 
-  it('core contains exactly the eight facades and no legacy tools', () => {
+  it('core contains the eight facades and the unified context tool', () => {
     const core = getPublicToolRegistry({ includeFacades: true, startupProfile: 'core' });
     const publicFull = getPublicToolRegistry({
       includeFacades: true,
@@ -357,12 +360,20 @@ describe('tool-registry — MCP startup profiles (ADR 0027)', () => {
       .sort();
 
     expect(core.length).toBeLessThan(publicFull.length);
-    expect(core).toHaveLength(8);
-    expect(coreNames.sort()).toEqual(getRegisteredFacadeToolNames());
+    expect(core).toHaveLength(9);
+    expect(coreNames.sort()).toEqual([...getRegisteredFacadeToolNames(), 'gn_context'].sort());
     for (const name of getRegisteredFacadeToolNames()) {
       expect(coreNames).toContain(name);
     }
-    expect(coreSuperNames).toEqual([]);
+    expect(coreSuperNames).toEqual(['gn_context']);
+  });
+
+  it('advertises the shared byte and estimated-token budgets on gn_context', () => {
+    const context = ONTOINDEX_SUPER_TOOLS.find((tool) => tool.name === 'gn_context');
+    expect(context?.inputSchema.properties).toMatchObject({
+      budget_bytes: { type: 'integer', minimum: 1024, maximum: 40000, default: 16000 },
+      token_budget: { type: 'integer', minimum: 256, maximum: 10000, default: 4000 },
+    });
   });
 
   it.each(['query', 'audit', 'refactor', 'systems'] as const)(
@@ -449,10 +460,12 @@ describe('tool-registry — MCP startup profiles (ADR 0027)', () => {
     });
 
     expect(coreReport.enforcement).toBe('advertise_only');
-    expect(coreReport.advertisedToolCount).toBe(8);
-    expect(coreReport.fullPublicToolCount).toBe(62);
+    expect(coreReport.advertisedToolCount).toBe(9);
+    expect(coreReport.fullPublicToolCount).toBe(63);
     expect(coreReport.hiddenButCallableToolCount).toBe(54);
-    expect(hiddenNames).toEqual(getRegisteredSuperToolNames());
+    expect(hiddenNames).toEqual(
+      getRegisteredSuperToolNames().filter((name) => name !== 'gn_context'),
+    );
     expect(coreReport.fullPublicToolCount).toBeGreaterThan(coreReport.advertisedToolCount);
     expect(coreReport.hiddenButCallableToolCount).toBe(hiddenNames.length);
     expect(coreReport.hiddenToolNames).toEqual(hiddenNames);

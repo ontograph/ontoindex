@@ -648,6 +648,125 @@ describe('explicit committed navigation over MCP', () => {
     expect(payloadOf(workspace).readContext?.mode).not.toBe('committed');
   });
 
+  it('returns dirty workspace and verified committed context/read through gn_context MCP', async () => {
+    const workspaceRead = await client.callTool({
+      name: 'gn_context',
+      arguments: {
+        repo: repoName,
+        action: 'read',
+        path: 'src/base.ts',
+        format: 'full',
+        read_mode: 'workspace',
+      },
+    });
+    expect(workspaceRead.isError, JSON.stringify(workspaceRead)).not.toBe(true);
+    expect(payloadOf(workspaceRead)).toMatchObject({
+      provenance: { source: 'working-tree' },
+      lines: expect.arrayContaining([{ line: 1, text: expect.stringContaining('DIRTY_MARKER') }]),
+    });
+
+    const committedRead = await client.callTool({
+      name: 'gn_context',
+      arguments: {
+        repo: repoName,
+        action: 'read',
+        path: 'src/base.ts',
+        format: 'full',
+        read_mode: 'committed',
+      },
+    });
+    expect(committedRead.isError, JSON.stringify(committedRead)).not.toBe(true);
+    expect(payloadOf(committedRead)).toMatchObject({
+      provenance: { source: 'committed-index', indexedCommit: committedSha },
+      readContext: { mode: 'committed', indexedCommit: committedSha, workingTreeIncluded: false },
+      lines: expect.arrayContaining([
+        { line: 1, text: expect.stringContaining('COMMITTED_MARKER') },
+      ]),
+    });
+    expect(JSON.stringify(committedRead)).not.toContain('DIRTY_MARKER');
+
+    const committedChanges = await client.callTool({
+      name: 'gn_context',
+      arguments: {
+        repo: repoName,
+        action: 'changes',
+        snapshot_id: payloadOf(committedRead).snapshotId,
+        budget_bytes: 4_096,
+      },
+    });
+    expect(committedChanges.isError, JSON.stringify(committedChanges)).not.toBe(true);
+    expect(payloadOf(committedChanges)).toMatchObject({
+      source: 'read-snapshot',
+      changed: true,
+      base: { source: 'committed-index', indexedCommit: committedSha },
+      current: { source: 'working-tree' },
+    });
+    expect(JSON.stringify(payloadOf(committedChanges))).toContain('COMMITTED_MARKER');
+    expect(JSON.stringify(payloadOf(committedChanges))).toContain('DIRTY_MARKER');
+
+    const workspaceContext = await client.callTool({
+      name: 'gn_context',
+      arguments: {
+        repo: repoName,
+        action: 'context',
+        query: 'dirtyOnly',
+        read_mode: 'workspace',
+      },
+    });
+    expect(workspaceContext.isError, JSON.stringify(workspaceContext)).not.toBe(true);
+    expect(JSON.stringify(payloadOf(workspaceContext))).toContain('DIRTY_MARKER');
+
+    const committedContext = await client.callTool({
+      name: 'gn_context',
+      arguments: {
+        repo: repoName,
+        action: 'context',
+        query: 'baseline',
+        read_mode: 'committed',
+      },
+    });
+    expect(committedContext.isError, JSON.stringify(committedContext)).not.toBe(true);
+    expect(payloadOf(committedContext).graph).toMatchObject({
+      source: 'committed-index',
+      indexedCommit: committedSha,
+      sourceProvenance: 'commit',
+    });
+    expect(JSON.stringify(payloadOf(committedContext))).toContain('COMMITTED_MARKER');
+    expect(JSON.stringify(committedContext)).not.toContain('DIRTY_MARKER');
+  });
+
+  it('gives a clear MCP refusal when committed provenance cannot be verified', async () => {
+    const repo = await backend.resolveRepo(repoName);
+    const metaPath = path.join(repo.storagePath, 'meta.json');
+    const originalMeta = await fs.readFile(metaPath, 'utf8');
+    try {
+      const meta = JSON.parse(originalMeta) as Record<string, unknown>;
+      meta.sourceProvenance = {
+        kind: 'working-tree',
+        head: committedSha,
+        changedPathCount: 1,
+      };
+      await fs.writeFile(metaPath, `${JSON.stringify(meta)}\n`);
+
+      const result = await client.callTool({
+        name: 'gn_context',
+        arguments: {
+          repo: repoName,
+          action: 'read',
+          path: 'src/base.ts',
+          format: 'full',
+          read_mode: 'committed',
+        },
+      });
+      expect(result.isError).toBe(true);
+      expect(JSON.stringify(result)).toContain(
+        'index provenance does not verify the exact indexed Git commit',
+      );
+    } finally {
+      await fs.writeFile(metaPath, originalMeta);
+    }
+  });
+
   it('excludes dirty parsing when automatic workspace is disabled', async () => {
     vi.stubEnv('ONTOINDEX_AUTO_WORKSPACE', '0');
     try {

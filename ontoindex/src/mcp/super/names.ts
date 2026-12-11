@@ -3,6 +3,7 @@ import type { RepoHandle } from 'ontoindex-shared';
 import type { LocalBackend } from '../local/local-backend.js';
 
 export type SuperTool =
+  | 'gn_context'
   | 'gn_explore'
   | 'gn_explain_module'
   | 'gn_find_related'
@@ -100,16 +101,26 @@ export async function withPreparedSuperRead<T>(
 ): Promise<T> {
   const docsReadiness =
     name === 'gn_docs' && (args.action === undefined || args.action === 'readiness');
-  const graphRead = GRAPH_BACKED_SUPER_TOOLS.has(name) && !docsReadiness;
+  const taskContextGraphRead =
+    name === 'gn_context' &&
+    (args.action === 'context' ||
+      (args.action === 'read' &&
+        ((args.format ?? 'outline') !== 'full' || args.read_mode === 'committed')));
+  const graphRead = (GRAPH_BACKED_SUPER_TOOLS.has(name) || taskContextGraphRead) && !docsReadiness;
   if (graphRead) await backend.ensureRepoInitialized(repo.id);
   const preparedRead =
-    WORKSPACE_READ_SUPER_TOOLS.has(name) &&
+    (WORKSPACE_READ_SUPER_TOOLS.has(name) || taskContextGraphRead) &&
     !docsReadiness &&
     typeof backend.withPreparedRepoRead === 'function';
   const result = preparedRead
     ? await backend.withPreparedRepoRead(
         repo,
-        { needsRelationships: true, wantsWorkspaceGraph: true },
+        taskContextGraphRead
+          ? {
+              needsRelationships: true,
+              readMode: args.read_mode === 'committed' ? 'committed' : 'workspace',
+            }
+          : { needsRelationships: true, wantsWorkspaceGraph: true },
         operation,
       )
     : await operation();

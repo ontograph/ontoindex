@@ -120,6 +120,15 @@ export function validateResponseBudget(value: unknown): number | undefined {
 }
 
 const EXPLORE_DETAIL_FIELDS = ['topProcesses', 'topSymbols', 'clusters', 'taskPack'] as const;
+const CONTEXT_DETAIL_FIELDS = [
+  'excerpts',
+  'relationships',
+  'tests',
+  'symbols',
+  'files',
+  'lines',
+  'topProcesses',
+] as const;
 const RESULT_DETAIL_FIELDS = ['results', 'evidence'] as const;
 const SEARCH_DETAIL_FIELDS = [
   'results',
@@ -151,13 +160,15 @@ export function applyLogicalResponseBudget(
   }
 
   let candidates: readonly string[] | undefined =
-    tool === 'gn_explore'
-      ? EXPLORE_DETAIL_FIELDS
-      : tool === 'search'
-        ? SEARCH_DETAIL_FIELDS
-        : tool === 'inspect' || tool === 'impact' || tool === 'audit'
-          ? RESULT_DETAIL_FIELDS
-          : undefined;
+    tool === 'gn_context'
+      ? CONTEXT_DETAIL_FIELDS
+      : tool === 'gn_explore'
+        ? EXPLORE_DETAIL_FIELDS
+        : tool === 'search'
+          ? SEARCH_DETAIL_FIELDS
+          : tool === 'inspect' || tool === 'impact' || tool === 'audit'
+            ? RESULT_DETAIL_FIELDS
+            : undefined;
   if (!candidates)
     throw new Error(
       'response_budget_bytes is too small for a safe response projection.' + fullSizeHint,

@@ -1,0 +1,4444 @@
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
+import { execFile, execFileSync, spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { constants as fsConstants, createWriteStream, readFileSync, rmSync } from 'node:fs';
+import fs, { type FileHandle } from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { finished } from 'node:stream/promises';
+import { promisify } from 'node:util';
+import { gnExplore, type ExploreReport } from './explore.js';
+import {
+  resolveContainedRepoPath,
+  normalizeRepoRelativePath,
+} from '../local/backend-repo-paths.js';
+import { sourceLine } from '../shared/response-source-lines.js';
+import { readActiveGenerationMeta } from '../../storage/repo-manager.js';
+
+const execFileAsync = promisify(execFile);
+const DEFAULT_BUDGET_BYTES = 16_000;
+const MIN_BUDGET_BYTES = 1_024;
+const MAX_BUDGET_BYTES = 40_000;
+const DEFAULT_TOKEN_BUDGET = 4_000;
+const MIN_TOKEN_BUDGET = 256;
+const MAX_TOKEN_BUDGET = 10_000;
+const SOURCE_LINE_PART_BYTES = 128;
+const SNAPSHOT_TTL_MS = 30 * 60 * 1000;
+const CHANGE_SPOOL_PREFIX = 'ontoindex-context-changes-';
+const PACKAGE_SPOOL_PREFIX = 'ontoindex-context-pages-';
+const READ_SNAPSHOT_PREFIX = 'ontoindex-context-read-';
+const PROCESS_START_HASH = getProcessStartHash(process.pid) ?? 'unknown';
+const CONTINUATION_ARRAYS = [
+  'excerpts',
+  'relationships',
+  'tests',
+  'symbols',
+  'files',
+  'lines',
+  'binaryChunks',
+  'topProcesses',
+] as const;
+
+interface ContextRepo {
+  id: string;
+  name?: string;
+  repoPath: string;
+  storagePath?: string;
+  lastCommit?: string;
+}
+
+export interface ContextRuntime {
+  resolveRepo(repoId: string): Promise<ContextRepo>;
+  callTool(method: string, params: unknown): Promise<unknown>;
+  getPinnedCommittedGeneration?(repoId: string): string | undefined;
+}
+
+export interface ContextParams {
+  action: 'context' | 'read' | 'changes';
+  api_version?: number;
+  query?: string;
+  path?: string;
+  paths?: string[];
+  symbol?: string;
+  format?: 'outline' | 'symbol' | 'full';
+  base_ref?: string;
+  snapshot_id?: string;
+  cursor?: string;
+  read_mode?: 'committed' | 'workspace';
+  budget_bytes?: number;
+  token_budget?: number;
+}
+
+interface ReadSnapshot {
+  id: string;
+  repoPath: string;
+  filePath: string;
+  directory: string;
+  contentPath: string;
+  binary: boolean;
+  byteLength: number;
+  totalLines: number;
+  sha256: string;
+  source: 'working-tree' | 'committed-index';
+  indexedCommit?: string;
+  createdAt: number;
+  lastAccessAt: number;
+  activeReaders: number;
+  expiryTimer?: NodeJS.Timeout;
+  snapshotDiffPlan?: SnapshotDiffPlan;
+  readPlan?: {
+    format: 'symbol';
+    startLine: number;
+    endLine: number;
+    startByte: number;
+    endByte: number;
+    symbol: Record<string, unknown>;
+    warnings: string[];
+  };
+}
+
+interface ReadPageCursorState {
+  snapshotId: string;
+  kind: 'text' | 'binary';
+  byteOffset: number;
+  line: number;
+  partIndex: number;
+  partByteOffset: number;
+  linePartCount: number;
+}
+
+interface SnapshotDiffCursorState {
+  baseSnapshotId: string;
+  currentSnapshotId: string;
+  phase: 'removed' | 'added';
+  deleted: boolean;
+  prefixLines: number;
+  suffixLines: number;
+  beforeStartByte: number;
+  beforeEndByte: number;
+  afterStartByte: number;
+  afterEndByte: number;
+  totalRemovedParts: number;
+  totalAddedParts: number;
+  removedEmitted: number;
+  addedEmitted: number;
+  byteOffset: number;
+  line: number;
+  partIndex: number;
+  partByteOffset: number;
+  linePartCount: number;
+}
+
+type SnapshotDiffPlan = Omit<
+  SnapshotDiffCursorState,
+  | 'currentSnapshotId'
+  | 'phase'
+  | 'byteOffset'
+  | 'line'
+  | 'partIndex'
+  | 'partByteOffset'
+  | 'linePartCount'
+  | 'removedEmitted'
+  | 'addedEmitted'
+>;
+
+interface CommittedIndexSource {
+  commit: string;
+  generationId: string | null;
+}
+
+type PackageOffsetKey = (typeof CONTINUATION_ARRAYS)[number] | 'removedLines' | 'addedLines';
+
+interface PackageCursorState {
+  spoolId: string;
+  offsets: Partial<Record<PackageOffsetKey, number>>;
+}
+
+interface PackageDiskSpool {
+  id: string;
+  repoPath: string;
+  action: 'context' | 'read' | 'changes';
+  directory: string;
+  metadata: Record<string, unknown>;
+  arrayPaths: Partial<Record<PackageOffsetKey, string>>;
+  arrayBytes: Partial<Record<PackageOffsetKey, number>>;
+  createdAt: number;
+  lastAccessAt: number;
+  activeReaders: number;
+  expiryTimer?: NodeJS.Timeout;
+}
+
+interface GitChangeSpool {
+  id: string;
+  repoPath: string;
+  directory: string;
+  manifestPath: string;
+  patchPath: string;
+  baseRef: string;
+  baseCommit: string;
+  headCommit: string;
+  pathFilters: string[];
+  fileCount: number;
+  untrackedCount: number;
+  unsafeCount: number;
+  totalPatchBytes: number;
+  totalPatchParts: number;
+  patchPartBytes: number;
+  manifestBytes: number;
+  createdAt: number;
+  lastAccessAt: number;
+  activeReaders: number;
+  expiryTimer?: NodeJS.Timeout;
+}
+
+interface GitChangeManifestEntry {
+  path: string;
+  status: string;
+  offset: number;
+  length: number;
+  untracked: boolean;
+}
+
+interface GitChangeCursorState {
+  spoolId: string;
+  manifestOffset: number;
+  patchOffset: number;
+  partIndex: number;
+  completedFiles: number;
+  returnedParts: number;
+  pendingUtf8Tail?: string;
+}
+
+const readSnapshots = new Map<string, ReadSnapshot>();
+let reservedTemporaryBytes = 0;
+const packageSpools = new Map<string, PackageDiskSpool>();
+const changeSpools = new Map<string, GitChangeSpool>();
+const changeCursorSecret = randomBytes(32);
+const readPageCursorSecret = randomBytes(32);
+
+process.on('exit', () => {
+  for (const spool of changeSpools.values()) {
+    try {
+      rmSync(spool.directory, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup; the next process prunes this PID-owned spool.
+    }
+  }
+  for (const spool of packageSpools.values()) {
+    try {
+      rmSync(spool.directory, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup; the next process prunes this PID-owned spool.
+    }
+  }
+  for (const snapshot of readSnapshots.values()) {
+    try {
+      rmSync(snapshot.directory, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup; the next process prunes this PID-owned spool.
+    }
+  }
+});
+
+export function validateContextParams(params: ContextParams): void {
+  if (params.api_version !== undefined && params.api_version !== 1) {
+    throw new Error(
+      `Unsupported gn_context api_version: ${params.api_version}; supported version is 1.`,
+    );
+  }
+  if (!['context', 'read', 'changes'].includes(params.action)) {
+    throw new Error('gn_context action must be context, read, or changes.');
+  }
+  if (params.read_mode !== undefined && !['context', 'read'].includes(params.action)) {
+    throw new Error('read_mode is only supported for action=context or action=read.');
+  }
+  if (
+    params.action === 'context' &&
+    !params.cursor &&
+    (typeof params.query !== 'string' || !params.query.trim())
+  ) {
+    throw new Error('gn_context action "context" requires query.');
+  }
+  if (params.action === 'read') {
+    if (!params.cursor && (typeof params.path !== 'string' || !params.path.trim()))
+      throw new Error('gn_context action "read" requires path.');
+    if (params.format !== undefined && !['outline', 'symbol', 'full'].includes(params.format)) {
+      throw new Error('gn_context read format must be outline, symbol, or full.');
+    }
+    if ((params.format ?? 'outline') === 'symbol' && !params.symbol?.trim()) {
+      throw new Error('gn_context format "symbol" requires symbol.');
+    }
+  }
+  if (params.action === 'changes') {
+    if (!params.cursor) {
+      const hasSnapshot = Boolean(params.snapshot_id?.trim());
+      const hasBase = Boolean(params.base_ref?.trim());
+      if (hasSnapshot === hasBase) {
+        throw new Error(
+          'gn_context action "changes" requires exactly one of snapshot_id or base_ref.',
+        );
+      }
+      if (hasSnapshot && (params.path || params.paths?.length)) {
+        throw new Error(
+          'Path filters are only supported with base_ref; a read snapshot names one file.',
+        );
+      }
+      if (params.path && params.paths?.length) throw new Error('Pass path or paths, not both.');
+      if (params.paths && (params.paths.length === 0 || params.paths.length > 20)) {
+        throw new Error('paths must contain between 1 and 20 repository-relative paths.');
+      }
+    }
+  }
+  if (params.cursor) {
+    if (
+      params.query ||
+      params.path ||
+      params.paths?.length ||
+      params.symbol ||
+      params.format ||
+      params.base_ref ||
+      params.snapshot_id ||
+      params.read_mode
+    ) {
+      throw new Error(
+        'A continuation cursor may be combined only with repo, action, budget_bytes, and token_budget.',
+      );
+    }
+  }
+  const budget = params.budget_bytes ?? DEFAULT_BUDGET_BYTES;
+  if (!Number.isSafeInteger(budget) || budget < MIN_BUDGET_BYTES || budget > MAX_BUDGET_BYTES) {
+    throw new Error(
+      `budget_bytes must be an integer from ${MIN_BUDGET_BYTES} through ${MAX_BUDGET_BYTES}.`,
+    );
+  }
+  const tokenBudget = params.token_budget ?? DEFAULT_TOKEN_BUDGET;
+  if (
+    !Number.isSafeInteger(tokenBudget) ||
+    tokenBudget < MIN_TOKEN_BUDGET ||
+    tokenBudget > MAX_TOKEN_BUDGET
+  ) {
+    throw new Error(
+      `token_budget must be an integer from ${MIN_TOKEN_BUDGET} through ${MAX_TOKEN_BUDGET}.`,
+    );
+  }
+}
+
+export async function gnContext(
+  repoId: string,
+  params: ContextParams,
+  runtime: ContextRuntime,
+): Promise<Record<string, unknown>> {
+  validateContextParams(params);
+  const releaseCursorProtection = protectActiveContextCursor(params);
+  try {
+    const repo = await runtime.resolveRepo(repoId);
+    const repoPath = await fs.realpath(repo.repoPath);
+    const requestedBytes = params.budget_bytes ?? DEFAULT_BUDGET_BYTES;
+    const requestedTokens = params.token_budget ?? DEFAULT_TOKEN_BUDGET;
+    const budget = Math.min(requestedBytes, requestedTokens * 4);
+    await pruneGitChangeSpools();
+    if (params.cursor) {
+      if (params.action === 'changes' && params.cursor.startsWith('ctx-change-v1-'))
+        return continueGitChanges(repoPath, params.cursor, budget, requestedBytes, requestedTokens);
+      if (params.action === 'changes' && params.cursor.startsWith('ctx-snapshot-diff-v1-'))
+        return continueSnapshotDiffPage(
+          repoPath,
+          params.cursor,
+          budget,
+          requestedBytes,
+          requestedTokens,
+        );
+      if (params.action === 'read' && params.cursor.startsWith('ctx-read-page-v1-'))
+        return continueFullReadPage(
+          repoPath,
+          params.cursor,
+          budget,
+          requestedBytes,
+          requestedTokens,
+        );
+      return continuePackage(repoPath, params, budget, requestedBytes, requestedTokens);
+    }
+    if (params.action === 'changes' && params.snapshot_id)
+      return buildSnapshotDiffPage(
+        repoPath,
+        params.snapshot_id,
+        budget,
+        requestedBytes,
+        requestedTokens,
+      );
+    if (params.action === 'changes' && params.base_ref)
+      return buildGitChanges(repoPath, params, budget, requestedBytes, requestedTokens);
+    if (params.action === 'read' && (params.format ?? 'outline') === 'full')
+      return buildFullRead(
+        repo,
+        repoPath,
+        params,
+        runtime,
+        budget,
+        requestedBytes,
+        requestedTokens,
+      );
+    if (params.action === 'read' && params.format === 'symbol')
+      return buildSymbolRead(
+        repo,
+        repoPath,
+        params,
+        runtime,
+        budget,
+        requestedBytes,
+        requestedTokens,
+      );
+    const result =
+      params.action === 'context'
+        ? await buildContext(repo, repoPath, params, runtime)
+        : params.action === 'read'
+          ? await buildRead(repo, repoPath, params, runtime)
+          : await buildChanges(repo, repoPath, params);
+    const complete = structuredClone(result);
+    const cursorReserve = params.action === 'context' ? 260 : 120;
+    result.continuationCursor = `ctx-page-v2-${'0'.repeat(cursorReserve)}`;
+    const fitted = fitPackageBudget(result, budget, requestedBytes, requestedTokens);
+    updateReadRange(fitted);
+    return addContinuationIfNeeded(repoPath, params.action, complete, fitted);
+  } finally {
+    releaseCursorProtection();
+  }
+}
+
+function protectActiveContextCursor(params: ContextParams): () => void {
+  const protectedReads = new Set<ReadSnapshot>();
+  const releaseReaders: Array<() => void> = [];
+  const protectRead = (snapshot: ReadSnapshot | undefined): void => {
+    if (
+      !snapshot ||
+      protectedReads.has(snapshot) ||
+      (snapshot.activeReaders === 0 && snapshot.lastAccessAt + SNAPSHOT_TTL_MS <= Date.now())
+    )
+      return;
+    protectedReads.add(snapshot);
+    snapshot.activeReaders += 1;
+    touchReadSnapshot(snapshot);
+    releaseReaders.push(() => {
+      snapshot.activeReaders = Math.max(0, snapshot.activeReaders - 1);
+      touchReadSnapshot(snapshot);
+    });
+  };
+  const protectPackage = (spool: PackageDiskSpool | undefined): void => {
+    if (!spool || (spool.activeReaders === 0 && spool.lastAccessAt + SNAPSHOT_TTL_MS <= Date.now()))
+      return;
+    spool.activeReaders += 1;
+    spool.lastAccessAt = Date.now();
+    schedulePackageSpoolExpiry(spool);
+    releaseReaders.push(() => {
+      spool.activeReaders = Math.max(0, spool.activeReaders - 1);
+      schedulePackageSpoolExpiry(spool);
+    });
+    protectRead(
+      typeof spool.metadata.snapshotId === 'string'
+        ? readSnapshots.get(spool.metadata.snapshotId)
+        : undefined,
+    );
+  };
+  const protectGit = (spool: GitChangeSpool | undefined): void => {
+    if (!spool || (spool.activeReaders === 0 && spool.lastAccessAt + SNAPSHOT_TTL_MS <= Date.now()))
+      return;
+    spool.activeReaders += 1;
+    spool.lastAccessAt = Date.now();
+    scheduleGitChangeSpoolExpiry(spool);
+    releaseReaders.push(() => {
+      spool.activeReaders = Math.max(0, spool.activeReaders - 1);
+      scheduleGitChangeSpoolExpiry(spool);
+    });
+  };
+
+  try {
+    if (params.cursor?.startsWith('ctx-page-v2-')) {
+      const state = decodePackageCursor(params.cursor);
+      protectPackage(packageSpools.get(state.spoolId));
+    } else if (params.cursor?.startsWith('ctx-read-page-v1-')) {
+      const state = decodeReadPageCursor(params.cursor);
+      protectRead(readSnapshots.get(state.snapshotId));
+    } else if (params.cursor?.startsWith('ctx-snapshot-diff-v1-')) {
+      const state = decodeSnapshotDiffCursor(params.cursor);
+      protectRead(readSnapshots.get(state.baseSnapshotId));
+      protectRead(readSnapshots.get(state.currentSnapshotId));
+    } else if (params.cursor?.startsWith('ctx-change-v1-')) {
+      const state = decodeGitChangeCursor(params.cursor);
+      protectGit(changeSpools.get(state.spoolId));
+    } else if (params.action === 'changes' && params.snapshot_id) {
+      protectRead(readSnapshots.get(params.snapshot_id));
+    }
+  } catch (error) {
+    for (const release of releaseReaders.reverse()) release();
+    throw error;
+  }
+  return () => {
+    for (const release of releaseReaders.reverse()) release();
+  };
+}
+
+async function buildContext(
+  repo: ContextRepo,
+  repoPath: string,
+  params: ContextParams,
+  runtime: ContextRuntime,
+): Promise<Record<string, unknown>> {
+  const warnings: string[] = [];
+  let report: ExploreReport;
+  try {
+    report = (await gnExplore(repo.id, {
+      query: params.query as string,
+      depth: 'balanced',
+      includeSkeletons: false,
+      includeCitations: false,
+      profile: 'retrieval-diagnostics',
+      ...(params.read_mode ? { read_mode: params.read_mode as 'committed' } : {}),
+    })) as ExploreReport;
+    warnings.push(...report.warnings);
+  } catch (error) {
+    warnings.push(`Graph retrieval failed: ${errorText(error)}.`);
+    return {
+      version: 1,
+      action: 'context',
+      query: params.query,
+      graph: { status: 'unavailable', readMode: params.read_mode ?? 'workspace' },
+      capabilities: { embeddings: 'unknown', graph: 'unavailable' },
+      files: [],
+      symbols: [],
+      relationships: [],
+      tests: [],
+      excerpts: [],
+      warnings,
+      truncation: { files: 0, symbols: 0, relationships: 0, tests: 0, excerpts: 0 },
+    };
+  }
+
+  let committedSource: CommittedIndexSource | undefined;
+  if (params.read_mode === 'committed') {
+    try {
+      committedSource = await resolveCommittedIndexSource(repo, repoPath, runtime);
+    } catch (error) {
+      warnings.push(`Committed source excerpts unavailable: ${errorText(error)}.`);
+    }
+  }
+
+  const rankedSymbols = report.topSymbols;
+  const files: Array<Record<string, unknown>> = [];
+  const symbols: Array<Record<string, unknown>> = [];
+  const relationships: Array<Record<string, unknown>> = [];
+  const tests: Array<Record<string, unknown>> = [];
+  const excerpts: Array<Record<string, unknown>> = [];
+  let omittedUnsafePaths = 0;
+  const candidateFiles = new Set(
+    rankedSymbols.map((symbol) => normalizeSafePath(symbol.filePath)).filter(Boolean),
+  );
+  const sourceSnapshots = new Map<string, ReadSnapshot>();
+
+  try {
+    for (const [rankIndex, ranked] of rankedSymbols.entries()) {
+      const safePath = normalizeSafePath(ranked.filePath);
+      if (!safePath) {
+        omittedUnsafePaths += 1;
+        continue;
+      }
+      if (!files.some((file) => file.path === safePath)) {
+        files.push({
+          path: safePath,
+          rank: rankIndex + 1,
+          reason: `Contains top-ranked symbol ${ranked.name || ranked.nodeId}.`,
+          source: 'graph-index',
+        });
+      }
+      const symbolBase = {
+        uid: ranked.nodeId,
+        name: ranked.name,
+        kind: ranked.nodeId.split(':', 1)[0],
+        path: safePath,
+        rank: rankIndex + 1,
+        reason: `Ranked ${rankIndex + 1} for the query by OntoIndex retrieval.`,
+        source: 'graph-index',
+      };
+
+      let detail: Record<string, unknown> | undefined;
+      try {
+        detail = asRecord(
+          await runtime.callTool('context', {
+            repo: repoPath,
+            uid: ranked.nodeId,
+            include_content: false,
+          }),
+        );
+      } catch (error) {
+        warnings.push(
+          `Symbol context unavailable for ${ranked.name || ranked.nodeId}: ${errorText(error)}.`,
+        );
+      }
+      const resolved = asRecord(detail?.symbol);
+      const startLine = graphSourceLine(
+        resolved?.startLine,
+        safePath,
+        resolved?.type ?? resolved?.kind,
+      );
+      const endLine = graphSourceLine(
+        resolved?.endLine,
+        safePath,
+        resolved?.type ?? resolved?.kind,
+      );
+      symbols.push({
+        ...symbolBase,
+        ...(startLine ? { startLine } : {}),
+        ...(endLine ? { endLine } : {}),
+        calls: summarizeCallEvidence(detail),
+      });
+
+      if (detail) {
+        for (const [direction, rows] of [
+          ['incoming', detail.incoming],
+          ['outgoing', detail.outgoing],
+        ] as const) {
+          for (const [relationType, items] of Object.entries(asRecord(rows) ?? {})) {
+            if (!Array.isArray(items)) continue;
+            for (const item of items) {
+              const related = asRecord(item);
+              if (!related) continue;
+              const relatedPath = normalizeSafePath(related.filePath);
+              if (!relatedPath) continue;
+              const row = {
+                from: ranked.name || ranked.nodeId,
+                direction,
+                type: relationType,
+                name: related.name,
+                uid: related.uid,
+                path: relatedPath,
+                reason: `${direction} ${relationType} graph relationship from ${ranked.name || ranked.nodeId}.`,
+              };
+              relationships.push(row);
+              if (isConventionalTestPath(relatedPath)) {
+                tests.push({
+                  path: relatedPath,
+                  symbol: row.from,
+                  reason: 'Related graph node is in a conventional test/spec path.',
+                });
+              }
+            }
+          }
+        }
+        if (
+          detail.contextCompleteness &&
+          asRecord(detail.contextCompleteness)?.truncated === true
+        ) {
+          warnings.push(
+            `Relationships for ${ranked.name || ranked.nodeId} were truncated by the symbol-context limit.`,
+          );
+        }
+        if (resolved && startLine && (params.read_mode !== 'committed' || committedSource)) {
+          try {
+            let source = sourceSnapshots.get(safePath);
+            if (!source) {
+              source = committedSource
+                ? await createCommittedReadSnapshot(
+                    repo,
+                    repoPath,
+                    safePath,
+                    runtime,
+                    committedSource,
+                  )
+                : await createWorkspaceReadSnapshot(repoPath, safePath);
+              source.activeReaders += 1;
+              touchReadSnapshot(source);
+              sourceSnapshots.set(safePath, source);
+            }
+            if (source.binary) {
+              warnings.push(`Source excerpt unavailable for ${safePath}: source is binary.`);
+              continue;
+            }
+            const firstLine = Math.max(1, startLine - 2);
+            const lastLine = Math.min(
+              source.totalLines,
+              Math.max(startLine + 8, Math.min(endLine || startLine, startLine + 15)),
+            );
+            const excerpt = await readSnapshotLines(source, firstLine, lastLine, 2);
+            const excerptText = excerpt.lines
+              .map((line) => `${line.line}: ${line.text}`)
+              .join('\n');
+            const excerptBase = {
+              path: safePath,
+              startLine: firstLine,
+              endLine: lastLine,
+              source: source.source,
+              ...(source.indexedCommit ? { indexedCommit: source.indexedCommit } : {}),
+              reason: `Source excerpt around ranked symbol ${ranked.name || ranked.nodeId}.`,
+            };
+            if (
+              !excerpt.truncated &&
+              excerpt.lines.every((line) => !line.part) &&
+              Buffer.byteLength(excerptText, 'utf8') <= SOURCE_LINE_PART_BYTES * 8
+            ) {
+              excerpts.push({ ...excerptBase, content: excerptText });
+            } else {
+              for (const line of excerpt.lines) {
+                excerpts.push({
+                  ...excerptBase,
+                  line: line.line,
+                  ...(line.part ? { part: line.part } : {}),
+                  content: `${line.line}: ${line.text}`,
+                  ...(excerpt.truncated ? { truncated: true } : {}),
+                });
+              }
+              if (excerpt.truncated)
+                warnings.push(
+                  `Context excerpt on a long source line was capped for ${safePath}; use gn_context(action: "read", format: "full") to continue.`,
+                );
+            }
+          } catch (error) {
+            warnings.push(`Source excerpt unavailable for ${safePath}: ${errorText(error)}.`);
+          }
+        }
+      }
+    }
+  } finally {
+    await Promise.all(
+      [...sourceSnapshots.values()].map(async (snapshot) => {
+        snapshot.activeReaders = Math.max(0, snapshot.activeReaders - 1);
+        await removeReadSnapshot(snapshot);
+      }),
+    );
+  }
+
+  if (omittedUnsafePaths > 0)
+    warnings.push(
+      `${omittedUnsafePaths} graph paths were omitted by the repository path safety filter.`,
+    );
+  const retrievalWarnings = report.retrievalDiagnostics?.warnings ?? [];
+  warnings.push(...retrievalWarnings);
+  const embeddingUnavailable = [
+    ...warnings,
+    report.retrievalDiagnostics?.vectorBackend?.fallbackReason ?? '',
+  ].some((warning) =>
+    /embedding|vector.*(missing|unavailable|not populated)|no seed vectors/i.test(warning),
+  );
+  const graphStatus =
+    report.topSymbols.length > 0 || report.topProcesses.length > 0
+      ? warnings.some((warning) =>
+          /query primitive failed|index freshness stale|graph.*unavailable/i.test(warning),
+        )
+        ? 'degraded'
+        : 'available'
+      : 'degraded';
+  if (
+    graphStatus === 'degraded' &&
+    report.topSymbols.length === 0 &&
+    report.topProcesses.length === 0
+  ) {
+    warnings.push(
+      'Graph retrieval returned no symbols or processes; no ranked graph evidence is included.',
+    );
+  }
+  if (!embeddingUnavailable && !report.retrievalDiagnostics?.vectorBackend) {
+    warnings.push(
+      'Embedding availability was not reported; graph and lexical retrieval do not require embeddings.',
+    );
+  }
+
+  return {
+    version: 1,
+    action: 'context',
+    query: params.query,
+    graph: {
+      status: graphStatus,
+      readMode: params.read_mode ?? 'workspace',
+      ...(committedSource
+        ? { indexedCommit: committedSource.commit, generationId: committedSource.generationId }
+        : repo.lastCommit
+          ? { indexedCommit: repo.lastCommit }
+          : {}),
+      ...(params.read_mode === 'committed'
+        ? {
+            source: committedSource ? 'committed-index' : 'unverified-indexed-source',
+            sourceProvenance: committedSource ? 'commit' : 'unverified',
+          }
+        : { source: 'prepared-workspace' }),
+    },
+    capabilities: {
+      graph: graphStatus,
+      embeddings: embeddingUnavailable ? 'unavailable' : 'unknown',
+      embeddingsRequired: false,
+    },
+    topProcesses: report.topProcesses.map((process, index) => ({
+      name: process.name,
+      rank: index + 1,
+      reason: `Ranked process for the query; retrieval score ${process.relevanceScore}.`,
+      keySymbols: process.keySymbols,
+    })),
+    files,
+    symbols,
+    relationships: dedupeRecords(
+      relationships,
+      (row) => `${row.from}:${row.direction}:${row.type}:${row.uid}`,
+    ),
+    tests: dedupeRecords(tests, (row) => `${row.path}:${row.symbol}`),
+    excerpts,
+    warnings: uniqueStrings(warnings),
+    truncation: {
+      files: Math.max(0, candidateFiles.size - files.length),
+      symbols: Math.max(0, report.topSymbols.length - symbols.length),
+      relationships: 0,
+      tests: 0,
+      excerpts: Math.max(0, symbols.length - excerpts.length),
+      relationshipLimitReached: false,
+    },
+  };
+}
+
+async function buildFullRead(
+  repo: ContextRepo,
+  repoPath: string,
+  params: ContextParams,
+  runtime: ContextRuntime,
+  budget: number,
+  requestedBytes: number,
+  requestedTokens: number,
+): Promise<Record<string, unknown>> {
+  const snapshot =
+    params.read_mode === 'committed'
+      ? await createCommittedReadSnapshot(repo, repoPath, params.path as string, runtime)
+      : await createWorkspaceReadSnapshot(repoPath, params.path as string);
+  snapshot.activeReaders += 1;
+  touchReadSnapshot(snapshot);
+  try {
+    return await buildFullReadPage(
+      snapshot,
+      {
+        snapshotId: snapshot.id,
+        kind: snapshot.binary ? 'binary' : 'text',
+        byteOffset: 0,
+        line: 1,
+        partIndex: 0,
+        partByteOffset: 0,
+        linePartCount: 0,
+      },
+      budget,
+      requestedBytes,
+      requestedTokens,
+    );
+  } finally {
+    snapshot.activeReaders = Math.max(0, snapshot.activeReaders - 1);
+    touchReadSnapshot(snapshot);
+  }
+}
+
+async function continueFullReadPage(
+  repoPath: string,
+  cursor: string,
+  budget: number,
+  requestedBytes: number,
+  requestedTokens: number,
+): Promise<Record<string, unknown>> {
+  const state = decodeReadPageCursor(cursor);
+  const snapshot = readSnapshots.get(state.snapshotId);
+  if (!snapshot)
+    throw new Error(
+      'Read continuation cursor is unknown or expired; call gn_context(action: "read") again.',
+    );
+  if (snapshot.repoPath !== repoPath)
+    throw new Error('Read continuation cursor belongs to a different repository.');
+  if ((snapshot.binary ? 'binary' : 'text') !== state.kind)
+    throw new Error('Read continuation cursor does not match its source snapshot.');
+
+  snapshot.activeReaders += 1;
+  touchReadSnapshot(snapshot);
+  try {
+    return await buildFullReadPage(snapshot, state, budget, requestedBytes, requestedTokens);
+  } finally {
+    snapshot.activeReaders = Math.max(0, snapshot.activeReaders - 1);
+    touchReadSnapshot(snapshot);
+  }
+}
+
+async function buildFullReadPage(
+  snapshot: ReadSnapshot,
+  initialState: ReadPageCursorState,
+  budget: number,
+  requestedBytes: number,
+  requestedTokens: number,
+): Promise<Record<string, unknown>> {
+  const plan = snapshot.readPlan;
+  const endByte = plan?.endByte ?? snapshot.byteLength;
+  const endLine = plan?.endLine ?? snapshot.totalLines;
+  const result: Record<string, unknown> = {
+    version: 1,
+    action: 'read',
+    format: plan?.format ?? 'full',
+    path: snapshot.filePath,
+    provenance: {
+      source: snapshot.source,
+      sha256: snapshot.sha256,
+      readMode: snapshot.source === 'committed-index' ? 'committed' : 'workspace',
+      ...(snapshot.indexedCommit ? { indexedCommit: snapshot.indexedCommit } : {}),
+    },
+    snapshotId: snapshot.id,
+    snapshotVersion: 1,
+    totalLines: snapshot.totalLines,
+    byteLength: snapshot.byteLength,
+    binary: snapshot.binary,
+    warnings: plan?.warnings ?? [],
+    truncation: snapshot.binary
+      ? { omittedBinaryChunks: 0 }
+      : { omittedLines: 0, omittedLineParts: 0 },
+    ...(plan ? { status: 'found', symbol: plan.symbol } : {}),
+    ...(snapshot.binary
+      ? {
+          status: 'binary',
+          range: { startByte: initialState.byteOffset, endByte: initialState.byteOffset },
+          binaryChunks: [],
+        }
+      : {
+          range: {
+            startLine: initialState.line,
+            endLine: initialState.line,
+            ...(plan ? { source: 'indexed-symbol-range' } : {}),
+          },
+          lines: [],
+        }),
+  };
+
+  let page = fitPackageBudget(structuredClone(result), budget, requestedBytes, requestedTokens);
+  let state = initialState;
+  let returnedCount = 0;
+  const input = state.byteOffset >= endByte ? undefined : await fs.open(snapshot.contentPath, 'r');
+  try {
+    while (input && state.byteOffset < endByte) {
+      const next =
+        state.kind === 'binary'
+          ? await readNextBinaryChunk(input, snapshot, state)
+          : await readNextTextPart(input, snapshot, state, endByte);
+      if (!next) break;
+      const hasMore = next.state.byteOffset < endByte;
+      const candidate = structuredClone(page);
+      const arrayName = snapshot.binary ? 'binaryChunks' : 'lines';
+      const candidateItems = candidate[arrayName] as Array<Record<string, unknown>>;
+      candidateItems.push(next.value);
+      if (hasMore) candidate.continuationCursor = encodeReadPageCursor(next.state);
+      else delete candidate.continuationCursor;
+      setReadPageTruncation(candidate, snapshot, next.state, hasMore, endLine);
+
+      const completeCandidate = structuredClone(candidate);
+      const fitted = fitPackageBudget(candidate, budget, requestedBytes, requestedTokens);
+      const fittedCount = Array.isArray(fitted[arrayName]) ? fitted[arrayName].length : 0;
+      if (fittedCount !== returnedCount + 1) {
+        if (returnedCount === 0) {
+          const minimum = completeCandidate;
+          minimum.budget = {
+            requestedBytes,
+            requestedTokens,
+            effectiveBytes: budget,
+            estimatedTokens: 0,
+            returnedBytes: 0,
+            truncated: hasMore,
+          };
+          const minimumBytes = Buffer.byteLength(JSON.stringify(minimum), 'utf8');
+          throw new Error(
+            `The first source item cannot fit within budget_bytes=${budget}; its minimum response is ${minimumBytes} bytes.`,
+          );
+        }
+        break;
+      }
+      page = fitted;
+      state = next.state;
+      returnedCount = fittedCount;
+      if (!hasMore) break;
+    }
+  } finally {
+    await input?.close();
+  }
+
+  if (state.byteOffset < endByte && returnedCount === 0)
+    throw new Error(`The next source item cannot fit within budget_bytes=${budget}.`);
+  if (state.byteOffset < endByte) page.continuationCursor = encodeReadPageCursor(state);
+  else delete page.continuationCursor;
+  setReadPageTruncation(page, snapshot, state, state.byteOffset < endByte, endLine);
+  const budgetInfo = asRecord(page.budget);
+  if (budgetInfo) budgetInfo.truncated = state.byteOffset < endByte;
+  updateReadRange(page);
+  updateBudgetMetrics(page);
+  touchReadSnapshot(snapshot);
+  return page;
+}
+
+function setReadPageTruncation(
+  page: Record<string, unknown>,
+  snapshot: ReadSnapshot,
+  state: ReadPageCursorState,
+  hasMore: boolean,
+  endLine = snapshot.totalLines,
+): void {
+  const truncation = asRecord(page.truncation);
+  if (!truncation) return;
+  if (snapshot.binary) {
+    truncation.omittedBinaryChunks = Math.ceil(
+      Math.max(0, snapshot.byteLength - state.byteOffset) / SOURCE_LINE_PART_BYTES,
+    );
+  } else if (hasMore && state.partIndex > 0) {
+    truncation.omittedLines = Math.max(0, endLine - state.line);
+    truncation.omittedLineParts = Math.max(0, state.linePartCount - state.partIndex);
+  } else {
+    truncation.omittedLines = hasMore ? Math.max(0, endLine - state.line + 1) : 0;
+    truncation.omittedLineParts = 0;
+  }
+}
+
+async function readNextTextPart(
+  input: FileHandle,
+  snapshot: ReadSnapshot,
+  state: ReadPageCursorState,
+  byteLength = snapshot.byteLength,
+  countParts = true,
+): Promise<{ value: Record<string, unknown>; state: ReadPageCursorState } | undefined> {
+  if (state.byteOffset >= byteLength) return undefined;
+  const lookahead = Buffer.alloc(SOURCE_LINE_PART_BYTES + 4);
+  const { bytesRead } = await input.read(
+    lookahead,
+    0,
+    Math.min(lookahead.byteLength, byteLength - state.byteOffset),
+    state.byteOffset,
+  );
+  if (bytesRead === 0) return undefined;
+
+  const newlineOffset = lookahead.indexOf(0x0a, 0);
+  const availableLineBytes = newlineOffset >= 0 ? newlineOffset : bytesRead;
+  let partBytes = Math.min(SOURCE_LINE_PART_BYTES, availableLineBytes);
+  if (partBytes < availableLineBytes) {
+    while (partBytes > 0 && isUtf8ContinuationByte(lookahead[partBytes])) partBytes -= 1;
+  }
+  const lineEndsHere = newlineOffset >= 0 && newlineOffset === partBytes;
+  const endsAtEof = state.byteOffset + partBytes >= byteLength;
+  const nextByteIsNewline = !lineEndsHere && partBytes < bytesRead && lookahead[partBytes] === 0x0a;
+  const continues = !lineEndsHere && !nextByteIsNewline && !endsAtEof;
+  const text = lookahead.subarray(0, partBytes).toString('utf8');
+  const isPart = state.partIndex > 0 || continues;
+  const value: Record<string, unknown> = {
+    line: state.line,
+    text,
+    ...(isPart
+      ? {
+          part: {
+            index: state.partIndex,
+            byteOffset: state.partByteOffset,
+            continues,
+          },
+        }
+      : {}),
+  };
+
+  if (lineEndsHere || nextByteIsNewline) {
+    return {
+      value,
+      state: {
+        ...state,
+        byteOffset: state.byteOffset + partBytes + 1,
+        line: state.line + 1,
+        partIndex: 0,
+        partByteOffset: 0,
+        linePartCount: 0,
+      },
+    };
+  }
+  if (continues) {
+    const linePartCount =
+      countParts && state.partIndex === 0
+        ? await countLineParts(input, state.byteOffset, byteLength)
+        : state.linePartCount;
+    return {
+      value,
+      state: {
+        ...state,
+        byteOffset: state.byteOffset + partBytes,
+        partIndex: state.partIndex + 1,
+        partByteOffset: state.partByteOffset + partBytes,
+        linePartCount,
+      },
+    };
+  }
+  return {
+    value,
+    state: {
+      ...state,
+      byteOffset: byteLength,
+      line: state.line + 1,
+      partIndex: 0,
+      partByteOffset: 0,
+      linePartCount: 0,
+    },
+  };
+}
+
+async function readNextBinaryChunk(
+  input: FileHandle,
+  snapshot: ReadSnapshot,
+  state: ReadPageCursorState,
+): Promise<{ value: Record<string, unknown>; state: ReadPageCursorState } | undefined> {
+  if (state.byteOffset >= snapshot.byteLength) return undefined;
+  const size = Math.min(SOURCE_LINE_PART_BYTES, snapshot.byteLength - state.byteOffset);
+  const bytes = Buffer.alloc(size);
+  const { bytesRead } = await input.read(bytes, 0, size, state.byteOffset);
+  if (bytesRead === 0) return undefined;
+  return {
+    value: {
+      index: Math.floor(state.byteOffset / SOURCE_LINE_PART_BYTES),
+      byteOffset: state.byteOffset,
+      base64: bytes.subarray(0, bytesRead).toString('base64'),
+    },
+    state: { ...state, byteOffset: state.byteOffset + bytesRead },
+  };
+}
+
+async function countLineParts(
+  input: FileHandle,
+  startOffset: number,
+  byteLength: number,
+): Promise<number> {
+  const buffer = Buffer.alloc(64 * 1024);
+  let position = startOffset;
+  let partBytes = 0;
+  let parts = 0;
+  let continuationBytes = 0;
+  while (position < byteLength) {
+    const { bytesRead } = await input.read(
+      buffer,
+      0,
+      Math.min(buffer.byteLength, byteLength - position),
+      position,
+    );
+    if (bytesRead === 0) break;
+    for (let index = 0; index < bytesRead; index += 1) {
+      const byte = buffer[index];
+      if (byte === 0x0a) return parts + 1;
+      if (continuationBytes > 0) {
+        continuationBytes -= 1;
+        continue;
+      }
+      const characterBytes = utf8CharacterWidth(byte);
+      if (partBytes > 0 && partBytes + characterBytes > SOURCE_LINE_PART_BYTES) {
+        parts += 1;
+        partBytes = 0;
+      }
+      partBytes += characterBytes;
+      continuationBytes = characterBytes - 1;
+    }
+    position += bytesRead;
+  }
+  return position > startOffset ? parts + 1 : 0;
+}
+
+interface SnapshotLineRange {
+  start: number;
+  contentEnd: number;
+  nextOffset: number;
+}
+
+async function findSnapshotLineRange(
+  input: FileHandle,
+  byteLength: number,
+  firstLine: number,
+  lastLine: number,
+): Promise<{ startByte: number; endByte: number } | undefined> {
+  if (
+    firstLine < 1 ||
+    lastLine < firstLine ||
+    lastLine > Number.MAX_SAFE_INTEGER ||
+    byteLength === 0
+  )
+    return undefined;
+  let line = 1;
+  let startByte = firstLine === 1 ? 0 : undefined;
+  const buffer = Buffer.alloc(64 * 1024);
+  let position = 0;
+  while (position < byteLength) {
+    const { bytesRead } = await input.read(
+      buffer,
+      0,
+      Math.min(buffer.byteLength, byteLength - position),
+      position,
+    );
+    if (bytesRead === 0) break;
+    for (let index = 0; index < bytesRead; index += 1) {
+      if (buffer[index] !== 0x0a) continue;
+      const afterNewline = position + index + 1;
+      if (line === lastLine && startByte !== undefined) return { startByte, endByte: afterNewline };
+      line += 1;
+      if (line === firstLine) startByte = afterNewline;
+    }
+    position += bytesRead;
+  }
+  if (line === lastLine && startByte !== undefined) return { startByte, endByte: byteLength };
+  return undefined;
+}
+
+async function readSnapshotLines(
+  snapshot: ReadSnapshot,
+  firstLine: number,
+  lastLine: number,
+  maxPartsPerLine: number,
+): Promise<{ lines: Array<Record<string, unknown>>; truncated: boolean }> {
+  if (lastLine < firstLine || firstLine < 1) return { lines: [], truncated: false };
+  const input = await fs.open(snapshot.contentPath, 'r');
+  try {
+    const range = await findSnapshotLineRange(input, snapshot.byteLength, firstLine, lastLine);
+    if (!range) return { lines: [], truncated: false };
+    let state: ReadPageCursorState = {
+      snapshotId: snapshot.id,
+      kind: 'text',
+      byteOffset: range.startByte,
+      line: firstLine,
+      partIndex: 0,
+      partByteOffset: 0,
+      linePartCount: 0,
+    };
+    const lines: Array<Record<string, unknown>> = [];
+    let truncated = false;
+    let partsOnLine = 0;
+    while (state.byteOffset < range.endByte) {
+      const next = await readNextTextPart(input, snapshot, state, range.endByte, false);
+      if (!next) break;
+      const part = asRecord(next.value.part);
+      const partIndex = typeof part?.index === 'number' ? part.index : 0;
+      if (partIndex >= maxPartsPerLine) {
+        truncated = true;
+        const remainder = await readLineRange(input, next.state.byteOffset, range.endByte);
+        state = {
+          ...next.state,
+          byteOffset: remainder?.nextOffset ?? range.endByte,
+          line: next.state.line + 1,
+          partIndex: 0,
+          partByteOffset: 0,
+          linePartCount: 0,
+        };
+        partsOnLine = 0;
+        continue;
+      }
+      lines.push(next.value);
+      if (next.state.line === state.line) partsOnLine += 1;
+      else partsOnLine = 0;
+      state = next.state;
+      if (partsOnLine > maxPartsPerLine)
+        throw new Error('Excerpt reader exceeded its per-line part limit.');
+    }
+    return { lines, truncated };
+  } finally {
+    await input.close();
+  }
+}
+
+async function buildSnapshotDiffPage(
+  repoPath: string,
+  snapshotId: string,
+  budget: number,
+  requestedBytes: number,
+  requestedTokens: number,
+): Promise<Record<string, unknown>> {
+  pruneSnapshots();
+  const base = readSnapshots.get(snapshotId);
+  if (!base)
+    throw new Error('Read snapshot is unknown or expired; call gn_context(action: "read") again.');
+  if (base.repoPath !== repoPath)
+    throw new Error('Read snapshot belongs to a different repository.');
+  base.activeReaders += 1;
+  touchReadSnapshot(base);
+  let current: ReadSnapshot | undefined;
+  let deleteCurrent = false;
+  try {
+    let deleted = false;
+    try {
+      current = await createWorkspaceReadSnapshot(repoPath, base.filePath);
+    } catch (error) {
+      if (
+        !/outside the repository or does not exist|not found|no such file/i.test(errorText(error))
+      )
+        throw error;
+      deleted = true;
+      current = await createEmptyWorkspaceReadSnapshot(repoPath, base.filePath);
+    }
+    current.activeReaders += 1;
+    touchReadSnapshot(current);
+    try {
+      if (!deleted && current.sha256 === base.sha256) {
+        deleteCurrent = true;
+        return fitSnapshotDiffEnvelope(
+          snapshotDiffEnvelope(base, current, deleted, false, [], {
+            files: 0,
+            changeLines: 0,
+            removedLines: 0,
+            addedLines: 0,
+          }),
+          budget,
+          requestedBytes,
+          requestedTokens,
+        );
+      }
+      if (base.binary || current.binary) {
+        deleteCurrent = true;
+        const file: Record<string, unknown> = {
+          path: base.filePath,
+          status: deleted ? 'deleted' : 'modified',
+          binary: true,
+          previousSha256: base.sha256,
+          ...(!deleted ? { currentSha256: current.sha256 } : {}),
+        };
+        return fitSnapshotDiffEnvelope(
+          snapshotDiffEnvelope(base, current, deleted, true, [file], {
+            files: 0,
+            changeLines: 0,
+            removedLines: 0,
+            addedLines: 0,
+          }),
+          budget,
+          requestedBytes,
+          requestedTokens,
+        );
+      }
+
+      const ranges = await locateTextDiff(base, current);
+      const [totalRemovedParts, totalAddedParts] = await Promise.all([
+        countRangeParts(base, ranges.beforeStartByte, ranges.beforeEndByte),
+        countRangeParts(current, ranges.afterStartByte, ranges.afterEndByte),
+      ]);
+      if (totalRemovedParts === 0 && totalAddedParts === 0) {
+        deleteCurrent = true;
+        return fitSnapshotDiffEnvelope(
+          snapshotDiffEnvelope(
+            base,
+            current,
+            deleted,
+            true,
+            [
+              {
+                path: base.filePath,
+                status: deleted ? 'deleted' : 'modified',
+                beforeRange: ranges.beforeRange,
+                afterRange: ranges.afterRange,
+                removed: [],
+                added: [],
+              },
+            ],
+            { files: 0, changeLines: 0, removedLines: 0, addedLines: 0 },
+          ),
+          budget,
+          requestedBytes,
+          requestedTokens,
+        );
+      }
+      const initialState = createInitialSnapshotDiffState(
+        base,
+        current,
+        deleted,
+        ranges,
+        totalRemovedParts,
+        totalAddedParts,
+      );
+      current.snapshotDiffPlan = snapshotDiffPlan(initialState);
+      const result = await emitSnapshotDiffPage(
+        base,
+        current,
+        initialState,
+        budget,
+        requestedBytes,
+        requestedTokens,
+      );
+      deleteCurrent = typeof result.continuationCursor !== 'string';
+      return result;
+    } catch (error) {
+      deleteCurrent = true;
+      throw error;
+    } finally {
+      current.activeReaders = Math.max(0, current.activeReaders - 1);
+      touchReadSnapshot(current);
+    }
+  } finally {
+    base.activeReaders = Math.max(0, base.activeReaders - 1);
+    touchReadSnapshot(base);
+    if (deleteCurrent && current) await removeReadSnapshot(current);
+  }
+}
+
+async function continueSnapshotDiffPage(
+  repoPath: string,
+  cursor: string,
+  budget: number,
+  requestedBytes: number,
+  requestedTokens: number,
+): Promise<Record<string, unknown>> {
+  const state = decodeSnapshotDiffCursor(cursor);
+  const base = readSnapshots.get(state.baseSnapshotId);
+  const current = readSnapshots.get(state.currentSnapshotId);
+  if (!base || !current)
+    throw new Error('Snapshot diff continuation is unknown or expired; rerun read before changes.');
+  if (base.repoPath !== repoPath || current.repoPath !== repoPath)
+    throw new Error('Snapshot diff continuation belongs to a different repository.');
+  if (base.filePath !== current.filePath || current.source !== 'working-tree')
+    throw new Error('Snapshot diff continuation does not match its source files.');
+  validateSnapshotDiffState(state, base, current);
+
+  base.activeReaders += 1;
+  current.activeReaders += 1;
+  touchReadSnapshot(base);
+  touchReadSnapshot(current);
+  let deleteCurrent = false;
+  try {
+    const result = await emitSnapshotDiffPage(
+      base,
+      current,
+      state,
+      budget,
+      requestedBytes,
+      requestedTokens,
+    );
+    deleteCurrent = typeof result.continuationCursor !== 'string';
+    return result;
+  } finally {
+    base.activeReaders = Math.max(0, base.activeReaders - 1);
+    current.activeReaders = Math.max(0, current.activeReaders - 1);
+    touchReadSnapshot(base);
+    touchReadSnapshot(current);
+    if (deleteCurrent) await removeReadSnapshot(current);
+  }
+}
+
+async function createEmptyWorkspaceReadSnapshot(
+  repoPath: string,
+  filePath: string,
+): Promise<ReadSnapshot> {
+  async function* emptySource(): AsyncGenerator<Buffer> {}
+  return createReadSnapshotFromStream(repoPath, filePath, emptySource(), 'working-tree', 0);
+}
+
+function snapshotDiffEnvelope(
+  base: ReadSnapshot,
+  current: ReadSnapshot,
+  deleted: boolean,
+  changed: boolean,
+  files: Array<Record<string, unknown>>,
+  truncation: Record<string, number>,
+): Record<string, unknown> {
+  return {
+    version: 1,
+    action: 'changes',
+    source: 'read-snapshot',
+    base: {
+      snapshotId: base.id,
+      path: base.filePath,
+      source: base.source,
+      sha256: base.sha256,
+      ...(base.indexedCommit ? { indexedCommit: base.indexedCommit } : {}),
+    },
+    current: {
+      path: base.filePath,
+      status: deleted ? 'deleted' : 'present',
+      source: 'working-tree',
+      ...(!deleted ? { sha256: current.sha256 } : {}),
+    },
+    changed,
+    files,
+    warnings: [],
+    truncation,
+  };
+}
+
+function fitSnapshotDiffEnvelope(
+  result: Record<string, unknown>,
+  budget: number,
+  requestedBytes: number,
+  requestedTokens: number,
+): Record<string, unknown> {
+  const fitted = fitPackageBudget(result, budget, requestedBytes, requestedTokens);
+  updateBudgetMetrics(fitted);
+  return fitted;
+}
+
+interface TextDiffRanges {
+  prefixLines: number;
+  suffixLines: number;
+  beforeStartByte: number;
+  beforeEndByte: number;
+  afterStartByte: number;
+  afterEndByte: number;
+  beforeRange: { startLine: number; endLine: number };
+  afterRange: { startLine: number; endLine: number };
+}
+
+async function locateTextDiff(base: ReadSnapshot, current: ReadSnapshot): Promise<TextDiffRanges> {
+  const before = await fs.open(base.contentPath, 'r');
+  const after = await fs.open(current.contentPath, 'r');
+  try {
+    const beforeScanBuffer = Buffer.alloc(64 * 1024);
+    const afterScanBuffer = Buffer.alloc(64 * 1024);
+    const beforeCompareBuffer = Buffer.alloc(64 * 1024);
+    const afterCompareBuffer = Buffer.alloc(64 * 1024);
+    let beforeOffset = 0;
+    let afterOffset = 0;
+    let prefixLines = 0;
+    const maximumPrefix = Math.min(base.totalLines, current.totalLines);
+    while (prefixLines < maximumPrefix) {
+      const beforeLine = await readLineRange(
+        before,
+        beforeOffset,
+        base.byteLength,
+        beforeScanBuffer,
+      );
+      const afterLine = await readLineRange(
+        after,
+        afterOffset,
+        current.byteLength,
+        afterScanBuffer,
+      );
+      if (
+        !beforeLine ||
+        !afterLine ||
+        !(await lineRangesEqual(
+          before,
+          beforeLine,
+          after,
+          afterLine,
+          beforeCompareBuffer,
+          afterCompareBuffer,
+        ))
+      )
+        break;
+      prefixLines += 1;
+      beforeOffset = beforeLine.nextOffset;
+      afterOffset = afterLine.nextOffset;
+    }
+
+    let suffixLines = 0;
+    let beforeSuffixStart = base.byteLength;
+    let afterSuffixStart = current.byteLength;
+    const beforeReverseBuffer = Buffer.alloc(64 * 1024);
+    const afterReverseBuffer = Buffer.alloc(64 * 1024);
+    const beforeFinalByte = Buffer.alloc(1);
+    const afterFinalByte = Buffer.alloc(1);
+    const maximumSuffix = Math.min(base.totalLines - prefixLines, current.totalLines - prefixLines);
+    while (suffixLines < maximumSuffix) {
+      const beforeLine = await readPreviousLineRange(
+        before,
+        beforeSuffixStart,
+        beforeOffset,
+        beforeReverseBuffer,
+        beforeFinalByte,
+      );
+      const afterLine = await readPreviousLineRange(
+        after,
+        afterSuffixStart,
+        afterOffset,
+        afterReverseBuffer,
+        afterFinalByte,
+      );
+      if (
+        !beforeLine ||
+        !afterLine ||
+        !(await lineRangesEqual(
+          before,
+          beforeLine,
+          after,
+          afterLine,
+          beforeCompareBuffer,
+          afterCompareBuffer,
+        ))
+      )
+        break;
+      suffixLines += 1;
+      beforeSuffixStart = beforeLine.start;
+      afterSuffixStart = afterLine.start;
+    }
+
+    return {
+      prefixLines,
+      suffixLines,
+      beforeStartByte: beforeOffset,
+      beforeEndByte: beforeSuffixStart,
+      afterStartByte: afterOffset,
+      afterEndByte: afterSuffixStart,
+      beforeRange: {
+        startLine: prefixLines + 1,
+        endLine: base.totalLines - suffixLines,
+      },
+      afterRange: {
+        startLine: prefixLines + 1,
+        endLine: current.totalLines - suffixLines,
+      },
+    };
+  } finally {
+    await Promise.all([before.close(), after.close()]);
+  }
+}
+
+async function readLineRange(
+  input: FileHandle,
+  start: number,
+  byteLength: number,
+  buffer = Buffer.alloc(64 * 1024),
+): Promise<SnapshotLineRange | undefined> {
+  if (start >= byteLength) return undefined;
+  let position = start;
+  while (position < byteLength) {
+    const { bytesRead } = await input.read(
+      buffer,
+      0,
+      Math.min(buffer.byteLength, byteLength - position),
+      position,
+    );
+    if (bytesRead === 0) break;
+    const newline = buffer.indexOf(0x0a, 0);
+    if (newline >= 0 && newline < bytesRead) {
+      return {
+        start,
+        contentEnd: position + newline,
+        nextOffset: position + newline + 1,
+      };
+    }
+    position += bytesRead;
+  }
+  return { start, contentEnd: byteLength, nextOffset: byteLength };
+}
+
+async function readPreviousLineRange(
+  input: FileHandle,
+  end: number,
+  lowerBound: number,
+  buffer = Buffer.alloc(64 * 1024),
+  finalByte = Buffer.alloc(1),
+): Promise<SnapshotLineRange | undefined> {
+  if (end <= lowerBound) return undefined;
+  const originalEnd = end;
+  let contentEnd = end;
+  const finalRead = await input.read(finalByte, 0, 1, end - 1);
+  if (finalRead.bytesRead === 1 && finalByte[0] === 0x0a) contentEnd -= 1;
+
+  let position = contentEnd;
+  let lineStart = lowerBound;
+  while (position > lowerBound) {
+    const chunkStart = Math.max(lowerBound, position - buffer.byteLength);
+    const { bytesRead } = await input.read(buffer, 0, position - chunkStart, chunkStart);
+    if (bytesRead === 0) break;
+    for (let index = bytesRead - 1; index >= 0; index -= 1) {
+      if (buffer[index] === 0x0a) {
+        lineStart = chunkStart + index + 1;
+        position = lowerBound;
+        break;
+      }
+    }
+    if (position === lowerBound) break;
+    position = chunkStart;
+  }
+  return { start: lineStart, contentEnd, nextOffset: originalEnd };
+}
+
+async function lineRangesEqual(
+  before: FileHandle,
+  beforeRange: SnapshotLineRange,
+  after: FileHandle,
+  afterRange: SnapshotLineRange,
+  beforeBuffer = Buffer.alloc(64 * 1024),
+  afterBuffer = Buffer.alloc(64 * 1024),
+): Promise<boolean> {
+  const length = beforeRange.contentEnd - beforeRange.start;
+  if (length !== afterRange.contentEnd - afterRange.start) return false;
+  let compared = 0;
+  while (compared < length) {
+    const size = Math.min(beforeBuffer.byteLength, length - compared);
+    const [beforeRead, afterRead] = await Promise.all([
+      before.read(beforeBuffer, 0, size, beforeRange.start + compared),
+      after.read(afterBuffer, 0, size, afterRange.start + compared),
+    ]);
+    if (beforeRead.bytesRead !== size || afterRead.bytesRead !== size) return false;
+    if (!beforeBuffer.subarray(0, size).equals(afterBuffer.subarray(0, size))) return false;
+    compared += size;
+  }
+  return true;
+}
+
+async function countRangeParts(
+  snapshot: ReadSnapshot,
+  start: number,
+  end: number,
+): Promise<number> {
+  if (end <= start) return 0;
+  const input = await fs.open(snapshot.contentPath, 'r');
+  try {
+    let position = start;
+    let total = 0;
+    let partBytes = 0;
+    let partsInLine = 0;
+    let lineHasBytes = false;
+    let continuationBytes = 0;
+    const buffer = Buffer.alloc(64 * 1024);
+    while (position < end) {
+      const { bytesRead } = await input.read(
+        buffer,
+        0,
+        Math.min(buffer.byteLength, end - position),
+        position,
+      );
+      if (bytesRead === 0) break;
+      for (let index = 0; index < bytesRead; index += 1) {
+        const byte = buffer[index];
+        if (byte === 0x0a) {
+          total += partsInLine + 1;
+          partBytes = 0;
+          partsInLine = 0;
+          lineHasBytes = false;
+          continuationBytes = 0;
+          continue;
+        }
+        lineHasBytes = true;
+        if (continuationBytes > 0) {
+          continuationBytes -= 1;
+          continue;
+        }
+        const characterBytes = utf8CharacterWidth(byte);
+        if (partBytes > 0 && partBytes + characterBytes > SOURCE_LINE_PART_BYTES) {
+          partsInLine += 1;
+          partBytes = 0;
+        }
+        partBytes += characterBytes;
+        continuationBytes = characterBytes - 1;
+      }
+      position += bytesRead;
+    }
+    if (lineHasBytes) total += partsInLine + 1;
+    return total;
+  } finally {
+    await input.close();
+  }
+}
+
+function createInitialSnapshotDiffState(
+  base: ReadSnapshot,
+  current: ReadSnapshot,
+  deleted: boolean,
+  ranges: TextDiffRanges,
+  totalRemovedParts: number,
+  totalAddedParts: number,
+): SnapshotDiffCursorState {
+  const phase = totalRemovedParts > 0 ? 'removed' : 'added';
+  return {
+    baseSnapshotId: base.id,
+    currentSnapshotId: current.id,
+    phase,
+    deleted,
+    prefixLines: ranges.prefixLines,
+    suffixLines: ranges.suffixLines,
+    beforeStartByte: ranges.beforeStartByte,
+    beforeEndByte: ranges.beforeEndByte,
+    afterStartByte: ranges.afterStartByte,
+    afterEndByte: ranges.afterEndByte,
+    totalRemovedParts,
+    totalAddedParts,
+    removedEmitted: 0,
+    addedEmitted: 0,
+    byteOffset: phase === 'removed' ? ranges.beforeStartByte : ranges.afterStartByte,
+    line: ranges.prefixLines + 1,
+    partIndex: 0,
+    partByteOffset: 0,
+    linePartCount: 0,
+  };
+}
+
+function snapshotDiffPlan(state: SnapshotDiffCursorState): SnapshotDiffPlan {
+  return {
+    baseSnapshotId: state.baseSnapshotId,
+    deleted: state.deleted,
+    prefixLines: state.prefixLines,
+    suffixLines: state.suffixLines,
+    beforeStartByte: state.beforeStartByte,
+    beforeEndByte: state.beforeEndByte,
+    afterStartByte: state.afterStartByte,
+    afterEndByte: state.afterEndByte,
+    totalRemovedParts: state.totalRemovedParts,
+    totalAddedParts: state.totalAddedParts,
+  };
+}
+
+async function emitSnapshotDiffPage(
+  base: ReadSnapshot,
+  current: ReadSnapshot,
+  initialState: SnapshotDiffCursorState,
+  budget: number,
+  requestedBytes: number,
+  requestedTokens: number,
+): Promise<Record<string, unknown>> {
+  const file: Record<string, unknown> = {
+    path: base.filePath,
+    status: initialState.deleted ? 'deleted' : 'modified',
+    beforeRange: {
+      startLine: initialState.prefixLines + 1,
+      endLine: base.totalLines - initialState.suffixLines,
+    },
+    afterRange: {
+      startLine: initialState.prefixLines + 1,
+      endLine: current.totalLines - initialState.suffixLines,
+    },
+    removed: [],
+    added: [],
+  };
+  const result = snapshotDiffEnvelope(base, current, initialState.deleted, true, [file], {
+    files: 0,
+    changeLines: 0,
+    removedLines: initialState.totalRemovedParts - initialState.removedEmitted,
+    addedLines: initialState.totalAddedParts - initialState.addedEmitted,
+  });
+  let state: SnapshotDiffCursorState | undefined = hasMoreSnapshotDiff(initialState)
+    ? initialState
+    : undefined;
+  if (state) result.continuationCursor = encodeSnapshotDiffCursor(state);
+  let page = fitPackageBudget(structuredClone(result), budget, requestedBytes, requestedTokens);
+  let returnedRemoved = 0;
+  let returnedAdded = 0;
+  let acceptedCount = 0;
+  const before = await fs.open(base.contentPath, 'r');
+  const after = await fs.open(current.contentPath, 'r');
+  try {
+    while (state) {
+      const isRemoved = state.phase === 'removed';
+      const source = isRemoved ? base : current;
+      const input = isRemoved ? before : after;
+      const endOffset = isRemoved ? state.beforeEndByte : state.afterEndByte;
+      const readState: ReadPageCursorState = {
+        snapshotId: source.id,
+        kind: 'text',
+        byteOffset: state.byteOffset,
+        line: state.line,
+        partIndex: state.partIndex,
+        partByteOffset: state.partByteOffset,
+        linePartCount: state.linePartCount,
+      };
+      const next = await readNextTextPart(input, source, readState, endOffset);
+      if (!next)
+        throw new Error(
+          'Snapshot diff ended before its recorded line range; rerun read and changes.',
+        );
+      const nextState = advanceSnapshotDiffState(state, next.state);
+      const candidate = structuredClone(page);
+      const candidateFiles = candidate.files as Array<Record<string, unknown>>;
+      const candidateFile = candidateFiles[0];
+      const field = isRemoved ? 'removed' : 'added';
+      const values = candidateFile[field] as unknown[];
+      values.push(next.value.part ? next.value : next.value.text);
+      if (nextState) candidate.continuationCursor = encodeSnapshotDiffCursor(nextState);
+      else delete candidate.continuationCursor;
+      setSnapshotDiffTruncation(candidate, nextState);
+      const completeCandidate = structuredClone(candidate);
+      const fitted = fitPackageBudget(candidate, budget, requestedBytes, requestedTokens);
+      const fittedFile = asRecord(Array.isArray(fitted.files) ? fitted.files[0] : undefined);
+      const fittedCount = Array.isArray(fittedFile?.[field]) ? fittedFile[field].length : 0;
+      const priorCount = isRemoved ? returnedRemoved : returnedAdded;
+      if (fittedCount !== priorCount + 1) {
+        if (acceptedCount === 0) {
+          const minimumBytes = measureBudgetedResponseBytes(
+            completeCandidate,
+            budget,
+            requestedBytes,
+            requestedTokens,
+          );
+          throw new Error(
+            `The first changed line part cannot fit within effective budget_bytes=${budget}; its minimum response is ${minimumBytes} bytes. Increase budget_bytes and token_budget.`,
+          );
+        }
+        break;
+      }
+      page = fitted;
+      if (isRemoved) returnedRemoved = fittedCount;
+      else returnedAdded = fittedCount;
+      acceptedCount += 1;
+      state = nextState;
+    }
+  } finally {
+    await Promise.all([before.close(), after.close()]);
+  }
+
+  if (state) page.continuationCursor = encodeSnapshotDiffCursor(state);
+  else delete page.continuationCursor;
+  const budgetInfo = asRecord(page.budget);
+  if (budgetInfo) budgetInfo.truncated = Boolean(state);
+  updateBudgetMetrics(page);
+  scheduleReadSnapshotExpiry(base);
+  scheduleReadSnapshotExpiry(current);
+  return page;
+}
+
+function setSnapshotDiffTruncation(
+  result: Record<string, unknown>,
+  state: SnapshotDiffCursorState | undefined,
+): void {
+  const removedRemaining = state ? Math.max(0, state.totalRemovedParts - state.removedEmitted) : 0;
+  const addedRemaining = state ? Math.max(0, state.totalAddedParts - state.addedEmitted) : 0;
+  result.truncation = {
+    files: 0,
+    changeLines: removedRemaining + addedRemaining,
+    removedLines: removedRemaining,
+    addedLines: addedRemaining,
+  };
+}
+
+function advanceSnapshotDiffState(
+  state: SnapshotDiffCursorState,
+  next: ReadPageCursorState,
+): SnapshotDiffCursorState | undefined {
+  let advanced: SnapshotDiffCursorState = {
+    ...state,
+    byteOffset: next.byteOffset,
+    line: next.line,
+    partIndex: next.partIndex,
+    partByteOffset: next.partByteOffset,
+    linePartCount: next.linePartCount,
+  };
+  if (state.phase === 'removed') {
+    advanced.removedEmitted += 1;
+    if (advanced.byteOffset >= state.beforeEndByte) {
+      if (advanced.addedEmitted >= advanced.totalAddedParts) return undefined;
+      advanced = {
+        ...advanced,
+        phase: 'added',
+        byteOffset: advanced.afterStartByte,
+        line: advanced.prefixLines + 1,
+        partIndex: 0,
+        partByteOffset: 0,
+        linePartCount: 0,
+      };
+    }
+    return advanced;
+  }
+  advanced.addedEmitted += 1;
+  return advanced.byteOffset >= state.afterEndByte ? undefined : advanced;
+}
+
+function hasMoreSnapshotDiff(state: SnapshotDiffCursorState): boolean {
+  return state.phase === 'removed'
+    ? state.byteOffset < state.beforeEndByte || state.totalAddedParts > state.addedEmitted
+    : state.byteOffset < state.afterEndByte;
+}
+
+function validateSnapshotDiffState(
+  state: SnapshotDiffCursorState,
+  base: ReadSnapshot,
+  current: ReadSnapshot,
+): void {
+  const numeric = [
+    state.prefixLines,
+    state.suffixLines,
+    state.beforeStartByte,
+    state.beforeEndByte,
+    state.afterStartByte,
+    state.afterEndByte,
+    state.totalRemovedParts,
+    state.totalAddedParts,
+    state.removedEmitted,
+    state.addedEmitted,
+    state.byteOffset,
+    state.line,
+    state.partIndex,
+    state.partByteOffset,
+    state.linePartCount,
+  ];
+  if (
+    numeric.some((value) => !Number.isSafeInteger(value) || value < 0) ||
+    state.line < 1 ||
+    state.beforeStartByte > state.beforeEndByte ||
+    state.afterStartByte > state.afterEndByte ||
+    state.beforeEndByte > base.byteLength ||
+    state.afterEndByte > current.byteLength ||
+    state.totalRemovedParts < state.removedEmitted ||
+    state.totalAddedParts < state.addedEmitted ||
+    (state.phase === 'removed'
+      ? state.byteOffset < state.beforeStartByte || state.byteOffset > state.beforeEndByte
+      : state.byteOffset < state.afterStartByte || state.byteOffset > state.afterEndByte)
+  ) {
+    throw new Error('Snapshot diff continuation is invalid.');
+  }
+}
+
+async function removeReadSnapshot(snapshot: ReadSnapshot): Promise<void> {
+  if (snapshot.activeReaders > 0 || readSnapshots.get(snapshot.id) !== snapshot) return;
+  readSnapshots.delete(snapshot.id);
+  if (snapshot.expiryTimer) clearTimeout(snapshot.expiryTimer);
+  await fs.rm(snapshot.directory, { recursive: true, force: true });
+}
+
+function utf8CharacterWidth(firstByte: number): number {
+  if ((firstByte & 0x80) === 0) return 1;
+  if ((firstByte & 0xe0) === 0xc0) return 2;
+  if ((firstByte & 0xf0) === 0xe0) return 3;
+  return 4;
+}
+
+function isUtf8ContinuationByte(byte: number | undefined): boolean {
+  return byte !== undefined && (byte & 0xc0) === 0x80;
+}
+
+async function buildRead(
+  repo: ContextRepo,
+  repoPath: string,
+  params: ContextParams,
+  runtime: ContextRuntime,
+): Promise<Record<string, unknown>> {
+  const readMode = params.read_mode ?? 'workspace';
+  const snapshot =
+    readMode === 'committed'
+      ? await createCommittedReadSnapshot(repo, repoPath, params.path as string, runtime)
+      : await createWorkspaceReadSnapshot(repoPath, params.path as string);
+  snapshot.activeReaders += 1;
+  touchReadSnapshot(snapshot);
+  try {
+    const format = params.format ?? 'outline';
+    const common = readSnapshotEnvelope(snapshot, format, readMode);
+    if (snapshot.binary) {
+      return {
+        ...common,
+        status: 'binary',
+        lines: [],
+        symbols: [],
+        warnings: [
+          ...(common.warnings as string[]),
+          'The source is binary; request format=full for base64 chunks.',
+        ],
+      };
+    }
+
+    let outline: Record<string, unknown>;
+    try {
+      outline =
+        asRecord(
+          await runtime.callTool('repomap', {
+            repo: repoPath,
+            focus: [snapshot.filePath],
+            format: 'outline',
+            token_budget: params.token_budget ?? DEFAULT_TOKEN_BUDGET,
+          }),
+        ) ?? {};
+    } catch (error) {
+      return {
+        ...common,
+        status: 'unavailable',
+        symbols: [],
+        warnings: [`Indexed outline unavailable: ${errorText(error)}.`],
+      };
+    }
+    const ranked = Array.isArray(outline.symbols) ? outline.symbols : [];
+    const symbols: Array<Record<string, unknown>> = [];
+    let truncatedExcerptCount = 0;
+    for (const item of ranked) {
+      const indexed = asRecord(item);
+      if (!indexed) continue;
+      const startLine = graphSourceLine(
+        indexed.startLine,
+        snapshot.filePath,
+        indexed.type ?? indexed.kind,
+      );
+      const endLine = graphSourceLine(
+        indexed.endLine,
+        snapshot.filePath,
+        indexed.type ?? indexed.kind,
+      );
+      if (!startLine || !endLine) continue;
+      const lastLine = Math.min(snapshot.totalLines, endLine, startLine + 2);
+      const excerpt = await readSnapshotLines(snapshot, startLine, lastLine, 2);
+      const symbol: Record<string, unknown> = {
+        name: indexed.name,
+        kind: indexed.type,
+        path: snapshot.filePath,
+        startLine,
+        endLine,
+        source: snapshot.source,
+        ...(snapshot.indexedCommit ? { indexedCommit: snapshot.indexedCommit } : {}),
+        lines: excerpt.lines,
+      };
+      if (endLine > lastLine || excerpt.truncated) {
+        symbol.truncated = true;
+        truncatedExcerptCount += 1;
+      }
+      symbols.push(symbol);
+    }
+    const warnings = [...(common.warnings as string[])];
+    if (outline.error) warnings.push(String(outline.error));
+    if (symbols.length === 0)
+      warnings.push('The index returned no symbol ranges; outline is unavailable.');
+    if (truncatedExcerptCount > 0)
+      warnings.push(
+        `${truncatedExcerptCount} outline excerpts omit source lines or long-line parts; use format=symbol or format=full to continue reading.`,
+      );
+    return {
+      ...common,
+      status: symbols.length > 0 ? 'found' : 'unavailable',
+      outlineSource: `indexed-ranges-over-${readMode}-source`,
+      symbols,
+      warnings: uniqueStrings(warnings),
+      truncation: {
+        omittedSymbols: Math.max(0, ranked.length - symbols.length),
+        truncatedExcerpts: truncatedExcerptCount,
+      },
+    };
+  } finally {
+    snapshot.activeReaders = Math.max(0, snapshot.activeReaders - 1);
+    touchReadSnapshot(snapshot);
+  }
+}
+
+function readSnapshotEnvelope(
+  snapshot: ReadSnapshot,
+  format: 'outline' | 'symbol' | 'full',
+  readMode: 'workspace' | 'committed',
+): Record<string, unknown> {
+  const common = {
+    version: 1,
+    action: 'read',
+    format,
+    path: snapshot.filePath,
+    provenance: {
+      source: snapshot.source,
+      sha256: snapshot.sha256,
+      readMode,
+      ...(snapshot.indexedCommit ? { indexedCommit: snapshot.indexedCommit } : {}),
+    },
+    snapshotId: snapshot.id,
+    snapshotVersion: 1,
+    totalLines: snapshot.totalLines,
+    byteLength: snapshot.byteLength,
+    binary: snapshot.binary,
+    warnings: [] as string[],
+    truncation: { omittedLines: 0, omittedSymbols: 0, omittedBinaryChunks: 0 },
+  };
+  return common;
+}
+
+async function buildSymbolRead(
+  repo: ContextRepo,
+  repoPath: string,
+  params: ContextParams,
+  runtime: ContextRuntime,
+  budget: number,
+  requestedBytes: number,
+  requestedTokens: number,
+): Promise<Record<string, unknown>> {
+  const readMode = params.read_mode ?? 'workspace';
+  const snapshot =
+    readMode === 'committed'
+      ? await createCommittedReadSnapshot(repo, repoPath, params.path as string, runtime)
+      : await createWorkspaceReadSnapshot(repoPath, params.path as string);
+  snapshot.activeReaders += 1;
+  touchReadSnapshot(snapshot);
+  try {
+    const common = readSnapshotEnvelope(snapshot, 'symbol', readMode);
+    if (snapshot.binary) {
+      const result = {
+        ...common,
+        status: 'binary',
+        lines: [],
+        warnings: ['The source is binary; request format=full for base64 chunks.'],
+      };
+      return fitPackageBudget(result, budget, requestedBytes, requestedTokens);
+    }
+
+    let detail: Record<string, unknown>;
+    try {
+      detail =
+        asRecord(
+          await runtime.callTool('context', {
+            repo: repoPath,
+            name: params.symbol,
+            file_path: snapshot.filePath,
+            include_content: false,
+          }),
+        ) ?? {};
+    } catch (error) {
+      return fitPackageBudget(
+        {
+          ...common,
+          status: 'unavailable',
+          lines: [],
+          warnings: [`Symbol location unavailable: ${errorText(error)}.`],
+        },
+        budget,
+        requestedBytes,
+        requestedTokens,
+      );
+    }
+    const symbol = asRecord(detail.symbol);
+    const startLine = graphSourceLine(
+      symbol?.startLine,
+      snapshot.filePath,
+      symbol?.type ?? symbol?.kind,
+    );
+    const endLine = graphSourceLine(
+      symbol?.endLine,
+      snapshot.filePath,
+      symbol?.type ?? symbol?.kind,
+    );
+    if (!startLine || !endLine || detail.status !== 'found') {
+      return fitPackageBudget(
+        {
+          ...common,
+          status: detail.status ?? 'unavailable',
+          symbol: detail.symbol,
+          candidates: detail.candidates,
+          lines: [],
+          warnings: [
+            typeof detail.message === 'string'
+              ? detail.message
+              : 'The indexed graph did not resolve one symbol in this file.',
+          ],
+        },
+        budget,
+        requestedBytes,
+        requestedTokens,
+      );
+    }
+    const lastLine = Math.min(snapshot.totalLines, endLine);
+    const input = await fs.open(snapshot.contentPath, 'r');
+    let lineRange: { startByte: number; endByte: number } | undefined;
+    try {
+      lineRange = await findSnapshotLineRange(input, snapshot.byteLength, startLine, lastLine);
+    } finally {
+      await input.close();
+    }
+    if (!lineRange) {
+      return fitPackageBudget(
+        {
+          ...common,
+          status: 'unavailable',
+          lines: [],
+          warnings: ['The indexed symbol range does not exist in the selected source snapshot.'],
+        },
+        budget,
+        requestedBytes,
+        requestedTokens,
+      );
+    }
+    snapshot.readPlan = {
+      format: 'symbol',
+      startLine,
+      endLine: lastLine,
+      startByte: lineRange.startByte,
+      endByte: lineRange.endByte,
+      symbol: { name: symbol?.name, kind: symbol?.kind, path: snapshot.filePath },
+      warnings: common.warnings as string[],
+    };
+    if (endLine > snapshot.totalLines)
+      (common.warnings as string[]).push(
+        `Indexed symbol line range extends beyond the ${readMode} source file.`,
+      );
+    return await buildFullReadPage(
+      snapshot,
+      {
+        snapshotId: snapshot.id,
+        kind: 'text',
+        byteOffset: lineRange.startByte,
+        line: startLine,
+        partIndex: 0,
+        partByteOffset: 0,
+        linePartCount: 0,
+      },
+      budget,
+      requestedBytes,
+      requestedTokens,
+    );
+  } finally {
+    snapshot.activeReaders = Math.max(0, snapshot.activeReaders - 1);
+    touchReadSnapshot(snapshot);
+  }
+}
+
+async function buildChanges(
+  _repo: ContextRepo,
+  _repoPath: string,
+  _params: ContextParams,
+): Promise<Record<string, unknown>> {
+  throw new Error('Git changes must use the disk-backed continuation path.');
+}
+
+async function buildGitChanges(
+  repoPath: string,
+  params: ContextParams,
+  budget: number,
+  requestedBytes: number,
+  requestedTokens: number,
+): Promise<Record<string, unknown>> {
+  const baseRef = params.base_ref as string;
+  if (baseRef.length > 256 || baseRef.startsWith('-') || /[\0\n\r]/.test(baseRef)) {
+    throw new Error('base_ref must be a Git revision name or commit.');
+  }
+  const root = (await git(repoPath, ['rev-parse', '--show-toplevel'])).trim();
+  if (path.resolve(root) !== path.resolve(repoPath))
+    throw new Error('Git base reads require the exact repository worktree root.');
+  const baseCommit = (
+    await git(repoPath, ['rev-parse', '--verify', '--end-of-options', `${baseRef}^{commit}`])
+  ).trim();
+  const headCommit = (await git(repoPath, ['rev-parse', 'HEAD'])).trim();
+  const requestedPaths = (params.paths ?? (params.path ? [params.path] : [])).map((value) => {
+    const normalized = normalizeSafePath(value);
+    if (!normalized) throw new Error(`Unsafe or unsupported repository path: ${value}`);
+    return normalized;
+  });
+  let reservationBytes = await reserveTemporaryStorage([0, 0], 'Git changes spool');
+  let directory: string | undefined;
+  let manifestPath: string | undefined;
+  let patchPath: string | undefined;
+  let manifest: fs.FileHandle | undefined;
+  let patches: fs.FileHandle | undefined;
+  let manifestBytes = 0;
+  let totalPatchBytes = 0;
+  let totalPatchParts = 0;
+  let fileCount = 0;
+  let untrackedCount = 0;
+  let unsafeCount = 0;
+  let registeredSpoolId: string | undefined;
+  const patchPartBytes = Math.max(64, Math.min(8 * 1024, Math.floor(budget / 16)));
+  const startedAt = new Date().toISOString();
+  try {
+    directory = await fs.mkdtemp(
+      path.join(os.tmpdir(), `${CHANGE_SPOOL_PREFIX}${process.pid}-${PROCESS_START_HASH}-`),
+    );
+    await fs.chmod(directory, 0o700);
+    manifestPath = path.join(directory, 'files.ndjson');
+    patchPath = path.join(directory, 'patches.bin');
+    manifest = await fs.open(manifestPath, 'wx', 0o600);
+    patches = await fs.open(patchPath, 'wx', 0o600);
+    releaseTemporaryStorage(reservationBytes);
+    reservationBytes = 0;
+    const pathFilters = requestedPaths;
+    for await (const entry of enumerateGitChangePaths(repoPath, baseCommit, pathFilters)) {
+      const relativePath = normalizeSafePath(entry.path);
+      if (!relativePath) {
+        unsafeCount += 1;
+        continue;
+      }
+      if (
+        entry.untracked &&
+        pathFilters.length > 0 &&
+        !matchesAnyPathFilter(relativePath, pathFilters)
+      )
+        continue;
+
+      const offset = totalPatchBytes;
+      let patchBytes: number;
+      if (entry.untracked) {
+        const absoluteParent = await resolveContainedRepoPath(
+          repoPath,
+          path.posix.dirname(relativePath),
+        );
+        if (!absoluteParent) {
+          unsafeCount += 1;
+          continue;
+        }
+        const absolutePath = path.join(absoluteParent, path.posix.basename(relativePath));
+        const stat = await fs.lstat(absolutePath);
+        if (stat.isSymbolicLink() || stat.isFile()) {
+          patchBytes = await appendGitPatch(
+            repoPath,
+            [
+              'diff',
+              '--binary',
+              '--no-ext-diff',
+              '--no-textconv',
+              '--no-renames',
+              '--unified=2',
+              '--no-index',
+              '--',
+              '/dev/null',
+              relativePath,
+            ],
+            patches,
+            offset,
+          );
+        } else {
+          unsafeCount += 1;
+          continue;
+        }
+      } else {
+        patchBytes = await appendGitPatch(
+          repoPath,
+          [
+            '--literal-pathspecs',
+            'diff',
+            '--binary',
+            '--no-ext-diff',
+            '--no-textconv',
+            '--no-renames',
+            '--unified=2',
+            baseCommit,
+            '--',
+            relativePath,
+          ],
+          patches,
+          offset,
+        );
+      }
+      const manifestEntry: GitChangeManifestEntry = {
+        path: relativePath,
+        status: entry.status,
+        offset,
+        length: patchBytes,
+        untracked: entry.untracked,
+      };
+      const line = Buffer.from(`${JSON.stringify(manifestEntry)}\n`, 'utf8');
+      await writeGitSpoolBufferAt(manifest, line, manifestBytes, 'Git changes manifest');
+      manifestBytes += line.byteLength;
+      totalPatchBytes += patchBytes;
+      totalPatchParts += Math.max(1, Math.ceil(patchBytes / patchPartBytes));
+      fileCount += 1;
+      if (entry.untracked) untrackedCount += 1;
+    }
+    await manifest.sync();
+    await patches.sync();
+    await Promise.all([manifest.close(), patches.close()]);
+
+    const createdAt = Date.now();
+    const spool: GitChangeSpool = {
+      id: randomUUID(),
+      repoPath,
+      directory,
+      manifestPath,
+      patchPath,
+      baseRef,
+      baseCommit,
+      headCommit,
+      pathFilters: requestedPaths,
+      fileCount,
+      untrackedCount,
+      unsafeCount,
+      totalPatchBytes,
+      totalPatchParts,
+      patchPartBytes,
+      manifestBytes,
+      createdAt,
+      lastAccessAt: createdAt,
+      activeReaders: 0,
+    };
+    changeSpools.set(spool.id, spool);
+    registeredSpoolId = spool.id;
+    scheduleGitChangeSpoolExpiry(spool);
+    return await emitGitChangePage(
+      spool,
+      {
+        spoolId: spool.id,
+        manifestOffset: 0,
+        patchOffset: 0,
+        partIndex: 1,
+        completedFiles: 0,
+        returnedParts: 0,
+      },
+      budget,
+      startedAt,
+      requestedBytes,
+      requestedTokens,
+    );
+  } catch (error) {
+    if (registeredSpoolId) {
+      const failedSpool = changeSpools.get(registeredSpoolId);
+      if (failedSpool?.expiryTimer) clearTimeout(failedSpool.expiryTimer);
+      changeSpools.delete(registeredSpoolId);
+    }
+    await Promise.allSettled([manifest?.close(), patches?.close()]);
+    if (directory) await fs.rm(directory, { recursive: true, force: true });
+    throw storageWriteError(error, 'Git changes spool');
+  } finally {
+    releaseTemporaryStorage(reservationBytes);
+  }
+}
+
+async function resolveCommittedIndexSource(
+  repo: ContextRepo,
+  repoPath: string,
+  runtime: ContextRuntime,
+): Promise<CommittedIndexSource> {
+  if (!repo.storagePath) throw new Error('indexed storage path is unknown.');
+  const selected = await readActiveGenerationMeta(repo.storagePath);
+  const meta = selected.meta;
+  const provenance = meta?.sourceProvenance;
+  if (
+    selected.authority === 'untrusted' ||
+    !meta?.lastCommit ||
+    provenance?.kind !== 'commit' ||
+    provenance.head !== meta.lastCommit
+  ) {
+    throw new Error('index provenance does not verify the exact indexed Git commit.');
+  }
+  if (repo.lastCommit && repo.lastCommit !== meta.lastCommit)
+    throw new Error('resolved repository commit does not match the active graph generation.');
+
+  const generationId = selected.activeGeneration?.generationId ?? null;
+  const pinnedGeneration = runtime.getPinnedCommittedGeneration?.(repo.id);
+  const expectedGeneration = generationId ?? meta.lastCommit;
+  if (!pinnedGeneration || pinnedGeneration !== expectedGeneration) {
+    throw new Error('the pinned graph generation does not match the indexed source commit.');
+  }
+  const gitRoot = (await git(repoPath, ['rev-parse', '--show-toplevel'])).trim();
+  if (path.resolve(gitRoot) !== path.resolve(repoPath))
+    throw new Error('committed source reads require the exact repository worktree root.');
+  const commit = (
+    await git(repoPath, [
+      'rev-parse',
+      '--verify',
+      '--end-of-options',
+      `${meta.lastCommit}^{commit}`,
+    ])
+  ).trim();
+  return { commit, generationId };
+}
+
+function normalizeSafePath(value: unknown): string | null {
+  if (
+    typeof value !== 'string' ||
+    value.length === 0 ||
+    value.includes('\0') ||
+    value.includes('\\')
+  )
+    return null;
+  if (path.isAbsolute(value) || path.posix.isAbsolute(value)) return null;
+  const normalized = path.posix.normalize(value);
+  const segments = normalized.split('/');
+  if (normalized === '.' || normalized === '..' || normalized.startsWith('../')) return null;
+  const lowered = normalized.toLowerCase();
+  if (
+    segments.some((segment) =>
+      ['.git', '.ontoindex', '.ssh', '.aws'].includes(segment.toLowerCase()),
+    )
+  )
+    return null;
+  if (
+    /(^|\/)\.env(?:\.[^/]+)?$/i.test(normalized) &&
+    !/^\.env\.(?:example|sample|template)$/i.test(path.posix.basename(normalized))
+  )
+    return null;
+  if (/(^|\/)(?:secrets?)(\/|$)/i.test(normalized)) return null;
+  if (/\.(?:pem|key|p12|pfx|jks|keystore|mobileprovision)$/i.test(lowered)) return null;
+  if (
+    /(^|\/)(?:id_rsa|id_ed25519|credentials\.json|service-account(?:-key)?\.json)$/i.test(
+      normalized,
+    )
+  )
+    return null;
+  if (/(^|\/)(?:\.npmrc|\.pypirc|\.netrc|\.dockerconfigjson)$/i.test(normalized)) return null;
+  return normalized;
+}
+
+async function createWorkspaceReadSnapshot(
+  repoPath: string,
+  rawPath: string,
+): Promise<ReadSnapshot> {
+  const relativePath = normalizeSafePath(rawPath);
+  if (!relativePath) throw new Error(`Unsafe or sensitive repository path: ${rawPath}`);
+  const absolutePath = await resolveContainedRepoPath(repoPath, relativePath);
+  if (!absolutePath)
+    throw new Error(`Path is outside the repository or does not exist: ${relativePath}`);
+
+  const noFollow = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
+  const inputHandle = await fs.open(absolutePath, fsConstants.O_RDONLY | noFollow);
+  let inputStream: ReturnType<FileHandle['createReadStream']> | undefined;
+  try {
+    const before = await inputHandle.stat({ bigint: true });
+    if (!before.isFile()) throw new Error(`Path is not a regular file: ${relativePath}`);
+    if (before.size > BigInt(Number.MAX_SAFE_INTEGER))
+      throw new Error(`Source size for ${relativePath} exceeds the safe integer range.`);
+    inputStream = inputHandle.createReadStream({ autoClose: false, highWaterMark: 64 * 1024 });
+    return await createReadSnapshotFromStream(
+      repoPath,
+      normalizeRepoRelativePath(repoPath, absolutePath),
+      inputStream,
+      'working-tree',
+      Number(before.size),
+      async () => {
+        const after = await inputHandle.stat({ bigint: true });
+        if (
+          before.dev !== after.dev ||
+          before.ino !== after.ino ||
+          before.size !== after.size ||
+          before.mtimeNs !== after.mtimeNs ||
+          before.ctimeNs !== after.ctimeNs
+        ) {
+          throw new Error(
+            `Workspace source changed while taking a read snapshot: ${relativePath}; retry.`,
+          );
+        }
+      },
+    );
+  } finally {
+    inputStream?.destroy();
+    await inputHandle.close();
+  }
+}
+
+async function createCommittedReadSnapshot(
+  repo: ContextRepo,
+  repoPath: string,
+  rawPath: string,
+  runtime: ContextRuntime,
+  verifiedSource?: CommittedIndexSource,
+): Promise<ReadSnapshot> {
+  const relativePath = normalizeSafePath(rawPath);
+  if (!relativePath) throw new Error(`Unsafe or sensitive repository path: ${rawPath}`);
+  const source = verifiedSource ?? (await resolveCommittedIndexSource(repo, repoPath, runtime));
+  const gitRoot = (await git(repoPath, ['rev-parse', '--show-toplevel'])).trim();
+  if (path.resolve(gitRoot) !== path.resolve(repoPath))
+    throw new Error('Committed source reads require the exact repository worktree root.');
+  const objectName = `${source.commit}:${relativePath}`;
+  const sizeText = (await git(repoPath, ['cat-file', '-s', objectName])).trim();
+  const size = Number(sizeText);
+  if (!Number.isSafeInteger(size) || size < 0)
+    throw new Error(`Committed source metadata is invalid for ${relativePath}.`);
+  return createReadSnapshotFromStream(
+    repoPath,
+    relativePath,
+    gitOutputChunks(repoPath, ['show', objectName]),
+    'committed-index',
+    size,
+    undefined,
+    source.commit,
+  );
+}
+
+async function createReadSnapshotFromStream(
+  repoPath: string,
+  filePath: string,
+  source: AsyncIterable<Uint8Array>,
+  sourceKind: ReadSnapshot['source'],
+  expectedByteLength: number,
+  verifySource?: () => Promise<void>,
+  indexedCommit?: string,
+): Promise<ReadSnapshot> {
+  const reservationBytes = await reserveReadSnapshotCapacity(expectedByteLength);
+  let directory: string | undefined;
+  let output: ReturnType<typeof createWriteStream> | undefined;
+  let outputFinished: Promise<void> | undefined;
+  let outputError: unknown;
+  try {
+    directory = await fs.mkdtemp(
+      path.join(os.tmpdir(), `${READ_SNAPSHOT_PREFIX}${process.pid}-${PROCESS_START_HASH}-`),
+    );
+    await fs.chmod(directory, 0o700);
+    const contentPath = path.join(directory, 'source.bin');
+    output = createWriteStream(contentPath, {
+      flags: 'wx',
+      mode: 0o600,
+      highWaterMark: 64 * 1024,
+    });
+    outputFinished = finished(output).catch((error: unknown) => {
+      outputError = error;
+    });
+    const hash = createHash('sha256');
+    let decoder: InstanceType<typeof TextDecoder> | undefined = new TextDecoder('utf-8', {
+      fatal: true,
+      ignoreBOM: true,
+    });
+    let binary = false;
+    let byteLength = 0;
+    let newlineCount = 0;
+    let lastByte = -1;
+    for await (const chunk of source) {
+      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      byteLength += bytes.byteLength;
+      if (byteLength > expectedByteLength)
+        throw new Error('Source grew beyond its verified read snapshot size; retry the read.');
+      hash.update(bytes);
+      for (let offset = 0; (offset = bytes.indexOf(0x0a, offset)) >= 0; offset += 1)
+        newlineCount += 1;
+      if (bytes.byteLength > 0) lastByte = bytes[bytes.byteLength - 1];
+      if (!binary) {
+        if (bytes.includes(0)) {
+          binary = true;
+          decoder = undefined;
+        } else {
+          try {
+            decoder?.decode(bytes, { stream: true });
+          } catch {
+            binary = true;
+            decoder = undefined;
+          }
+        }
+      }
+      if (!output.write(bytes)) await once(output, 'drain');
+    }
+    output.end();
+    await outputFinished;
+    if (outputError) throw outputError;
+    await verifySource?.();
+    if (byteLength !== expectedByteLength)
+      throw new Error(`Source changed while taking a read snapshot: ${filePath}; retry.`);
+    if (!binary) {
+      try {
+        decoder?.decode();
+      } catch {
+        binary = true;
+      }
+    }
+    const id = `ctx-read-v1-${randomUUID()}`;
+    const snapshot: ReadSnapshot = {
+      id,
+      repoPath,
+      filePath,
+      directory,
+      contentPath,
+      binary,
+      byteLength,
+      totalLines: binary ? 0 : newlineCount + (byteLength > 0 && lastByte !== 0x0a ? 1 : 0),
+      sha256: hash.digest('hex'),
+      source: sourceKind,
+      ...(indexedCommit ? { indexedCommit } : {}),
+      createdAt: Date.now(),
+      lastAccessAt: Date.now(),
+      activeReaders: 0,
+    };
+    readSnapshots.set(id, snapshot);
+    scheduleReadSnapshotExpiry(snapshot);
+    return snapshot;
+  } catch (error) {
+    output?.destroy();
+    await outputFinished;
+    if (directory) await fs.rm(directory, { recursive: true, force: true });
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOSPC') {
+      throw new Error(
+        `Temporary storage ran out of space while creating the source snapshot for ${filePath}; the partial snapshot was removed. Free temporary storage and retry.`,
+      );
+    }
+    throw error;
+  } finally {
+    releaseTemporaryStorage(reservationBytes);
+  }
+}
+
+async function reserveReadSnapshotCapacity(byteLength: number): Promise<number> {
+  if (!Number.isSafeInteger(byteLength) || byteLength < 0)
+    throw new Error('Source snapshot size exceeds the safe integer range.');
+  pruneSnapshots();
+  return reserveTemporaryStorage([byteLength], 'source snapshot');
+}
+
+async function reserveTemporaryStorage(
+  fileByteLengths: number[],
+  purpose: string,
+  directoryCount = 1,
+): Promise<number> {
+  if (
+    !Number.isSafeInteger(directoryCount) ||
+    directoryCount < 0 ||
+    fileByteLengths.some((size) => !Number.isSafeInteger(size) || size < 0)
+  )
+    throw new Error(`Cannot safely estimate temporary storage for ${purpose}.`);
+  let stat: Awaited<ReturnType<typeof fs.statfs>>;
+  try {
+    stat = await fs.statfs(os.tmpdir());
+  } catch (error) {
+    throw new Error(
+      `Cannot verify temporary storage capacity for ${purpose}: ${errorText(error)}.`,
+    );
+  }
+  const blockSize = Number(stat.bsize);
+  const availableBlocks = Number(stat.bavail);
+  if (
+    !Number.isSafeInteger(blockSize) ||
+    blockSize <= 0 ||
+    !Number.isSafeInteger(availableBlocks) ||
+    availableBlocks < 0
+  )
+    throw new Error(`Cannot safely calculate available temporary storage for ${purpose}.`);
+  const availableBytes = availableBlocks * blockSize;
+  const reservationBytes = temporaryStorageReservationBytes(
+    fileByteLengths,
+    blockSize,
+    directoryCount,
+  );
+  if (!Number.isSafeInteger(availableBytes) || !Number.isSafeInteger(reservationBytes))
+    throw new Error('Temporary storage capacity exceeds the safe integer range.');
+  const usableBytes = Math.max(0, availableBytes - reservedTemporaryBytes);
+  if (reservationBytes > usableBytes) {
+    throw new Error(
+      `Insufficient temporary storage for ${purpose}: need ${reservationBytes} bytes including filesystem allocation overhead; ${usableBytes} bytes are available after concurrent reservations. Existing snapshots and cursors were kept.`,
+    );
+  }
+  reservedTemporaryBytes += reservationBytes;
+  return reservationBytes;
+}
+
+function temporaryStorageReservationBytes(
+  fileByteLengths: number[],
+  blockSize: number,
+  directoryCount: number,
+): number {
+  const fileBlocks = fileByteLengths.reduce(
+    (total, byteLength) => total + Math.max(1, Math.ceil(byteLength / blockSize)),
+    0,
+  );
+  return (fileBlocks + directoryCount) * blockSize;
+}
+
+function releaseTemporaryStorage(reservationBytes: number): void {
+  reservedTemporaryBytes = Math.max(0, reservedTemporaryBytes - reservationBytes);
+}
+
+function storageWriteError(error: unknown, purpose: string): Error {
+  if ((error as NodeJS.ErrnoException)?.code === 'ENOSPC') {
+    return new Error(
+      `Temporary storage ran out of space while writing ${purpose}; the partial spool was removed. Free temporary storage and retry.`,
+    );
+  }
+  return error instanceof Error ? error : new Error(String(error));
+}
+
+async function* gitOutputChunks(repoPath: string, args: string[]): AsyncGenerator<Buffer> {
+  const child = spawn('git', args, { cwd: repoPath, stdio: ['ignore', 'pipe', 'pipe'] });
+  if (!child.stdout || !child.stderr) throw new Error('git source streams were unavailable.');
+  let stderr = '';
+  let timedOut = false;
+  child.stderr.setEncoding('utf8');
+  child.stderr.on('data', (chunk: string) => {
+    if (stderr.length < 4096) stderr += chunk.slice(0, 4096 - stderr.length);
+  });
+  const completion = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+    (resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', (code, signal) => resolve({ code, signal }));
+    },
+  );
+  const timer = setTimeout(() => {
+    timedOut = true;
+    child.kill('SIGKILL');
+  }, 30_000);
+  timer.unref();
+  try {
+    for await (const chunk of child.stdout)
+      yield Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    const result = await completion;
+    if (timedOut)
+      throw new Error(`git ${args.slice(0, 2).join(' ')} timed out reading committed source.`);
+    if (result.code !== 0)
+      throw new Error(
+        `git ${args.slice(0, 2).join(' ')} failed (${result.code ?? result.signal}): ${stderr.trim().slice(0, 300)}`,
+      );
+  } finally {
+    clearTimeout(timer);
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+  }
+}
+
+function pruneSnapshots(): void {
+  const expiresBefore = Date.now() - SNAPSHOT_TTL_MS;
+  for (const [id, snapshot] of readSnapshots) {
+    if (snapshot.lastAccessAt < expiresBefore && snapshot.activeReaders === 0) {
+      readSnapshots.delete(id);
+      if (snapshot.expiryTimer) clearTimeout(snapshot.expiryTimer);
+      void fs.rm(snapshot.directory, { recursive: true, force: true });
+    }
+  }
+}
+
+function touchReadSnapshot(snapshot: ReadSnapshot): void {
+  if (readSnapshots.get(snapshot.id) !== snapshot) return;
+  snapshot.lastAccessAt = Date.now();
+  scheduleReadSnapshotExpiry(snapshot);
+}
+
+function scheduleReadSnapshotExpiry(
+  snapshot: ReadSnapshot,
+  delayMs = Math.max(0, snapshot.lastAccessAt + SNAPSHOT_TTL_MS - Date.now()),
+): void {
+  if (snapshot.expiryTimer) clearTimeout(snapshot.expiryTimer);
+  snapshot.expiryTimer = setTimeout(async () => {
+    if (readSnapshots.get(snapshot.id) !== snapshot) return;
+    if (snapshot.activeReaders > 0) {
+      scheduleReadSnapshotExpiry(snapshot, 1_000);
+      return;
+    }
+    const remainingMs = snapshot.lastAccessAt + SNAPSHOT_TTL_MS - Date.now();
+    if (remainingMs > 0) {
+      scheduleReadSnapshotExpiry(snapshot, remainingMs);
+      return;
+    }
+    readSnapshots.delete(snapshot.id);
+    await fs.rm(snapshot.directory, { recursive: true, force: true });
+  }, delayMs);
+  snapshot.expiryTimer.unref();
+}
+
+async function continuePackage(
+  repoPath: string,
+  params: ContextParams,
+  budget: number,
+  requestedBytes: number,
+  requestedTokens: number,
+): Promise<Record<string, unknown>> {
+  const state = decodePackageCursor(params.cursor as string);
+  const spool = packageSpools.get(state.spoolId);
+  if (!spool)
+    throw new Error(
+      'Continuation cursor is unknown or expired; rerun the original gn_context request.',
+    );
+  if (spool.repoPath !== repoPath)
+    throw new Error('Continuation cursor belongs to a different repository.');
+  if (spool.action !== params.action)
+    throw new Error(`Continuation cursor belongs to action=${spool.action}.`);
+
+  const snapshotId =
+    typeof spool.metadata.snapshotId === 'string' ? spool.metadata.snapshotId : undefined;
+  const sourceSnapshot = snapshotId ? readSnapshots.get(snapshotId) : undefined;
+  if (snapshotId && !sourceSnapshot)
+    throw new Error('Read snapshot is unknown or expired; call gn_context(action: "read") again.');
+  if (sourceSnapshot && sourceSnapshot.repoPath !== repoPath)
+    throw new Error('Read continuation cursor belongs to a different repository.');
+
+  spool.activeReaders += 1;
+  spool.lastAccessAt = Date.now();
+  if (sourceSnapshot) {
+    sourceSnapshot.activeReaders += 1;
+    touchReadSnapshot(sourceSnapshot);
+  }
+  try {
+    const snapshotDiff = spool.action === 'changes' && spool.metadata.source === 'read-snapshot';
+    const fields: PackageOffsetKey[] = [
+      ...CONTINUATION_ARRAYS.filter((field) => !(snapshotDiff && field === 'files')),
+      ...(snapshotDiff ? (['removedLines', 'addedLines'] as const) : []),
+    ];
+    const activeField = fields.find((field) => {
+      const bytes = spool.arrayBytes[field];
+      return bytes !== undefined && (state.offsets[field] ?? 0) < bytes;
+    });
+    if (!activeField) throw new Error('Continuation cursor has no remaining package data.');
+
+    let page = structuredClone(spool.metadata);
+    if (snapshotDiff) {
+      const file = asRecord(Array.isArray(page.files) ? page.files[0] : undefined);
+      if (file) file[activeField === 'removedLines' ? 'removed' : 'added'] = [];
+    } else {
+      page[activeField] = [];
+    }
+    let offset = state.offsets[activeField] ?? 0;
+    let hasProgress = false;
+    const arrayPath = spool.arrayPaths[activeField];
+    if (!arrayPath) throw new Error('Continuation package data file is missing.');
+    const input = await fs.open(arrayPath, 'r');
+    try {
+      while (offset < (spool.arrayBytes[activeField] ?? 0)) {
+        const next = await readPackageArrayItem(input, offset);
+        if (!next) throw new Error('Continuation package ended before its recorded byte length.');
+        const candidate = structuredClone(page);
+        if (snapshotDiff) {
+          const file = asRecord(Array.isArray(candidate.files) ? candidate.files[0] : undefined);
+          const key = activeField === 'removedLines' ? 'removed' : 'added';
+          const values = Array.isArray(file?.[key]) ? (file[key] as unknown[]) : [];
+          values.push(next.value);
+          if (file) file[key] = values;
+        } else {
+          const values = Array.isArray(candidate[activeField])
+            ? (candidate[activeField] as unknown[])
+            : [];
+          values.push(next.value);
+          candidate[activeField] = values;
+        }
+        const nextOffsets = { ...state.offsets, [activeField]: next.endOffset };
+        const cursor = packageHasMore(spool, nextOffsets)
+          ? encodePackageCursor({ spoolId: spool.id, offsets: nextOffsets })
+          : undefined;
+        if (cursor) {
+          candidate.continuationCursor = cursor;
+          const budgetInfo = asRecord(candidate.budget);
+          if (budgetInfo) budgetInfo.truncated = true;
+        } else delete candidate.continuationCursor;
+        const fitted = fitPackageBudget(candidate, budget, requestedBytes, requestedTokens);
+        const accepted = snapshotDiff
+          ? (snapshotChangeLines(fitted, activeField === 'removedLines' ? 'removed' : 'added')
+              ?.length ?? 0) >
+            (snapshotChangeLines(page, activeField === 'removedLines' ? 'removed' : 'added')
+              ?.length ?? 0)
+          : (Array.isArray(fitted[activeField]) ? fitted[activeField].length : 0) >
+            (Array.isArray(page[activeField]) ? (page[activeField] as unknown[]).length : 0);
+        if (!accepted) break;
+        page = fitted;
+        offset = next.endOffset;
+        hasProgress = true;
+      }
+    } finally {
+      await input.close();
+    }
+    if (!hasProgress)
+      throw new Error(
+        `The next gn_context item cannot fit within budget_bytes=${budget}; increase the byte or token budget.`,
+      );
+
+    const nextOffsets = { ...state.offsets, [activeField]: offset };
+    const cursor = packageHasMore(spool, nextOffsets)
+      ? encodePackageCursor({ spoolId: spool.id, offsets: nextOffsets })
+      : undefined;
+    if (cursor) page.continuationCursor = cursor;
+    else delete page.continuationCursor;
+    const budgetInfo = asRecord(page.budget);
+    if (budgetInfo && cursor) budgetInfo.truncated = true;
+    updateReadRange(page);
+    updateBudgetMetrics(page);
+    spool.lastAccessAt = Date.now();
+    schedulePackageSpoolExpiry(spool);
+    return page;
+  } finally {
+    spool.activeReaders = Math.max(0, spool.activeReaders - 1);
+    if (sourceSnapshot) {
+      sourceSnapshot.activeReaders = Math.max(0, sourceSnapshot.activeReaders - 1);
+      touchReadSnapshot(sourceSnapshot);
+    }
+  }
+}
+
+async function addContinuationIfNeeded(
+  repoPath: string,
+  action: 'context' | 'read' | 'changes',
+  complete: Record<string, unknown>,
+  fitted: Record<string, unknown>,
+): Promise<Record<string, unknown>> {
+  const offsets: Partial<Record<PackageOffsetKey, number>> = {};
+  const remainingFields: string[] = [];
+  let hasProgress = false;
+  for (const field of CONTINUATION_ARRAYS) {
+    if (field === 'files' && complete.action === 'changes' && complete.source === 'read-snapshot')
+      continue;
+    const allValues = complete[field];
+    if (!Array.isArray(allValues)) continue;
+    const returnedCount = Array.isArray(fitted[field]) ? fitted[field].length : 0;
+    offsets[field] = returnedCount;
+    if (returnedCount > 0) hasProgress = true;
+    if (returnedCount < allValues.length) remainingFields.push(field);
+  }
+  for (const field of ['removed', 'added'] as const) {
+    const allValues = snapshotChangeLines(complete, field);
+    if (!allValues) continue;
+    const offsetKey = `${field}Lines` as 'removedLines' | 'addedLines';
+    const returnedCount = snapshotChangeLines(fitted, field)?.length ?? 0;
+    offsets[offsetKey] = returnedCount;
+    if (returnedCount > 0) hasProgress = true;
+    if (returnedCount < allValues.length) remainingFields.push(offsetKey);
+  }
+  if (remainingFields.length === 0) {
+    delete fitted.continuationCursor;
+    const budget = asRecord(fitted.budget);
+    if (budget)
+      budget.truncated = Object.values(asRecord(fitted.truncation) ?? {}).some(
+        (value) => typeof value === 'number' && value > 0,
+      );
+    updateBudgetMetrics(fitted);
+    return fitted;
+  }
+  if (!hasProgress) {
+    throw new Error(
+      `The first gn_context item cannot fit within budget_bytes; increase it up to ${MAX_BUDGET_BYTES} bytes or request a smaller source section. Minimum response is ${Buffer.byteLength(JSON.stringify(fitted), 'utf8')} bytes.`,
+    );
+  }
+  fitted.continuationCursor = await saveContinuation(repoPath, action, complete, offsets);
+  updateBudgetMetrics(fitted);
+  return fitted;
+}
+
+async function saveContinuation(
+  repoPath: string,
+  action: 'context' | 'read' | 'changes',
+  result: Record<string, unknown>,
+  initialOffsets: Partial<Record<PackageOffsetKey, number>>,
+): Promise<string> {
+  const snapshotDiff = action === 'changes' && result.source === 'read-snapshot';
+  const metadata = structuredClone(result);
+  const values = new Map<PackageOffsetKey, unknown[]>();
+  const initialByteOffsets: Partial<Record<PackageOffsetKey, number>> = {};
+  const arrayPaths: PackageDiskSpool['arrayPaths'] = {};
+  const arrayBytes: PackageDiskSpool['arrayBytes'] = {};
+  let directory: string | undefined;
+  let reservationBytes = 0;
+  try {
+    for (const field of CONTINUATION_ARRAYS) {
+      if (snapshotDiff && field === 'files') continue;
+      if (!Array.isArray(metadata[field])) continue;
+      values.set(field, metadata[field] as unknown[]);
+      metadata[field] = [];
+    }
+    if (snapshotDiff) {
+      const file = asRecord(Array.isArray(metadata.files) ? metadata.files[0] : undefined);
+      for (const field of ['removed', 'added'] as const) {
+        const offsetKey = `${field}Lines` as const;
+        const items = Array.isArray(file?.[field]) ? (file[field] as unknown[]) : [];
+        values.set(offsetKey, items);
+        if (file) file[field] = [];
+      }
+    }
+    const arrays = [...values.entries()].filter(
+      ([field, items]) => (initialOffsets[field] ?? 0) < items.length,
+    );
+    const arraySizes = arrays.map(([, items]) => packageArrayBytes(items));
+    reservationBytes = await reserveTemporaryStorage(arraySizes, 'gn_context continuation package');
+    const spoolDirectory = await fs.mkdtemp(
+      path.join(os.tmpdir(), `${PACKAGE_SPOOL_PREFIX}${process.pid}-${PROCESS_START_HASH}-`),
+    );
+    directory = spoolDirectory;
+    await fs.chmod(spoolDirectory, 0o700);
+    for (const [arrayIndex, [field, items]] of arrays.entries()) {
+      const filePath = path.join(spoolDirectory, `${field}.ndjson`);
+      const written = await writePackageArray(filePath, items, initialOffsets[field] ?? 0);
+      if (written.bytes !== arraySizes[arrayIndex])
+        throw new Error('Continuation package size changed while writing its disk spool.');
+      arrayPaths[field] = filePath;
+      arrayBytes[field] = written.bytes;
+      initialByteOffsets[field] = written.initialOffset;
+    }
+    const id = randomBytes(16).toString('base64url');
+    const createdAt = Date.now();
+    const spool: PackageDiskSpool = {
+      id,
+      repoPath,
+      action,
+      directory: spoolDirectory,
+      metadata,
+      arrayPaths,
+      arrayBytes,
+      createdAt,
+      lastAccessAt: createdAt,
+      activeReaders: 0,
+    };
+    packageSpools.set(id, spool);
+    schedulePackageSpoolExpiry(spool);
+    return encodePackageCursor({ spoolId: id, offsets: initialByteOffsets });
+  } catch (error) {
+    if (directory) await fs.rm(directory, { recursive: true, force: true });
+    throw storageWriteError(error, 'the gn_context continuation package');
+  } finally {
+    releaseTemporaryStorage(reservationBytes);
+  }
+}
+
+function packageArrayBytes(items: unknown[]): number {
+  let total = 0;
+  for (const item of items) {
+    const serialized = JSON.stringify(item);
+    if (serialized === undefined)
+      throw new Error('Continuation package contains a value that cannot be serialized.');
+    total += Buffer.byteLength(serialized, 'utf8') + 1;
+    if (!Number.isSafeInteger(total))
+      throw new Error('Continuation package size exceeds the safe integer range.');
+  }
+  return total;
+}
+
+function snapshotChangeLines(
+  result: Record<string, unknown>,
+  field: 'removed' | 'added',
+): unknown[] | undefined {
+  if (result.action !== 'changes' || result.source !== 'read-snapshot') return undefined;
+  const file = asRecord(Array.isArray(result.files) ? result.files[0] : undefined);
+  return Array.isArray(file?.[field]) ? (file[field] as unknown[]) : undefined;
+}
+
+function packageHasMore(
+  spool: PackageDiskSpool,
+  offsets: Partial<Record<PackageOffsetKey, number>>,
+): boolean {
+  return Object.entries(spool.arrayBytes).some(([field, size]) => {
+    const key = field as PackageOffsetKey;
+    return size !== undefined && (offsets[key] ?? 0) < size;
+  });
+}
+
+function encodePackageCursor(state: PackageCursorState): string {
+  const keys: PackageOffsetKey[] = [...CONTINUATION_ARRAYS, 'removedLines', 'addedLines'];
+  const compact = [
+    state.spoolId,
+    Object.entries(state.offsets)
+      .filter(([, offset]) => typeof offset === 'number' && offset > 0)
+      .map(([field, offset]) => [keys.indexOf(field as PackageOffsetKey), offset]),
+  ];
+  const payload = Buffer.from(JSON.stringify(compact), 'utf8').toString('base64url');
+  const signature = createHmac('sha256', changeCursorSecret).update(payload).digest('base64url');
+  return `ctx-page-v2-${payload}.${signature}`;
+}
+
+function decodePackageCursor(cursor: string): PackageCursorState {
+  const prefix = 'ctx-page-v2-';
+  if (!cursor.startsWith(prefix) || cursor.length > 2_048)
+    throw new Error('Continuation cursor is invalid.');
+  const [payload, signature, extra] = cursor.slice(prefix.length).split('.');
+  if (!payload || !signature || extra !== undefined)
+    throw new Error('Continuation cursor is invalid.');
+  const expected = createHmac('sha256', changeCursorSecret).update(payload).digest();
+  let actual: Buffer;
+  try {
+    actual = Buffer.from(signature, 'base64url');
+  } catch {
+    throw new Error('Continuation cursor is invalid.');
+  }
+  if (actual.byteLength !== expected.byteLength || !timingSafeEqual(actual, expected))
+    throw new Error('Continuation cursor signature is invalid.');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+  } catch {
+    throw new Error('Continuation cursor is invalid.');
+  }
+  if (
+    !Array.isArray(parsed) ||
+    typeof parsed[0] !== 'string' ||
+    !Array.isArray(parsed[1]) ||
+    parsed[1].some(
+      (entry) =>
+        !Array.isArray(entry) ||
+        entry.length !== 2 ||
+        !Number.isSafeInteger(entry[0]) ||
+        (entry[0] as number) < 0 ||
+        (entry[0] as number) >= CONTINUATION_ARRAYS.length + 2 ||
+        !Number.isSafeInteger(entry[1]) ||
+        (entry[1] as number) < 1,
+    )
+  )
+    throw new Error('Continuation cursor is invalid.');
+  const keys: PackageOffsetKey[] = [...CONTINUATION_ARRAYS, 'removedLines', 'addedLines'];
+  const offsets: Partial<Record<PackageOffsetKey, number>> = {};
+  for (const [index, offset] of parsed[1] as Array<[number, number]>) {
+    offsets[keys[index]] = offset;
+  }
+  return { spoolId: parsed[0], offsets };
+}
+
+function encodeReadPageCursor(state: ReadPageCursorState): string {
+  const match = /^ctx-read-v1-([0-9a-f-]{36})$/.exec(state.snapshotId);
+  if (!match) throw new Error('Read snapshot identity is invalid.');
+  const bytes = [
+    ...Buffer.from(match[1].replaceAll('-', ''), 'hex'),
+    state.kind === 'binary' ? 1 : 0,
+  ];
+  for (const value of [
+    state.byteOffset,
+    state.line,
+    state.partIndex,
+    state.partByteOffset,
+    state.linePartCount,
+  ]) {
+    let remaining = value;
+    while (remaining >= 0x80) {
+      bytes.push((remaining % 0x80) | 0x80);
+      remaining = Math.floor(remaining / 0x80);
+    }
+    bytes.push(remaining);
+  }
+  const payload = Buffer.from(bytes).toString('base64url');
+  const signature = createHmac('sha256', readPageCursorSecret).update(payload).digest('base64url');
+  return `ctx-read-page-v1-${payload}.${signature}`;
+}
+
+function decodeReadPageCursor(cursor: string): ReadPageCursorState {
+  const prefix = 'ctx-read-page-v1-';
+  if (!cursor.startsWith(prefix) || cursor.length > 2_048)
+    throw new Error('Read continuation cursor is invalid.');
+  const [payload, signature, extra] = cursor.slice(prefix.length).split('.');
+  if (!payload || !signature || extra !== undefined)
+    throw new Error('Read continuation cursor is invalid.');
+  const expected = createHmac('sha256', readPageCursorSecret).update(payload).digest();
+  let actual: Buffer;
+  try {
+    actual = Buffer.from(signature, 'base64url');
+  } catch {
+    throw new Error('Read continuation cursor is invalid.');
+  }
+  if (actual.byteLength !== expected.byteLength || !timingSafeEqual(actual, expected))
+    throw new Error('Read continuation cursor signature is invalid.');
+  let parsed: Buffer;
+  try {
+    parsed = Buffer.from(payload, 'base64url');
+  } catch {
+    throw new Error('Read continuation cursor is invalid.');
+  }
+  if (parsed.byteLength < 22 || (parsed[16] !== 0 && parsed[16] !== 1))
+    throw new Error('Read continuation cursor is invalid.');
+  const values: number[] = [];
+  let offset = 17;
+  for (let field = 0; field < 5; field += 1) {
+    let value = 0;
+    let factor = 1;
+    let read = false;
+    for (let index = 0; index < 8 && offset < parsed.byteLength; index += 1) {
+      const byte = parsed[offset++];
+      value += (byte & 0x7f) * factor;
+      if (!Number.isSafeInteger(value)) throw new Error('Read continuation cursor is invalid.');
+      read = true;
+      if ((byte & 0x80) === 0) break;
+      factor *= 0x80;
+    }
+    if (!read || (parsed[offset - 1] & 0x80) !== 0)
+      throw new Error('Read continuation cursor is invalid.');
+    values.push(value);
+  }
+  if (offset !== parsed.byteLength || values[1] < 1 || (values[2] > 0 && values[4] <= values[2]))
+    throw new Error('Read continuation cursor is invalid.');
+  const hex = parsed.subarray(0, 16).toString('hex');
+  const snapshotId = `ctx-read-v1-${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  return {
+    snapshotId,
+    kind: parsed[16] === 1 ? 'binary' : 'text',
+    byteOffset: values[0],
+    line: values[1],
+    partIndex: values[2],
+    partByteOffset: values[3],
+    linePartCount: values[4],
+  };
+}
+
+function encodeSnapshotDiffCursor(state: SnapshotDiffCursorState): string {
+  const currentId = /^ctx-read-v1-([0-9a-f-]{36})$/.exec(state.currentSnapshotId)?.[1];
+  if (!currentId) throw new Error('Snapshot diff identity is invalid.');
+  const bytes = [
+    ...Buffer.from(currentId.replaceAll('-', ''), 'hex'),
+    state.phase === 'added' ? 1 : 0,
+  ];
+  for (const value of [
+    state.byteOffset,
+    state.line,
+    state.partIndex,
+    state.partByteOffset,
+    state.removedEmitted,
+    state.addedEmitted,
+  ]) {
+    if (!Number.isSafeInteger(value) || value < 0)
+      throw new Error('Snapshot diff cursor state is invalid.');
+    let remaining = value;
+    while (remaining >= 0x80) {
+      bytes.push((remaining % 0x80) | 0x80);
+      remaining = Math.floor(remaining / 0x80);
+    }
+    bytes.push(remaining);
+  }
+  const payload = Buffer.from(bytes).toString('base64url');
+  const signature = createHmac('sha256', readPageCursorSecret).update(payload).digest('base64url');
+  return `ctx-snapshot-diff-v1-${payload}.${signature}`;
+}
+
+function decodeSnapshotDiffCursor(cursor: string): SnapshotDiffCursorState {
+  const prefix = 'ctx-snapshot-diff-v1-';
+  if (!cursor.startsWith(prefix) || cursor.length > 2_048)
+    throw new Error('Snapshot diff continuation is invalid.');
+  const [payload, signature, extra] = cursor.slice(prefix.length).split('.');
+  if (!payload || !signature || extra !== undefined)
+    throw new Error('Snapshot diff continuation is invalid.');
+  const expected = createHmac('sha256', readPageCursorSecret).update(payload).digest();
+  let actual: Buffer;
+  try {
+    actual = Buffer.from(signature, 'base64url');
+  } catch {
+    throw new Error('Snapshot diff continuation is invalid.');
+  }
+  if (actual.byteLength !== expected.byteLength || !timingSafeEqual(actual, expected))
+    throw new Error('Snapshot diff continuation signature is invalid.');
+  let parsed: Buffer;
+  try {
+    parsed = Buffer.from(payload, 'base64url');
+  } catch {
+    throw new Error('Snapshot diff continuation is invalid.');
+  }
+  if (parsed.byteLength < 23 || (parsed[16] & 0xfe) !== 0)
+    throw new Error('Snapshot diff continuation is invalid.');
+  const values: number[] = [];
+  let offset = 17;
+  for (let field = 0; field < 6; field += 1) {
+    let value = 0;
+    let factor = 1;
+    let read = false;
+    for (let index = 0; index < 8 && offset < parsed.byteLength; index += 1) {
+      const byte = parsed[offset++];
+      value += (byte & 0x7f) * factor;
+      if (!Number.isSafeInteger(value)) throw new Error('Snapshot diff continuation is invalid.');
+      read = true;
+      if ((byte & 0x80) === 0) break;
+      factor *= 0x80;
+    }
+    if (!read || (parsed[offset - 1] & 0x80) !== 0)
+      throw new Error('Snapshot diff continuation is invalid.');
+    values.push(value);
+  }
+  if (offset !== parsed.byteLength) throw new Error('Snapshot diff continuation is invalid.');
+  const currentHex = parsed.subarray(0, 16).toString('hex');
+  const asUuid = (hex: string): string =>
+    `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
+  const currentSnapshotId = `ctx-read-v1-${asUuid(currentHex)}`;
+  const plan = readSnapshots.get(currentSnapshotId)?.snapshotDiffPlan;
+  if (!plan)
+    throw new Error('Snapshot diff continuation is unknown or expired; rerun read before changes.');
+  return {
+    ...plan,
+    currentSnapshotId,
+    phase: parsed[16] === 1 ? 'added' : 'removed',
+    removedEmitted: values[4],
+    addedEmitted: values[5],
+    byteOffset: values[0],
+    line: values[1],
+    partIndex: values[2],
+    partByteOffset: values[3],
+    linePartCount: 0,
+  };
+}
+
+async function writePackageArray(
+  filePath: string,
+  values: unknown[],
+  initialCount: number,
+): Promise<{ bytes: number; initialOffset: number }> {
+  const output = await fs.open(filePath, 'wx', 0o600);
+  let totalBytes = 0;
+  let initialOffset = initialCount === 0 ? 0 : -1;
+  let batch: Buffer[] = [];
+  let batchBytes = 0;
+  try {
+    for (let index = 0; index < values.length; index += 1) {
+      const record = Buffer.from(`${JSON.stringify(values[index])}\n`, 'utf8');
+      batch.push(record);
+      batchBytes += record.byteLength;
+      totalBytes += record.byteLength;
+      if (index + 1 === initialCount) initialOffset = totalBytes;
+      if (batchBytes >= 256 * 1024) {
+        await writeBufferAt(output, Buffer.concat(batch, batchBytes), totalBytes - batchBytes);
+        batch = [];
+        batchBytes = 0;
+      }
+    }
+    if (batchBytes > 0)
+      await writeBufferAt(output, Buffer.concat(batch, batchBytes), totalBytes - batchBytes);
+    await output.sync();
+    if (initialOffset < 0) initialOffset = totalBytes;
+    return { bytes: totalBytes, initialOffset };
+  } finally {
+    await output.close();
+  }
+}
+
+async function readPackageArrayItem(
+  input: fs.FileHandle,
+  offset: number,
+): Promise<{ value: unknown; endOffset: number } | null> {
+  const chunks: Buffer[] = [];
+  let position = offset;
+  let total = 0;
+  while (total <= 1024 * 1024) {
+    const chunk = Buffer.alloc(4 * 1024);
+    const { bytesRead } = await input.read(chunk, 0, chunk.byteLength, position);
+    if (bytesRead === 0) return null;
+    const bytes = chunk.subarray(0, bytesRead);
+    const newline = bytes.indexOf(0x0a);
+    if (newline >= 0) {
+      chunks.push(bytes.subarray(0, newline));
+      total += newline;
+      return {
+        value: JSON.parse(Buffer.concat(chunks, total).toString('utf8')) as unknown,
+        endOffset: position + newline + 1,
+      };
+    }
+    chunks.push(bytes);
+    total += bytesRead;
+    position += bytesRead;
+  }
+  throw new Error('A continuation item exceeds the 1 MiB item limit.');
+}
+
+function schedulePackageSpoolExpiry(
+  spool: PackageDiskSpool,
+  delayMs = Math.max(0, spool.lastAccessAt + SNAPSHOT_TTL_MS - Date.now()),
+): void {
+  if (spool.expiryTimer) clearTimeout(spool.expiryTimer);
+  spool.expiryTimer = setTimeout(async () => expirePackageSpool(spool), delayMs);
+  spool.expiryTimer.unref();
+}
+
+async function expirePackageSpool(spool: PackageDiskSpool): Promise<void> {
+  if (packageSpools.get(spool.id) !== spool) return;
+  const remainingMs = spool.lastAccessAt + SNAPSHOT_TTL_MS - Date.now();
+  if (remainingMs > 0) {
+    schedulePackageSpoolExpiry(spool, remainingMs);
+    return;
+  }
+  if (spool.activeReaders > 0) {
+    schedulePackageSpoolExpiry(spool, 1_000);
+    return;
+  }
+  packageSpools.delete(spool.id);
+  await fs.rm(spool.directory, { recursive: true, force: true });
+}
+
+function updateReadRange(result: Record<string, unknown>): void {
+  if (result.action !== 'read') return;
+  const range = asRecord(result.range);
+  if (!range) return;
+  if (Array.isArray(result.binaryChunks)) {
+    const first = asRecord(result.binaryChunks[0]);
+    const last = asRecord(result.binaryChunks[result.binaryChunks.length - 1]);
+    if (Number.isSafeInteger(first?.byteOffset)) range.startByte = first.byteOffset;
+    else delete range.startByte;
+    if (Number.isSafeInteger(last?.byteOffset) && typeof last.base64 === 'string') {
+      range.endByte = Number(last.byteOffset) + Buffer.byteLength(last.base64, 'base64');
+    } else delete range.endByte;
+    return;
+  }
+  if (!Array.isArray(result.lines)) return;
+  const firstLine = asRecord(result.lines[0])?.line;
+  const lastLine = asRecord(result.lines[result.lines.length - 1])?.line;
+  if (Number.isSafeInteger(firstLine)) range.startLine = firstLine;
+  if (Number.isSafeInteger(lastLine)) range.endLine = lastLine;
+  else delete result.range;
+}
+
+function updateBudgetMetrics(result: Record<string, unknown>): void {
+  const budget = asRecord(result.budget);
+  if (!budget || !Number.isSafeInteger(budget.effectiveBytes)) return;
+  const effectiveBytes = budget.effectiveBytes as number;
+  budget.returnedBytes = 0;
+  budget.estimatedTokens = 0;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    const bytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
+    budget.returnedBytes = bytes;
+    budget.estimatedTokens = Math.ceil(bytes / 4);
+  }
+  const actualBytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
+  if (actualBytes > effectiveBytes)
+    throw new Error(
+      `The complete gn_context page needs ${actualBytes} bytes (reported ${String(budget.returnedBytes)}, cursor ${typeof result.continuationCursor === 'string' ? 'present' : 'absent'}); effective budget is ${effectiveBytes}.`,
+    );
+}
+
+function measureBudgetedResponseBytes(
+  result: Record<string, unknown>,
+  effectiveBytes: number,
+  requestedBytes: number,
+  requestedTokens: number,
+): number {
+  const budget = {
+    requestedBytes,
+    requestedTokens,
+    effectiveBytes,
+    estimatedTokens: 0,
+    returnedBytes: 0,
+    truncated: typeof result.continuationCursor === 'string',
+  };
+  result.budget = budget;
+  let bytes = 0;
+  for (let attempt = 0; attempt < 4; attempt += 1) {
+    bytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
+    budget.returnedBytes = bytes;
+    budget.estimatedTokens = Math.ceil(bytes / 4);
+  }
+  return Buffer.byteLength(JSON.stringify(result), 'utf8');
+}
+
+async function* enumerateGitChangePaths(
+  repoPath: string,
+  baseCommit: string,
+  pathFilters: string[],
+): AsyncGenerator<{ path: string; status: string; untracked: boolean }> {
+  const pathArgs = pathFilters.length > 0 ? ['--', ...pathFilters] : [];
+  for await (const record of gitNulRecords(
+    repoPath,
+    ['--literal-pathspecs', 'diff', '--name-status', '-z', '--no-renames', baseCommit, ...pathArgs],
+    'status-path',
+  )) {
+    if (typeof record === 'string') continue;
+    yield {
+      path: record.path,
+      status: record.status,
+      untracked: false,
+    };
+  }
+  for await (const record of gitNulRecords(
+    repoPath,
+    ['--literal-pathspecs', 'ls-files', '--others', '--exclude-standard', '-z', ...pathArgs],
+    'path',
+  )) {
+    if (typeof record === 'string') yield { path: record, status: 'added', untracked: true };
+  }
+}
+
+async function* gitNulRecords(
+  repoPath: string,
+  args: string[],
+  mode: 'path' | 'status-path',
+): AsyncGenerator<string | { status: string; path: string }> {
+  const child = spawn('git', args, { cwd: repoPath, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stderr = '';
+  child.stderr?.on('data', (chunk: Buffer | string) => {
+    if (stderr.length < 4_096) stderr += chunk.toString().slice(0, 4_096 - stderr.length);
+  });
+  const completion = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+    (resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', (code, signal) => resolve({ code, signal }));
+    },
+  );
+  let buffered = Buffer.alloc(0);
+  let status: string | undefined;
+  const stdout = child.stdout;
+  if (!stdout) throw new Error('Git stdout stream was unavailable.');
+  for await (const chunk of stdout) {
+    buffered = Buffer.concat([buffered, Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)]);
+    let delimiter = buffered.indexOf(0);
+    while (delimiter >= 0) {
+      const field = buffered.subarray(0, delimiter).toString('utf8');
+      buffered = buffered.subarray(delimiter + 1);
+      if (mode === 'path') {
+        yield field;
+      } else if (status === undefined) {
+        status = field;
+      } else {
+        yield { status, path: field };
+        status = undefined;
+      }
+      delimiter = buffered.indexOf(0);
+    }
+  }
+  const result = await completion;
+  if (result.code !== 0) {
+    throw new Error(
+      `git ${args.slice(1, 3).join(' ')} failed (${result.code ?? result.signal}): ${stderr.trim().slice(0, 300)}`,
+    );
+  }
+  if (buffered.length > 0 || status !== undefined)
+    throw new Error('Git returned an incomplete NUL-delimited change list.');
+}
+
+async function appendGitPatch(
+  repoPath: string,
+  args: string[],
+  output: fs.FileHandle,
+  offset: number,
+): Promise<number> {
+  const child = spawn('git', args, { cwd: repoPath, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stderr = '';
+  child.stderr?.on('data', (chunk: Buffer | string) => {
+    if (stderr.length < 4_096) stderr += chunk.toString().slice(0, 4_096 - stderr.length);
+  });
+  const completion = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+    (resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', (code, signal) => resolve({ code, signal }));
+    },
+  );
+  let written = 0;
+  const stdout = child.stdout;
+  try {
+    if (!stdout) throw new Error('Git diff stdout stream was unavailable.');
+    for await (const chunk of stdout) {
+      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      await writeGitSpoolBufferAt(output, bytes, offset + written, 'Git change patch');
+      written += bytes.byteLength;
+    }
+    const result = await completion;
+    // git diff --no-index returns 1 when it reports the expected difference.
+    if (result.code !== 0 && result.code !== 1) {
+      throw new Error(
+        `git diff failed (${result.code ?? result.signal}): ${stderr.trim().slice(0, 300)}`,
+      );
+    }
+    return written;
+  } catch (error) {
+    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    await completion.catch(() => {});
+    throw storageWriteError(error, 'Git change patch');
+  }
+}
+
+async function writeBufferAt(
+  output: fs.FileHandle,
+  value: Buffer,
+  position: number,
+): Promise<void> {
+  let written = 0;
+  while (written < value.byteLength) {
+    const result = await output.write(
+      value,
+      written,
+      value.byteLength - written,
+      position + written,
+    );
+    if (result.bytesWritten <= 0)
+      throw new Error('Could not write the disk-backed Git change spool.');
+    written += result.bytesWritten;
+  }
+}
+
+async function writeGitSpoolBufferAt(
+  output: fs.FileHandle,
+  value: Buffer,
+  position: number,
+  purpose: string,
+): Promise<void> {
+  const reservationBytes = await reserveTemporaryStorage([value.byteLength], purpose, 0);
+  try {
+    await writeBufferAt(output, value, position);
+  } catch (error) {
+    throw storageWriteError(error, purpose);
+  } finally {
+    releaseTemporaryStorage(reservationBytes);
+  }
+}
+
+function matchesAnyPathFilter(filePath: string, filters: string[]): boolean {
+  return filters.some((filter) => filePath === filter || filePath.startsWith(`${filter}/`));
+}
+
+async function emitGitChangePage(
+  spool: GitChangeSpool,
+  initialState: GitChangeCursorState,
+  budget: number,
+  startedAt?: string,
+  requestedBytes = budget,
+  requestedTokens = Math.ceil(budget / 4),
+): Promise<Record<string, unknown>> {
+  spool.activeReaders += 1;
+  spool.lastAccessAt = Date.now();
+  let manifest: fs.FileHandle | undefined;
+  let patches: fs.FileHandle | undefined;
+  try {
+    manifest = await fs.open(spool.manifestPath, 'r');
+    patches = await fs.open(spool.patchPath, 'r');
+    let state = { ...initialState };
+    const files: Array<Record<string, unknown>> = [];
+    while (state.manifestOffset < spool.manifestBytes) {
+      const { entry, endOffset } = await readManifestEntry(manifest, state.manifestOffset);
+      const partCount = Math.max(1, Math.ceil(entry.length / spool.patchPartBytes));
+      const patchOffset = state.patchOffset;
+      const toRead = Math.min(spool.patchPartBytes, Math.max(0, entry.length - patchOffset));
+      const rawPatch = Buffer.alloc(toRead);
+      if (toRead > 0) {
+        const { bytesRead } = await patches.read(rawPatch, 0, toRead, entry.offset + patchOffset);
+        if (bytesRead !== toRead)
+          throw new Error('Git change spool ended before the patch was complete.');
+      }
+      const combined = Buffer.concat([
+        state.pendingUtf8Tail ? Buffer.from(state.pendingUtf8Tail, 'base64') : Buffer.alloc(0),
+        rawPatch,
+      ]);
+      const nextPatchOffset = patchOffset + toRead;
+      const fileComplete = nextPatchOffset >= entry.length;
+      const safeLength = fileComplete ? combined.byteLength : utf8CompletePrefixLength(combined);
+      const patchText = combined.subarray(0, safeLength).toString('utf8');
+      const pendingTail = fileComplete ? Buffer.alloc(0) : combined.subarray(safeLength);
+      const nextState: GitChangeCursorState = {
+        ...state,
+        manifestOffset: fileComplete ? endOffset : state.manifestOffset,
+        patchOffset: fileComplete ? 0 : nextPatchOffset,
+        partIndex: fileComplete ? 1 : state.partIndex + 1,
+        completedFiles: state.completedFiles + (fileComplete ? 1 : 0),
+        returnedParts: state.returnedParts + 1,
+        ...(pendingTail.byteLength > 0
+          ? { pendingUtf8Tail: pendingTail.toString('base64') }
+          : { pendingUtf8Tail: undefined }),
+      };
+      const record = {
+        path: entry.path,
+        status: entry.status,
+        patch: patchText,
+        patchPart: { index: state.partIndex, total: partCount },
+        ...(entry.untracked ? { untracked: true } : {}),
+      };
+      const candidateFiles = [...files, record];
+      const candidate = gitChangePageResult(
+        spool,
+        candidateFiles,
+        nextState,
+        budget,
+        startedAt,
+        requestedBytes,
+        requestedTokens,
+      );
+      const candidateBytes = Buffer.byteLength(JSON.stringify(candidate), 'utf8');
+      if (candidateBytes > budget) break;
+      files.push(record);
+      state = nextState;
+    }
+
+    if (files.length === 0 && state.manifestOffset < spool.manifestBytes) {
+      throw new Error(
+        `The next Git change patch part cannot fit within budget_bytes=${budget}; increase the budget up to ${MAX_BUDGET_BYTES} bytes.`,
+      );
+    }
+    spool.lastAccessAt = Date.now();
+    changeSpools.set(spool.id, spool);
+    scheduleGitChangeSpoolExpiry(spool);
+    return gitChangePageResult(
+      spool,
+      files,
+      state,
+      budget,
+      startedAt,
+      requestedBytes,
+      requestedTokens,
+    );
+  } finally {
+    await Promise.allSettled([manifest?.close(), patches?.close()]);
+    spool.activeReaders = Math.max(0, spool.activeReaders - 1);
+  }
+}
+
+function gitChangePageResult(
+  spool: GitChangeSpool,
+  files: Array<Record<string, unknown>>,
+  state: GitChangeCursorState,
+  budget: number,
+  startedAt?: string,
+  requestedBytes = budget,
+  requestedTokens = Math.ceil(budget / 4),
+): Record<string, unknown> {
+  const hasMore = state.manifestOffset < spool.manifestBytes;
+  const cursor = hasMore ? encodeGitChangeCursor(state) : undefined;
+  const representedCurrentFile = state.patchOffset > 0 ? 1 : 0;
+  const result: Record<string, unknown> = {
+    version: 1,
+    action: 'changes',
+    source: 'git-base',
+    base: { ref: spool.baseRef, commit: spool.baseCommit },
+    current: {
+      headCommit: spool.headCommit,
+      worktreeIncluded: true,
+      untrackedPathFilterApplied: spool.pathFilters.length > 0,
+      untrackedFilesIncluded: spool.untrackedCount > 0,
+      untrackedFilesTotal: spool.untrackedCount,
+    },
+    changed: spool.fileCount > 0,
+    changedCount: spool.fileCount,
+    totalPatchBytes: spool.totalPatchBytes,
+    files,
+    warnings:
+      spool.unsafeCount > 0
+        ? [`Skipped ${spool.unsafeCount} unsafe or non-regular changed paths.`]
+        : [],
+    limits: {
+      perFilePatchByteLimit: null,
+      aggregatePatchByteLimit: null,
+      storage: 'private temporary disk spool',
+      continuationExpiresMinutes: Math.floor(SNAPSHOT_TTL_MS / 60_000),
+    },
+    truncation: {
+      files: Math.max(0, spool.fileCount - state.completedFiles - representedCurrentFile),
+      patchParts: Math.max(0, spool.totalPatchParts - state.returnedParts),
+      patches: 0,
+      unsafeFilesSkipped: spool.unsafeCount,
+      truncated: hasMore,
+    },
+    budget: {
+      requestedBytes,
+      requestedTokens,
+      effectiveBytes: budget,
+      estimatedTokens: 0,
+      returnedBytes: 0,
+      truncated: hasMore,
+    },
+    ...(startedAt ? { startedAt } : {}),
+    ...(cursor ? { continuationCursor: cursor } : {}),
+  };
+  const budgetInfo = asRecord(result.budget) as {
+    requestedBytes: number;
+    estimatedTokens: number;
+    returnedBytes: number;
+    truncated: boolean;
+  };
+  let bytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    budgetInfo.returnedBytes = bytes;
+    budgetInfo.estimatedTokens = Math.ceil(bytes / 4);
+    const updatedBytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
+    if (updatedBytes === bytes) break;
+    bytes = updatedBytes;
+  }
+  return result;
+}
+
+async function continueGitChanges(
+  repoPath: string,
+  cursor: string,
+  budget: number,
+  requestedBytes: number,
+  requestedTokens: number,
+): Promise<Record<string, unknown>> {
+  const state = decodeGitChangeCursor(cursor);
+  const spool = changeSpools.get(state.spoolId);
+  if (!spool)
+    throw new Error('Git changes continuation is unknown or expired; rerun the original request.');
+  if (spool.repoPath !== repoPath)
+    throw new Error('Git changes continuation belongs to a different repository.');
+  if (state.manifestOffset > spool.manifestBytes || state.returnedParts > spool.totalPatchParts)
+    throw new Error('Git changes continuation is invalid.');
+  return emitGitChangePage(spool, state, budget, undefined, requestedBytes, requestedTokens);
+}
+
+async function readManifestEntry(
+  manifest: fs.FileHandle,
+  offset: number,
+): Promise<{ entry: GitChangeManifestEntry; endOffset: number }> {
+  const chunks: Buffer[] = [];
+  let position = offset;
+  let total = 0;
+  while (total <= 64 * 1024) {
+    const chunk = Buffer.alloc(4 * 1024);
+    const { bytesRead } = await manifest.read(chunk, 0, chunk.byteLength, position);
+    if (bytesRead === 0) break;
+    const bytes = chunk.subarray(0, bytesRead);
+    const newline = bytes.indexOf(0x0a);
+    if (newline >= 0) {
+      chunks.push(bytes.subarray(0, newline));
+      total += newline;
+      const raw = Buffer.concat(chunks, total).toString('utf8');
+      return {
+        entry: JSON.parse(raw) as GitChangeManifestEntry,
+        endOffset: position + newline + 1,
+      };
+    }
+    chunks.push(bytes);
+    total += bytesRead;
+    position += bytesRead;
+  }
+  throw new Error('Git changes manifest entry is missing or exceeds 64 KiB.');
+}
+
+function encodeGitChangeCursor(state: GitChangeCursorState): string {
+  const payload = Buffer.from(JSON.stringify(state), 'utf8').toString('base64url');
+  const signature = createHmac('sha256', changeCursorSecret).update(payload).digest('base64url');
+  return `ctx-change-v1-${payload}.${signature}`;
+}
+
+function decodeGitChangeCursor(cursor: string): GitChangeCursorState {
+  const prefix = 'ctx-change-v1-';
+  if (!cursor.startsWith(prefix) || cursor.length > 2_048)
+    throw new Error('Git changes continuation is invalid.');
+  const [payload, signature, extra] = cursor.slice(prefix.length).split('.');
+  if (!payload || !signature || extra !== undefined)
+    throw new Error('Git changes continuation is invalid.');
+  const expected = createHmac('sha256', changeCursorSecret).update(payload).digest();
+  let actual: Buffer;
+  try {
+    actual = Buffer.from(signature, 'base64url');
+  } catch {
+    throw new Error('Git changes continuation is invalid.');
+  }
+  if (actual.byteLength !== expected.byteLength || !timingSafeEqual(actual, expected))
+    throw new Error('Git changes continuation signature is invalid.');
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
+  } catch {
+    throw new Error('Git changes continuation is invalid.');
+  }
+  const value = asRecord(parsed);
+  if (
+    !value ||
+    typeof value.spoolId !== 'string' ||
+    !Number.isSafeInteger(value.manifestOffset) ||
+    !Number.isSafeInteger(value.patchOffset) ||
+    !Number.isSafeInteger(value.partIndex) ||
+    !Number.isSafeInteger(value.completedFiles) ||
+    !Number.isSafeInteger(value.returnedParts) ||
+    (value.pendingUtf8Tail !== undefined && typeof value.pendingUtf8Tail !== 'string')
+  )
+    throw new Error('Git changes continuation is invalid.');
+  return value as unknown as GitChangeCursorState;
+}
+
+async function pruneGitChangeSpools(): Promise<void> {
+  const expiresBefore = Date.now() - SNAPSHOT_TTL_MS;
+  for (const [id, spool] of changeSpools) {
+    if (spool.activeReaders > 0 || spool.lastAccessAt >= expiresBefore) continue;
+    if (spool.expiryTimer) clearTimeout(spool.expiryTimer);
+    changeSpools.delete(id);
+    try {
+      await fs.rm(spool.directory, { recursive: true, force: true });
+    } catch {
+      changeSpools.set(id, spool);
+      scheduleGitChangeSpoolExpiry(spool, 60_000);
+    }
+  }
+  for (const [id, spool] of packageSpools) {
+    if (spool.activeReaders > 0 || spool.lastAccessAt >= expiresBefore) continue;
+    if (spool.expiryTimer) clearTimeout(spool.expiryTimer);
+    packageSpools.delete(id);
+    try {
+      await fs.rm(spool.directory, { recursive: true, force: true });
+    } catch {
+      packageSpools.set(id, spool);
+      schedulePackageSpoolExpiry(spool, 60_000);
+    }
+  }
+  for (const [id, snapshot] of readSnapshots) {
+    if (snapshot.activeReaders > 0 || snapshot.lastAccessAt >= expiresBefore) continue;
+    if (snapshot.expiryTimer) clearTimeout(snapshot.expiryTimer);
+    readSnapshots.delete(id);
+    try {
+      await fs.rm(snapshot.directory, { recursive: true, force: true });
+    } catch {
+      readSnapshots.set(id, snapshot);
+      scheduleReadSnapshotExpiry(snapshot, 60_000);
+    }
+  }
+
+  let entries: Array<{ name: string; isDirectory(): boolean }>;
+  try {
+    entries = await fs.readdir(os.tmpdir(), { withFileTypes: true });
+  } catch {
+    return;
+  }
+  const uid = typeof process.getuid === 'function' ? process.getuid() : undefined;
+  for (const entry of entries) {
+    // Older untagged spool directories have no verifiable owner and are left untouched.
+    const match = [CHANGE_SPOOL_PREFIX, PACKAGE_SPOOL_PREFIX, READ_SNAPSHOT_PREFIX]
+      .map((prefix) => new RegExp(`^${prefix}(\\d+)-([a-f0-9]{16}|unknown)-`).exec(entry.name))
+      .find(Boolean);
+    if (!match || !entry.isDirectory()) continue;
+    const ownerPid = Number(match[1]);
+    const ownerStartHash = match[2];
+    if (!Number.isSafeInteger(ownerPid) || ownerPid < 1) continue;
+    if (isProcessAlive(ownerPid)) {
+      const currentStartHash = getProcessStartHash(ownerPid);
+      if (!currentStartHash || ownerStartHash === 'unknown' || currentStartHash === ownerStartHash)
+        continue;
+    }
+    const directory = path.join(os.tmpdir(), entry.name);
+    let stat: Awaited<ReturnType<typeof fs.lstat>>;
+    try {
+      stat = await fs.lstat(directory);
+    } catch {
+      continue;
+    }
+    if (
+      !stat.isDirectory() ||
+      stat.isSymbolicLink() ||
+      (uid !== undefined && stat.uid !== uid) ||
+      (stat.mode & 0o077) !== 0
+    )
+      continue;
+    await fs.rm(directory, { recursive: true, force: true });
+  }
+}
+
+function isProcessAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    return asRecord(error)?.code !== 'ESRCH';
+  }
+}
+
+function getProcessStartHash(pid: number): string | undefined {
+  try {
+    let token: string;
+    if (process.platform === 'linux') {
+      const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+      const commandEnd = stat.lastIndexOf(')');
+      if (commandEnd < 0) return undefined;
+      const fieldsAfterCommand = stat
+        .slice(commandEnd + 1)
+        .trim()
+        .split(/\s+/);
+      const startTime = fieldsAfterCommand[19];
+      if (!startTime) return undefined;
+      token = `linux:${startTime}`;
+    } else {
+      token = `ps:${execFileSync('ps', ['-o', 'lstart=', '-p', String(pid)], {
+        encoding: 'utf8',
+        timeout: 1_000,
+      }).trim()}`;
+      if (token === 'ps:') return undefined;
+    }
+    return createHash('sha256').update(token).digest('hex').slice(0, 16);
+  } catch {
+    return undefined;
+  }
+}
+
+function scheduleGitChangeSpoolExpiry(
+  spool: GitChangeSpool,
+  delayMs = Math.max(0, spool.lastAccessAt + SNAPSHOT_TTL_MS - Date.now()),
+): void {
+  if (spool.expiryTimer) clearTimeout(spool.expiryTimer);
+  spool.expiryTimer = setTimeout(async () => expireGitChangeSpool(spool), delayMs);
+  spool.expiryTimer.unref();
+}
+
+async function expireGitChangeSpool(spool: GitChangeSpool): Promise<void> {
+  if (changeSpools.get(spool.id) !== spool) return;
+  const remainingMs = spool.lastAccessAt + SNAPSHOT_TTL_MS - Date.now();
+  if (remainingMs > 0) {
+    scheduleGitChangeSpoolExpiry(spool, remainingMs);
+    return;
+  }
+  if (spool.activeReaders > 0) {
+    scheduleGitChangeSpoolExpiry(spool, 1_000);
+    return;
+  }
+  changeSpools.delete(spool.id);
+  try {
+    await fs.rm(spool.directory, { recursive: true, force: true });
+  } catch {
+    changeSpools.set(spool.id, spool);
+    scheduleGitChangeSpoolExpiry(spool, 60_000);
+  }
+}
+
+function utf8CompletePrefixLength(value: Buffer): number {
+  if (value.byteLength === 0) return 0;
+  let start = value.byteLength - 1;
+  let continuationBytes = 0;
+  while (start >= 0 && (value[start] & 0xc0) === 0x80 && continuationBytes < 3) {
+    continuationBytes += 1;
+    start -= 1;
+  }
+  if (start < 0) return 0;
+  const lead = value[start];
+  const expected =
+    lead >= 0xf0 && lead <= 0xf4
+      ? 3
+      : lead >= 0xe0 && lead <= 0xef
+        ? 2
+        : lead >= 0xc2 && lead <= 0xdf
+          ? 1
+          : 0;
+  if (expected > continuationBytes) return start;
+  return value.byteLength;
+}
+
+async function git(repoPath: string, args: string[], maxBuffer = 2 * 1024 * 1024): Promise<string> {
+  const result = await execFileAsync('git', args, {
+    cwd: repoPath,
+    encoding: 'utf8',
+    maxBuffer,
+    timeout: 10_000,
+  });
+  return result.stdout;
+}
+
+async function gitBuffer(repoPath: string, args: string[]): Promise<Buffer> {
+  const child = spawn('git', args, { cwd: repoPath, stdio: ['ignore', 'pipe', 'pipe'] });
+  let stderr = '';
+  child.stderr?.on('data', (chunk: Buffer | string) => {
+    if (stderr.length < 4_096) stderr += chunk.toString().slice(0, 4_096 - stderr.length);
+  });
+  const completion = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
+    (resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', (code, signal) => resolve({ code, signal }));
+    },
+  );
+  let timedOut = false;
+  const timeout = setTimeout(() => {
+    timedOut = true;
+    child.kill('SIGKILL');
+  }, 30_000);
+  timeout.unref();
+  const chunks: Buffer[] = [];
+  let byteLength = 0;
+  try {
+    if (!child.stdout) throw new Error('Git stdout stream was unavailable.');
+    for await (const chunk of child.stdout) {
+      const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      chunks.push(bytes);
+      byteLength += bytes.byteLength;
+    }
+    const result = await completion;
+    if (timedOut)
+      throw new Error(
+        `git ${args.slice(0, 2).join(' ')} timed out while reading committed source.`,
+      );
+    if (result.code !== 0)
+      throw new Error(
+        `git ${args.slice(0, 2).join(' ')} failed (${result.code ?? result.signal}): ${stderr.trim().slice(0, 300)}`,
+      );
+    return Buffer.concat(chunks, byteLength);
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function sourceLines(content: string): string[] {
+  if (content.length === 0) return [];
+  const lines = content.split('\n');
+  if (content.endsWith('\n')) lines.pop();
+  return lines;
+}
+
+function numberedLineObjects(
+  lines: string[],
+  first: number,
+  last: number,
+): Array<{
+  line: number;
+  text: string;
+  part?: { index: number; byteOffset: number; continues: boolean };
+}> {
+  const result: Array<{
+    line: number;
+    text: string;
+    part?: { index: number; byteOffset: number; continues: boolean };
+  }> = [];
+  for (const [index, text] of lines.slice(first - 1, last).entries()) {
+    const line = first + index;
+    const pieces: Array<{ text: string; byteOffset: number }> = [];
+    let piece = '';
+    let pieceBytes = 0;
+    let byteOffset = 0;
+    for (const character of text) {
+      const characterBytes = Buffer.byteLength(character, 'utf8');
+      if (pieceBytes > 0 && pieceBytes + characterBytes > SOURCE_LINE_PART_BYTES) {
+        pieces.push({ text: piece, byteOffset });
+        byteOffset += pieceBytes;
+        piece = '';
+        pieceBytes = 0;
+      }
+      piece += character;
+      pieceBytes += characterBytes;
+    }
+    pieces.push({ text: piece, byteOffset });
+    for (const [partIndex, part] of pieces.entries()) {
+      result.push(
+        pieces.length === 1
+          ? { line, text: part.text }
+          : {
+              line,
+              text: part.text,
+              part: {
+                index: partIndex,
+                byteOffset: part.byteOffset,
+                continues: partIndex < pieces.length - 1,
+              },
+            },
+      );
+    }
+  }
+  return result;
+}
+
+function binaryChunks(bytes: Buffer): Array<{ index: number; byteOffset: number; base64: string }> {
+  const chunkBytes = SOURCE_LINE_PART_BYTES;
+  const chunks: Array<{ index: number; byteOffset: number; base64: string }> = [];
+  for (let byteOffset = 0; byteOffset < bytes.byteLength; byteOffset += chunkBytes) {
+    chunks.push({
+      index: chunks.length,
+      byteOffset,
+      base64: bytes.subarray(byteOffset, byteOffset + chunkBytes).toString('base64'),
+    });
+  }
+  return chunks;
+}
+
+function decodeSourceBytes(bytes: Buffer): { content: string; binary: boolean } {
+  if (bytes.includes(0)) return { content: '', binary: true };
+  try {
+    return {
+      content: new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes),
+      binary: false,
+    };
+  } catch {
+    return { content: '', binary: true };
+  }
+}
+
+function fitPackageBudget(
+  result: Record<string, unknown>,
+  budget: number,
+  requestedBytes = budget,
+  requestedTokens = Math.ceil(budget / 4),
+): Record<string, unknown> {
+  const truncation = asRecord(result.truncation) ?? {};
+  if (result.action === 'read') {
+    if (result.binary === true) truncation.omittedBinaryChunks ??= 0;
+    else truncation.omittedLineParts ??= 0;
+  }
+  if (result.action === 'changes' && result.source === 'read-snapshot') {
+    truncation.removedLines ??= 0;
+    truncation.addedLines ??= 0;
+  }
+  const budgetInfo = {
+    requestedBytes,
+    requestedTokens,
+    effectiveBytes: budget,
+    estimatedTokens: 0,
+    returnedBytes: 0,
+    truncated: false,
+  };
+  result.truncation = truncation;
+  result.budget = budgetInfo;
+  const arrays = [
+    'excerpts',
+    'relationships',
+    'tests',
+    'symbols',
+    'files',
+    'lines',
+    'binaryChunks',
+    'topProcesses',
+  ] as const;
+  let serializedBytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
+  const pop = (value: unknown[]): Record<string, unknown> | undefined => {
+    const item = value[value.length - 1];
+    const itemBytes = Buffer.byteLength(JSON.stringify(item), 'utf8');
+    value.pop();
+    serializedBytes -= itemBytes + (value.length > 0 ? 1 : 0);
+    return asRecord(item);
+  };
+  const removeArrayItem = (): boolean => {
+    if (result.action === 'changes' && result.source === 'read-snapshot') {
+      const file = asRecord(Array.isArray(result.files) ? result.files[0] : undefined);
+      if (file) {
+        for (const field of ['added', 'removed'] as const) {
+          const value = file[field];
+          if (!Array.isArray(value) || value.length === 0) continue;
+          pop(value);
+          truncation.changeLines =
+            (typeof truncation.changeLines === 'number' ? truncation.changeLines : 0) + 1;
+          const fieldTruncation = field === 'removed' ? 'removedLines' : 'addedLines';
+          truncation[fieldTruncation] =
+            (typeof truncation[fieldTruncation] === 'number' ? truncation[fieldTruncation] : 0) + 1;
+          return true;
+        }
+      }
+    }
+    for (const key of arrays) {
+      if (key === 'files' && result.action === 'changes' && result.source === 'read-snapshot')
+        continue;
+      const value = result[key];
+      if (!Array.isArray(value) || value.length === 0) continue;
+      const popped = pop(value);
+      const truncationKey =
+        key === 'files' && result.action === 'changes' && popped?.patchPart
+          ? 'patchParts'
+          : key === 'lines'
+            ? popped?.part
+              ? 'omittedLineParts'
+              : 'omittedLines'
+            : key === 'binaryChunks'
+              ? 'omittedBinaryChunks'
+              : key === 'symbols' && result.action === 'read'
+                ? 'omittedSymbols'
+                : key;
+      truncation[truncationKey] =
+        (typeof truncation[truncationKey] === 'number'
+          ? (truncation[truncationKey] as number)
+          : 0) + 1;
+      if (key === 'lines' && result.action === 'read') {
+        const range = asRecord(result.range);
+        const lastLine = asRecord(value[value.length - 1])?.line;
+        if (range && Number.isSafeInteger(lastLine)) range.endLine = lastLine;
+        else if (range) delete result.range;
+      }
+      return true;
+    }
+    return false;
+  };
+  let truncated = false;
+  while (serializedBytes > budget) {
+    if (!removeArrayItem()) {
+      throw new Error(
+        `budget_bytes is too small to preserve gn_context diagnostics; needs at least ${serializedBytes} bytes.`,
+      );
+    }
+    truncated = true;
+  }
+  budgetInfo.truncated =
+    typeof result.continuationCursor === 'string' ||
+    truncated ||
+    Object.values(truncation).some((value) => typeof value === 'number' && value > 0);
+  let bytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
+  // The byte/token counters add a few digits after fitting. Correct that small delta without
+  // serializing the full response once per source line or long-line fragment.
+  while (bytes > budget && removeArrayItem()) {
+    truncated = true;
+    budgetInfo.truncated = true;
+    budgetInfo.returnedBytes = 0;
+    budgetInfo.estimatedTokens = 0;
+    bytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
+  }
+  if (bytes > budget)
+    throw new Error(
+      `budget_bytes is too small to preserve gn_context diagnostics; needs at least ${bytes} bytes.`,
+    );
+  for (let attempt = 0; attempt < 1_000; attempt += 1) {
+    budgetInfo.returnedBytes = bytes;
+    budgetInfo.estimatedTokens = Math.ceil(bytes / 4);
+    const updatedBytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
+    if (updatedBytes === bytes && updatedBytes <= budget) break;
+    if (updatedBytes > budget) {
+      if (!removeArrayItem())
+        throw new Error(
+          `budget_bytes is too small to preserve gn_context diagnostics; needs at least ${updatedBytes} bytes.`,
+        );
+      truncated = true;
+      budgetInfo.truncated = true;
+      budgetInfo.returnedBytes = 0;
+      budgetInfo.estimatedTokens = 0;
+      bytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
+    } else {
+      bytes = updatedBytes;
+    }
+  }
+  return result;
+}
+
+function isConventionalTestPath(filePath: string): boolean {
+  return /(^|\/)(?:test|tests|spec|specs)(\/|$)|\.(?:test|spec)\.[^/]+$/i.test(filePath);
+}
+
+function summarizeCallEvidence(
+  detail: Record<string, unknown> | undefined,
+): Record<string, unknown> {
+  const incoming = asRecord(detail?.incoming);
+  const outgoing = asRecord(detail?.outgoing);
+  const incomingCalls = countRelationItems(incoming, 'CALLS');
+  const outgoingCalls = countRelationItems(outgoing, 'CALLS');
+  const truncated = asRecord(detail?.contextCompleteness)?.truncated === true;
+  const status = truncated
+    ? 'truncated'
+    : incomingCalls + outgoingCalls > 0
+      ? 'found'
+      : detail?.status === 'found' &&
+          incoming &&
+          outgoing &&
+          asRecord(detail.contextCompleteness)?.truncated === false
+        ? 'none_found'
+        : 'unknown';
+  return {
+    status,
+    incoming: incoming ? incomingCalls : null,
+    outgoing: outgoing ? outgoingCalls : null,
+    scope: 'direct CALLS edges in this symbol-context response; no transitive call graph claim',
+  };
+}
+
+function countRelationItems(
+  rows: Record<string, unknown> | undefined,
+  relationType: string,
+): number {
+  if (!rows) return 0;
+  const matches = Object.entries(rows).filter(([type]) => type.toUpperCase() === relationType);
+  return matches.reduce((total, [, items]) => total + (Array.isArray(items) ? items.length : 0), 0);
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : undefined;
+}
+
+function graphSourceLine(value: unknown, filePath: string, kind: unknown): number | undefined {
+  if (!Number.isSafeInteger(value) || (value as number) < 0) return undefined;
+  const line = sourceLine(value as number, filePath, kind);
+  return line > 0 ? line : undefined;
+}
+
+function dedupeRecords<T extends Record<string, unknown>>(
+  rows: T[],
+  keyOf: (row: T) => string,
+): T[] {
+  const seen = new Set<string>();
+  return rows.filter((row) => {
+    const key = keyOf(row);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+function uniqueStrings(values: string[]): string[] {
+  return [...new Set(values.filter((value) => typeof value === 'string' && value.trim()))];
+}
+
+function errorText(error: unknown): string {
+  return (error instanceof Error ? error.message : String(error))
+    .replace(/[\r\n]+/g, ' ')
+    .slice(0, 300);
+}

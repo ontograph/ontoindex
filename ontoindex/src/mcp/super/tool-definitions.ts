@@ -49,6 +49,91 @@ const legacyResponseProperty = {
 
 export const ONTOINDEX_SUPER_TOOLS: ToolDefinition[] = [
   {
+    name: 'gn_context',
+    description:
+      'Task context package with three actions: context ranks relevant files and symbols with graph relationships, tests, and source excerpts; read returns an outline, one symbol, or full file with line numbers; changes compares a prior read snapshot or an explicit Git base. The package has one shared serialized-byte limit and an estimated token limit, and reports source provenance, missing capabilities, and truncation. Context/read/changes return a continuationCursor when detail arrays do not fit. Large Git patches are returned in ordered patchPart chunks. Binary reads return base64 chunks; long lines split into ordered UTF-8 byte-offset parts. Source, continuation, and Git-change data use private temporary disk spools with a 30-minute idle TTL that extends on use; active operations are protected. Spool admission checks available temporary storage and does not evict retained cursors. Restarting the server invalidates cursors. Existing search, inspect, and gn_explore tools remain available.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        action: {
+          type: 'string',
+          enum: ['context', 'read', 'changes'],
+          description: 'Package context, read source, or compare source changes.',
+        },
+        repo: { type: 'string', description: 'Repository name or path.' },
+        api_version: {
+          type: 'integer',
+          description: 'Optional request contract version. Version 1 is supported.',
+        },
+        query: {
+          type: 'string',
+          description: 'Required for action=context: describe the code task or concept.',
+        },
+        path: {
+          type: 'string',
+          description:
+            'Repository-relative file path for read, or a Git changes path filter. Directory filters include descendants.',
+        },
+        paths: {
+          type: 'array',
+          items: { type: 'string' },
+          minItems: 1,
+          maxItems: 20,
+          description:
+            'Optional repository-relative Git path filters. A directory filter includes its descendant files.',
+        },
+        symbol: {
+          type: 'string',
+          description: 'Required with read format=symbol; exact indexed symbol name.',
+        },
+        format: {
+          type: 'string',
+          enum: ['outline', 'symbol', 'full'],
+          default: 'outline',
+          description:
+            'Read format: indexed outline, one indexed symbol, or source lines from the selected read_mode. All formats stream the selected source into a private snapshot with bounded memory. Outline previews cap each long source line at two UTF-8 parts and mark omitted parts; use symbol or full to continue. Symbol ranges and full files use the disk-backed cursor for pages; binary files use base64 chunks.',
+        },
+        base_ref: {
+          type: 'string',
+          description: 'Required for Git-base changes; a branch, tag, or commit resolved locally.',
+        },
+        snapshot_id: {
+          type: 'string',
+          description:
+            'Required for snapshot changes; returned by a prior read action in this MCP process.',
+        },
+        cursor: {
+          type: 'string',
+          description:
+            'Continue a budget-truncated context, read, or changes package using its continuationCursor. Pass the same repo and action as the request that returned the cursor, plus cursor and optionally budget_bytes and token_budget. Repeating repo keeps the continuation scoped to the selected project on multi-repository servers; do not resend source selectors or filters. Using a valid cursor extends its 30-minute idle lifetime; active reads are protected. Restarting the server invalidates cursors.',
+        },
+        read_mode: {
+          type: 'string',
+          enum: ['committed', 'workspace'],
+          description:
+            'Graph and source view for action=context or action=read. Workspace reads require verified prepared coverage; committed source reads require exact commit provenance.',
+        },
+        budget_bytes: {
+          type: 'integer',
+          minimum: 1024,
+          maximum: 40000,
+          default: 16000,
+          description:
+            'Shared serialized-byte budget for the complete package, including metadata and warnings.',
+        },
+        token_budget: {
+          type: 'integer',
+          minimum: 256,
+          maximum: 10000,
+          default: 4000,
+          description:
+            'Estimated-token ceiling using ceil(serialized UTF-8 response bytes / 4). This is separate from the hard budget_bytes ceiling; the effective byte limit is the smaller of budget_bytes and token_budget × 4.',
+        },
+      },
+      required: ['action'],
+    },
+  },
+  {
     name: 'gn_explore',
     description:
       'Concept-level discovery: given a free-text query, returns a structured ExploreReport with top processes, top symbols (with optional skeletons and citation paths), cluster info, and suggested entry points.\n\nUse as the first tool when exploring an unfamiliar concept or feature area. Graph results use the committed index and exclude uncommitted changes.',

@@ -48,7 +48,12 @@ export interface McpStartupProfileToolReport {
 export type ContractStatus = 'stable' | 'experimental' | 'deprecated';
 export type ToolVisibility = 'public' | 'internal';
 export type ToolPermissionProfile =
-  'read_only' | 'advisory' | 'write_dry_run' | 'write_apply' | 'release' | 'runtime_admin';
+  | 'read_only'
+  | 'advisory'
+  | 'write_dry_run'
+  | 'write_apply'
+  | 'release'
+  | 'runtime_admin';
 export type EvidenceFreshnessBehavior =
   | 'index_freshness_checked'
   | 'docs_policy_checked'
@@ -57,7 +62,9 @@ export type EvidenceFreshnessBehavior =
   | 'runtime_current'
   | 'not_declared';
 export type EvidenceTruncationPolicy =
-  'bounded_mcp_response' | 'caller_limited_response' | 'not_applicable';
+  | 'bounded_mcp_response'
+  | 'caller_limited_response'
+  | 'not_applicable';
 export type EvidenceResponsePolicy = 'structured_response' | 'text_response';
 
 export interface EvidenceSourceContractMetadata {
@@ -142,6 +149,7 @@ export interface ToolContractMetadata {
  * No safety-check, edit, refactor, audit, or systems-audit tools.
  */
 export const QUERY_PROJECTS_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'gn_context',
   'gn_explore',
   'gn_explain_module',
   'gn_find_related',
@@ -208,6 +216,41 @@ export interface ToolNameOptions {
 
 const TOOL_METADATA_LIST: ToolContractMetadata[] = [
   // --- Public Super Tools ---
+  {
+    name: 'gn_context',
+    kind: 'super',
+    modes: ALL_AGENT_MODES,
+    category: 'discovery',
+    intent: 'Gather, read, and compare task context',
+    whenToUse: 'Start a task, read ranked source, or compare source with a prior read or Git base',
+    contractStatus: 'experimental',
+    visibility: 'public',
+    structuredOutput: true,
+    permissionProfile: 'read_only',
+    advisoryOnly: false,
+    auditAuthority: false,
+    actions: [
+      {
+        action: 'context',
+        contractStatus: 'experimental',
+        structuredOutput: true,
+        defaultBehavior: 'Returns a bounded task package with graph and working-tree provenance.',
+      },
+      {
+        action: 'read',
+        contractStatus: 'experimental',
+        structuredOutput: true,
+        defaultBehavior:
+          'Returns outline, symbol, or full working-tree source lines and a read snapshot.',
+      },
+      {
+        action: 'changes',
+        contractStatus: 'experimental',
+        structuredOutput: true,
+        defaultBehavior: 'Requires exactly one prior read snapshot or explicit local Git base.',
+      },
+    ],
+  },
   {
     name: 'gn_graph_walk',
     kind: 'super',
@@ -1387,6 +1430,7 @@ const EVIDENCE_SOURCE_BASE_METADATA: Record<
 const REPO_OPTIONAL_SUPER_TOOL_NAMES = new Set(['gn_help', 'gn_tool_contract', 'gn_quality_mode']);
 
 const CORE_PROFILE_SUPER_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'gn_context',
   'gn_help',
   'gn_tool_contract',
   'gn_diagnose',
@@ -1394,6 +1438,8 @@ const CORE_PROFILE_SUPER_TOOL_NAMES: ReadonlySet<string> = new Set([
   'gn_analyze_job',
   'gn_quality_mode',
 ]);
+
+const CORE_PROFILE_ADDITIONAL_TOOL_NAMES: ReadonlySet<string> = new Set(['gn_context']);
 
 const AUDIT_PROFILE_CATEGORIES: ReadonlySet<ToolContractMetadata['category']> = new Set([
   'audit',
@@ -1613,7 +1659,7 @@ function isDiscoverableInStartupProfile(
   profile: McpStartupProfile,
 ): boolean {
   if (profile === 'core') {
-    return entry.kind === 'facade';
+    return entry.kind === 'facade' || CORE_PROFILE_ADDITIONAL_TOOL_NAMES.has(entry.name);
   }
 
   if (isCoreStartupProfileEntry(entry)) {

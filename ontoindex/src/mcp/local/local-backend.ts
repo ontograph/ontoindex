@@ -161,7 +161,7 @@ import {
   forgetWorkspaceRuntime,
   hasWorkspaceBuild,
   prepareWorkspaceRead,
-  WORKSPACE_PREPARATION_DEADLINE_MS,
+  workspacePreparationDeadlineMs,
   resolveRepoFromHandles,
   safeRefusalPath,
   WorkspacePreparationError,
@@ -2128,6 +2128,8 @@ export class LocalBackend implements BackendPort {
 
   private async ensureInitialized(repoId: string): Promise<void> {
     this.assertAvailable();
+    const requestContext = getReadRequestContext();
+    const preparation = requestContext?.repoId === repoId ? requestContext : undefined;
     return this.withRepoLock(repoId, () => {
       this.assertAvailable();
       const handle = this.repos.get(repoId);
@@ -2142,6 +2144,10 @@ export class LocalBackend implements BackendPort {
         isLbugDbPathReady,
         initLbug,
         closeLbug,
+        ...(preparation && Number.isFinite(preparation.deadline)
+          ? { deadline: preparation.deadline }
+          : {}),
+        ...(preparation?.signal ? { signal: preparation.signal } : {}),
       });
     });
   }
@@ -2558,7 +2564,7 @@ export class LocalBackend implements BackendPort {
           }),
         );
       }
-      const deadline = performance.now() + WORKSPACE_PREPARATION_DEADLINE_MS;
+      const deadline = performance.now() + workspacePreparationDeadlineMs();
       const signal = this.operationContext.getStore()?.signal;
       let snapshot: OverlaySnapshot;
       try {

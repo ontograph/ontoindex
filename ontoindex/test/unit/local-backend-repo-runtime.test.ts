@@ -9,7 +9,6 @@ import type { RepoHandle } from 'ontoindex-shared';
 
 import {
   ensureRepoInitialized,
-  RepoPreparationWaitError,
   resolveRepoFromHandles,
   committedGraphNotice,
   prepareWorkspaceRead,
@@ -17,6 +16,7 @@ import {
   stopWorkspaceBuild,
   acquireWorkspaceWatch,
   WORKSPACE_PREPARATION_DEADLINE_MS,
+  workspacePreparationDeadlineMs,
   workspaceBuildChildEnv,
   workspaceBuildNodeOptions,
   buildWorkspaceGraph,
@@ -36,6 +36,18 @@ const { createWatchCommand } = vi.hoisted(() => ({ createWatchCommand: vi.fn() }
 vi.mock('../../src/cli/watch.js', () => ({ createWatchCommand }));
 
 describe('workspace build child environment', () => {
+  it('budgets preparation after the configured build window', () => {
+    expect(workspacePreparationDeadlineMs({})).toBe(180_000);
+    expect(workspacePreparationDeadlineMs({ ONTOINDEX_WORKSPACE_BUILD_TIMEOUT_MS: '45000' })).toBe(
+      105_000,
+    );
+    expect(
+      workspacePreparationDeadlineMs({ ONTOINDEX_WORKSPACE_BUILD_TIMEOUT_MS: 'invalid' }),
+    ).toBe(180_000);
+    expect(
+      workspacePreparationDeadlineMs({ ONTOINDEX_WORKSPACE_BUILD_TIMEOUT_MS: '2147483647' }),
+    ).toBe(2_147_483_647);
+  });
   it.each([0, 1])(
     'uses serialized UTF-8 bytes for symbols admission at the ceiling plus %i',
     async (extraBytes) => {
@@ -1575,7 +1587,7 @@ describe('workspace read preparation', () => {
       await expect(pending).rejects.toMatchObject({ code: 'workspace_timeout' });
       finish();
     });
-    it('waits until the sixty-second preparation cap and then rejects', async () => {
+    it('allows the workspace build timeout window before rejecting the request', async () => {
       vi.useFakeTimers();
       try {
         const f = fixture();
@@ -1590,8 +1602,8 @@ describe('workspace read preparation', () => {
           () => (outcome = 'resolved'),
           (error: { code?: string }) => (outcome = error.code ?? 'rejected'),
         );
-        expect(WORKSPACE_PREPARATION_DEADLINE_MS).toBe(60_000);
-        await vi.advanceTimersByTimeAsync(59_999);
+        expect(WORKSPACE_PREPARATION_DEADLINE_MS).toBe(180_000);
+        await vi.advanceTimersByTimeAsync(179_999);
         expect(outcome).toBe('pending');
         await vi.advanceTimersByTimeAsync(1);
         await pending;
@@ -1599,6 +1611,31 @@ describe('workspace read preparation', () => {
         finish();
       } finally {
         vi.useRealTimers();
+      }
+    });
+    it('completes preparation close to its configured deadline', async () => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'performance'] });
+      vi.stubEnv('ONTOINDEX_WORKSPACE_BUILD_TIMEOUT_MS', '40');
+      try {
+        const f = fixture();
+        manyDirty(f);
+        f.options.needsRelationships = true;
+        const ready = { ...f.ready, dirtyPaths: f.dirty.dirtyPaths };
+        f.dependencies.getSnapshot
+          .mockReset()
+          .mockResolvedValueOnce(f.dirty)
+          .mockResolvedValueOnce(f.dirty)
+          .mockResolvedValue(ready);
+        f.dependencies.buildWorkspaceGraph.mockImplementation(
+          () => new Promise<void>((resolve) => setTimeout(resolve, 95)),
+        );
+        const pending = prepareWorkspaceRead(f.options);
+        expect(workspacePreparationDeadlineMs()).toBe(60_040);
+        await vi.advanceTimersByTimeAsync(60_035);
+        await expect(pending).resolves.toBe(ready);
+      } finally {
+        vi.useRealTimers();
+        vi.unstubAllEnvs();
       }
     });
     it('lets the next request join a build that outlasted the previous waiter', async () => {
@@ -2627,23 +2664,19 @@ describe('repository preparation coalescing', () => {
     }
   });
 
-  it('caps the waiter deadline at sixty seconds and observes late failure', async () => {
+  it('honors a workspace caller deadline beyond sixty seconds', async () => {
     vi.useFakeTimers();
     try {
       const { options, initLbug, release } = fixture();
       initLbug.mockImplementationOnce(async () => {
         await new Promise<void>((resolve) => setTimeout(resolve, 60_001));
-        throw new Error('late failure');
       });
       const waiter = ensureRepoInitialized({ ...options, deadline: performance.now() + 120_000 });
-      const rejected = expect(waiter).rejects.toBeInstanceOf(RepoPreparationWaitError);
-      await vi.advanceTimersByTimeAsync(60_000);
-      await rejected;
-      // Flush native filesystem preparation before advancing its delayed initializer.
       await vi.waitFor(() => expect(initLbug).toHaveBeenCalledOnce());
-      await vi.runAllTimersAsync();
+      await vi.advanceTimersByTimeAsync(60_001);
+      await expect(waiter).resolves.toBeUndefined();
       release();
-      // The late shared rejection is observed even though no waiter remains.
+      expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.useRealTimers();
     }
