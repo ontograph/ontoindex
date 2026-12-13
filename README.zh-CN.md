@@ -7,7 +7,7 @@
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/License-AGPL--3.0--or--later-blue.svg)](https://www.gnu.org/licenses/agpl-3.0.html)
 [![GitHub](https://img.shields.io/badge/GitHub-ontograph%2Fontoindex-181717?logo=github)](https://github.com/ontograph/ontoindex)
 
-- 当前版本：`2.1.3`
+- [让编程助手安装](#让编程助手安装) · [最新发行版](https://github.com/ontograph/ontoindex/releases/latest)
 - 源代码仓库：[github.com/ontograph/ontoindex](https://github.com/ontograph/ontoindex)
 - 安全策略：[SECURITY.md](SECURITY.md)
 - 企业联系：[erasyuk@gmail.com](mailto:erasyuk@gmail.com)
@@ -28,11 +28,58 @@ OntoIndex 通过预先构建仓库图来降低这种不确定性。图中记录�
 | 代码图 | 文件、目录、函数、类、方法、接口、属性、route、tool、文档章节和流程节点 |
 | 关系 | `CONTAINS`, `DEFINES`, `CALLS`, `IMPORTS`, `EXTENDS`, `IMPLEMENTS`, `MEMBER_OF`, `STEP_IN_PROCESS`, `HANDLES_ROUTE` 等边 |
 | 搜索 | BM25、图搜索、可选语义检索、可选 zvec 向量 backend、reciprocal-rank fusion，以及按流程分组的结果 |
+| 任务上下文 | `gn_context` 选择代码片段、调用方和测试。可读取单个符号，或从 `start_line` 读至文件末尾，使用游标继续。 |
 | Agent 安全 | 影响分析、diff 到符号映射、pre-commit audit、review helper、目标测试证据和目标仓库校验 |
 | 接口 | CLI、MCP stdio server、HTTP API、生成的 wiki、生成的 skills、React/Vite web UI |
 | 多仓库 | 命名仓库注册表、repo label、group contract 和跨仓库上下文 |
 
 ## 安装
+
+### 让编程助手安装
+
+在要索引的项目中打开编程助手，发送以下完整提示词。助手将从 `master` 构建，可能包含[最新发行版](https://github.com/ontograph/ontoindex/releases/latest)尚未发布的功能。如需安装发行包，请参阅下方的手动安装步骤。
+
+```text
+请为当前项目安装 OntoIndex，并把使用规则保存到你以后会话实际读取的指令文件中。
+
+1. 确认当前 Git 工作树的绝对根路径，检查已有的 MCP、指令和钩子。
+   复用已是最新的安装。备份要修改的配置，保留其他集成。不要更改其他客户端或提交项目改动。
+2. 在项目外的独立用户目录克隆 https://github.com/ontograph/ontoindex.git 的 master
+   分支并记录 SHA。检查 Git、Node.js（>=22.12 且 <26）、npm、原生构建工具，
+   并按需检查 Rust/Cargo。先在 ontoindex-shared 中执行 npm ci 和 npm run build，
+   再在 ontoindex 中执行同样的命令。使用 Node 和 ontoindex/dist/cli/index.js 的绝对路径。
+3. 验证 --version，确认 Git 已忽略 /.ontoindex/。必要时将该规则追加到
+   git rev-parse --git-path info/exclude 返回的本地排除文件中。
+   在目标项目根目录运行 CLI 的 analyze --skip-ai-context 以创建初始索引。
+   仅为当前客户端添加一个 stdio MCP 服务，以 Node 为命令，参数为
+   [CLI 绝对路径, "mcp", "--project", 项目绝对根路径]。避免重复配置或将其他项目绑定到此目录。
+4. 将以下规则写入该客户端实际读取的项目指令（Codex 使用 AGENTS.md，Claude Code 使用
+   CLAUDE.md）。原位更新唯一的 OntoIndex 一节，保留项目规则，确认子助手也能读取。
+   不要硬编码本地路径或 task_id。
+
+   - repo 使用当前工作树的绝对根路径。使用图前调用
+     manage(action="ensure_fresh", repo, autoAnalyze=true)。如为 queued/reused，
+     轮询 manage(action="analyze_job", repo, jobId)，待 complete 且 exitCode 为 0
+     后重新验证。仅在索引可信、匹配 HEAD、isStale=false 且无待处理任务时使用图。
+     如受阻，请说明原因并直接查阅源代码。
+   - 每项任务复用同一个 task_id。用 gn_context 的 context 探索、find 精确搜索、
+     read 读取已知位置。优先读取符号或行范围，独立读取用 targets 合并，按游标继续。
+     仅在需要恢复省略内容时使用 force_read。修改后用 changes 并选择 snapshot_id
+     或 base_ref 作为唯一基准。
+   - 修改前用 impact 检查调用方，修改后检查差异并运行相关测试。保留错误、警告和跳过信息。
+     如果片段已能回答问题，避免重复搜索和输出整个文件。
+
+5. 在 Codex 中可选启用验证命令和大文件读取的自动捕获。先说明本地日志的存储方式。
+   取得许可后，仅合并 ontoindex/README.md 中 “Automatic capture in Codex”
+   的两个处理器。使用绝对路径，在 /hooks 中只确认这两条命令。
+6. 重新连接 MCP，确认 tools/list 包含 manage 和 gn_context。检查索引状态，
+   使用 gn_context（action=read、format=symbol、path、symbol）读取项目中
+   的真实符号。报告 SHA、配置和指令路径、验证结果及回滚方式。如需重启或批准，请注明未验证项。
+```
+
+[Codex 捕获配置与完整输出恢复](ontoindex/README.md#automatic-capture-in-codex)
+
+如果自动索引时出现 `Managed analysis runner ownership is no longer compatible`，请检查 Node 是否为调整堆内存而重新启动了分析进程。如果是，请在 MCP 服务的环境中设置 `NODE_OPTIONS=--max-old-space-size=8192`，按本机资源调整 MiB 限额并保留已有的其他选项。重启该服务后重新检查索引状态。
 
 ### 第三方依赖
 
@@ -126,23 +173,9 @@ if (Test-Path "$env:APPDATA\npm\ontoindex.ps1") { Remove-Item "$env:APPDATA\npm\
 | 强制预取 `fts`/`vector` cache | `ONTOINDEX_REQUIRE_LADYBUG_EXTENSIONS=1 ./scripts/install-ontoindex-latest.sh` | `$env:ONTOINDEX_REQUIRE_LADYBUG_EXTENSIONS='1'; .\scripts\install-ontoindex-latest.ps1` |
 | 跳过 `fts`/`vector` cache 预取 | `ONTOINDEX_SKIP_LADYBUG_EXTENSIONS=1 ./scripts/install-ontoindex-latest.sh` | `$env:ONTOINDEX_SKIP_LADYBUG_EXTENSIONS='1'; .\scripts\install-ontoindex-latest.ps1` |
 
-### 使用 npm 安装
+### 安装指定版本
 
-当你的环境可以访问 npm 发布包时，使用这种方式。
-
-| 平台 | 命令 |
-| --- | --- |
-| Linux/macOS | `npm install -g ontoindex@2.1.3 && ontoindex --version` |
-| Windows PowerShell | `npm.cmd install -g ontoindex@2.1.3; ontoindex --version` |
-
-### 从 release tarball URL 安装
-
-当你需要不可变的 GitHub release asset 时，使用这种方式。
-
-| 平台 | 命令 |
-| --- | --- |
-| Linux/macOS | `npm install -g https://github.com/ontograph/ontoindex/releases/download/v2.1.3/ontoindex-2.1.3.tgz && ontoindex --version` |
-| Windows PowerShell | `npm.cmd install -g https://github.com/ontograph/ontoindex/releases/download/v2.1.3/ontoindex-2.1.3.tgz; ontoindex --version` |
+从 [GitHub Releases](https://github.com/ontograph/ontoindex/releases) 选择版本，复制对应的 `ontoindex-*.tgz` 资源网址，执行 `npm install -g "<资源网址>"`（Windows PowerShell 使用 `npm.cmd`），然后运行 `ontoindex --version`。保留网址和版本号以便重复安装。
 
 ## 首次运行
 

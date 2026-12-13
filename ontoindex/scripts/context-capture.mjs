@@ -36,6 +36,7 @@ if ((sessionKey !== undefined && !sessionKey) || args[0] !== '--' || !args[1]) {
   console.error('Usage: ontoindex-capture [--session key] -- executable [arguments...]');
   process.exit(2);
 }
+const isCat = path.basename(args[1]) === 'cat';
 let repo;
 try {
   repo = realpathSync(
@@ -86,6 +87,8 @@ const shortOutput = [];
 let shortBytes = 0;
 const tail = [];
 const head = [];
+let catHead = Buffer.alloc(0);
+let catStderrTail = Buffer.alloc(0);
 function classify(line) {
   if (head.length < 5) head.push(line.length > 240 ? `${line.slice(0, 240)}…` : line);
   tail.push(line.length > 240 ? `${line.slice(0, 240)}…` : line);
@@ -130,7 +133,12 @@ function collector(stream) {
     if (flush && pending) classify(pending);
   }
   stream.on('data', (chunk) => {
-    consume(decoder.write(chunk));
+    if (isCat) {
+      if (stream === child.stdout && catHead.length < 1024)
+        catHead = Buffer.concat([catHead, chunk.subarray(0, 1024 - catHead.length)]);
+      if (stream === child.stderr)
+        catStderrTail = Buffer.concat([catStderrTail, chunk]).subarray(-2048);
+    } else consume(decoder.write(chunk));
     const n = chunk.length;
     shortBytes += n;
     if (shortBytes <= 8192)
@@ -151,7 +159,7 @@ function collector(stream) {
     }
     dropped += chunk.length - written;
   });
-  stream.on('end', () => consume(decoder.end(), true));
+  if (!isCat) stream.on('end', () => consume(decoder.end(), true));
 }
 let child;
 let spawnError;
@@ -198,7 +206,7 @@ async function finish(code, signal) {
   } catch (error) {
     console.error(`Outcome metadata error: ${error.message}`);
   }
-  if (sessionKey) {
+  if (sessionKey && !isCat) {
     try {
       const { publishCheck } = await import('./context-check-inbox.mjs');
       await publishCheck(sessionKey, { repo, exitCode, signal, handle: `capture:${id}` });
@@ -215,7 +223,15 @@ async function finish(code, signal) {
   console.log(
     `exit: ${exitCode ?? 'none'}; signal: ${signal ?? 'none'}${spawnError ? `; spawn error: ${spawnError}` : ''}`,
   );
-  if (shortBytes > 8192) {
+  if (shortBytes > 8192 && isCat) {
+    if (catHead.length)
+      console.log(`source preview (first 1024 bytes):\n${catHead.toString('utf8')}`);
+    if (catStderrTail.length)
+      console.error(`stderr preview (last 2048 bytes):\n${catStderrTail.toString('utf8')}`);
+    console.log(
+      'Other output omitted from preview; use the capture handle or log for full output.',
+    );
+  } else if (shortBytes > 8192) {
     console.log(
       `diagnostic lines (heuristic): ${JSON.stringify(counts)}; samples are limited; other output omitted from summary`,
     );

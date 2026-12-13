@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Codex PreToolUse hook: rewrite only unambiguous, non-interactive test commands.
+// Codex PreToolUse hook: rewrite only unambiguous, non-interactive commands.
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import {
@@ -54,6 +54,17 @@ function words(command) {
   if (quoted) return null;
   if (started) tokens.push(word);
   return tokens;
+}
+
+function catFile(tokens) {
+  if (!tokens || !['cat', '/bin/cat', '/usr/bin/cat'].includes(tokens[0])) return;
+  const file =
+    tokens.length === 2
+      ? tokens[1]
+      : tokens.length === 3 && tokens[1] === '--'
+        ? tokens[2]
+        : undefined;
+  if (typeof file === 'string' && !file.startsWith('-')) return file;
 }
 
 function rewrite(command, event) {
@@ -125,8 +136,8 @@ function rewrite(command, event) {
   } else if (
     !prefix.length &&
     name === 'cat' &&
-    tokens.length === 2 &&
-    largeCheckoutFile(event?.cwd, tokens[1])
+    catFile(tokens) &&
+    largeCheckoutFile(event?.cwd, catFile(tokens))
   ) {
     offset = 1;
     newKind = true;
@@ -174,6 +185,7 @@ function rewrite(command, event) {
       ...tokens.map(quote),
     ].join(' '),
     newKind,
+    cat: name === 'cat',
   };
 }
 
@@ -184,7 +196,9 @@ function largeCheckoutFile(cwd, file) {
     path.isAbsolute(file) ||
     file.startsWith('-') ||
     file.split(/[\\/]/).includes('..') ||
-    !/\.(?:md|txt)$/i.test(file)
+    !/\.(?:md|txt|js|jsx|mjs|cjs|ts|tsx|mts|cts|py|pyi|php|go|rs|java|kt|kts|c|h|cc|cpp|cxx|hpp|hxx|cs|rb|swift|scala|sh|bash|zsh|vue|svelte|css|scss|sass|less|html)$/i.test(
+      file,
+    )
   )
     return false;
   if (file.split(/[\\/]/).some((part) => sensitivePart.test(part))) return false;
@@ -263,12 +277,8 @@ try {
     event.tool_response !== undefined
   ) {
     const tokens = words(event.tool_input?.command);
-    if (
-      tokens?.length === 2 &&
-      tokens[0] === 'cat' &&
-      typeof tokens[1] === 'string' &&
-      !tokens[1].startsWith('-')
-    ) {
+    const file = catFile(tokens);
+    if (file) {
       const response = event.tool_response;
       const output = response?.stdout ?? response?.output;
       if (
@@ -276,7 +286,7 @@ try {
         !response?.truncated &&
         !response?.signal
       ) {
-        const delivered = recordCat(event, tokens[1], output);
+        const delivered = recordCat(event, file, output);
         if (delivered) {
           try {
             const { publishSourceRead } = await import('./context-check-inbox.mjs');
@@ -293,32 +303,26 @@ try {
     }
   } else if (process.env.ONTOINDEX_CAPTURE !== '0' && event.tool_name === 'Bash') {
     const tokens = words(event.tool_input?.command);
-    if (
-      tokens?.length === 2 &&
-      tokens[0] === 'cat' &&
-      typeof tokens[1] === 'string' &&
-      !tokens[1].startsWith('-') &&
-      repeatedCat(event, tokens[1])
-    ) {
-      console.log(
-        JSON.stringify({
-          hookSpecificOutput: {
-            hookEventName: 'PreToolUse',
-            additionalContext:
-              'This file was already delivered and is unchanged. For a specific detail, use gn_context read with a symbol, literal, or line range.',
-          },
-        }),
-      );
-      process.exit(0);
-    }
+    const file = catFile(tokens);
+    const repeated = file && repeatedCat(event, file);
     const rewritten = rewrite(event.tool_input?.command, event);
-    if (rewritten)
+    if (rewritten || repeated)
       console.log(
         JSON.stringify({
           hookSpecificOutput: {
             hookEventName: 'PreToolUse',
-            ...(!rewritten.newKind ? { permissionDecision: 'allow' } : {}),
-            updatedInput: { ...event.tool_input, command: rewritten.command },
+            ...(repeated
+              ? {
+                  additionalContext:
+                    'This file was already delivered and is unchanged. For a specific detail, use gn_context read with a symbol, literal, or line range.',
+                }
+              : {}),
+            ...(rewritten && (!rewritten.newKind || rewritten.cat)
+              ? { permissionDecision: 'allow' }
+              : {}),
+            ...(rewritten
+              ? { updatedInput: { ...event.tool_input, command: rewritten.command } }
+              : {}),
           },
         }),
       );

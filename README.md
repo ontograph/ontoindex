@@ -9,7 +9,7 @@ The default path is local: install, analyze, setup, connect MCP, serve, and gene
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/License-AGPL--3.0--or--later-blue.svg)](https://www.gnu.org/licenses/agpl-3.0.html)
 [![GitHub](https://img.shields.io/badge/GitHub-ontograph%2Fontoindex-181717?logo=github)](https://github.com/ontograph/ontoindex)
 
-- Current GitHub release: `2.2.1`
+- [Install with your coding agent](#install-with-your-coding-agent) · [Latest GitHub release](https://github.com/ontograph/ontoindex/releases/latest)
 - Source repository: [github.com/ontograph/ontoindex](https://github.com/ontograph/ontoindex)
 - Security policy: [SECURITY.md](SECURITY.md)
 - Enterprise contact: [erasyuk@gmail.com](mailto:erasyuk@gmail.com)
@@ -30,11 +30,66 @@ The index is local-first. Repository data is stored in `.ontoindex/`, while the 
 | Code graph      | Files, folders, functions, classes, methods, interfaces, properties, routes, tools, docs sections, and process nodes                   |
 | Relationships   | `CONTAINS`, `DEFINES`, `CALLS`, `IMPORTS`, `EXTENDS`, `IMPLEMENTS`, `MEMBER_OF`, `STEP_IN_PROCESS`, `HANDLES_ROUTE`, and related edges |
 | Search          | BM25, graph search, optional semantic retrieval, optional zvec vector backend, reciprocal-rank fusion, and process-grouped results     |
+| Task context | `gn_context` selects source excerpts, callers and tests. Read a symbol, request a range from `start_line` to the end of the file, or follow a cursor to continue. |
 | Agent safety    | Impact analysis, diff-to-symbol mapping, pre-commit audit, review helpers, target test evidence, and target-repository validation      |
 | Interfaces      | CLI, MCP stdio server, HTTP API, generated wiki, generated skills, and React/Vite web UI                                               |
 | Multi-repo work | Named repository registry, repo labels, group contracts, and cross-repo context surfaces                                               |
 
 ## Installation
+
+### Install with your coding agent
+
+Open the project you want to index and paste the prompt below into your agent. This builds the current `master` branch, which can include changes newer than the [latest release](https://github.com/ontograph/ontoindex/releases/latest). For a packaged release, follow the manual instructions below.
+
+```text
+Install OntoIndex for this project and teach yourself to use it in future sessions.
+
+1. Find the absolute Git worktree root. Check existing MCP entries, instructions
+   and hooks. Reuse a current installation. Back up files you change and preserve
+   unrelated settings. Do not commit project changes or configure other clients.
+2. For the latest source, use a separate user-owned directory outside this project.
+   Clone https://github.com/ontograph/ontoindex.git at master and record its SHA.
+   Check Git, Node.js (>=22.12, <26), npm, native build tools and Rust/Cargo where
+   required. Run npm ci then npm run build in ontoindex-shared, then repeat in
+   ontoindex. Use the absolute Node executable and ontoindex/dist/cli/index.js.
+3. Check --version. Ensure Git ignores /.ontoindex/ in this worktree. If needed,
+   append the rule to the local exclude file from git rev-parse --git-path info/exclude.
+   From the target root, run the CLI with analyze --skip-ai-context
+   for initial indexing. Register one stdio MCP server in this client using Node
+   with arguments [absolute CLI path, "mcp", "--project", absolute target root].
+   Avoid duplicate servers or binding unrelated projects to this root.
+4. Save the rules below in the instruction file this client actually loads for
+   this project (AGENTS.md for Codex, CLAUDE.md for Claude Code). Update one
+   OntoIndex section in place. Preserve existing project rules and make the
+   section available to subagents. Do not save an example path or a task ID.
+
+   - Use the absolute current worktree root as repo. Before graph use, call
+     manage(action="ensure_fresh", repo, autoAnalyze=true). For queued/reused
+     jobs poll manage(action="analyze_job", repo, jobId) to complete with
+     exitCode 0, then recheck. Require a trusted current index matching HEAD,
+     no stale state or pending job. If blocked, report it and use direct reads.
+   - Keep one task_id per task. Start with gn_context action=context for discovery,
+     find for exact text or read for known code. Request a symbol or line range,
+     batch independent targets and follow the cursor. Use force_read only to
+     recover omitted text. After edits use changes with snapshot_id or base_ref.
+   - Check callers with impact before edits. Verify the diff and run relevant
+     tests. Keep errors, warnings and skips visible. Avoid repeating a successful
+     search or printing an entire file when a small excerpt answers the question.
+
+5. In Codex, offer optional capture for supported checks and large source reads.
+   Explain local log storage first. With permission, merge only the two handlers
+   from the "Automatic capture in Codex" section of ontoindex/README.md. Use
+   absolute paths and /hooks to review trust. Never approve unrelated hooks.
+6. Reconnect MCP. Verify tools/list includes manage and gn_context, run the
+   freshness check and read a real symbol in this project with gn_context
+   (action=read, format=symbol, path, symbol). Report the SHA,
+   configuration and instruction paths, verification results and rollback steps.
+   If a restart or approval is still needed, say exactly what remains unverified.
+```
+
+[Codex capture configuration and recovery](ontoindex/README.md#automatic-capture-in-codex)
+
+If managed indexing reports `Managed analysis runner ownership is no longer compatible`, check whether Node restarted the analyzer to resize its heap. In that case set `NODE_OPTIONS=--max-old-space-size=8192` in the MCP server environment, adjusting the MiB limit to the host and preserving existing options. Restart that server and repeat the freshness check.
 
 ### Third-party Prerequisites
 
@@ -150,20 +205,9 @@ Installer configuration:
 | Require FTS/vector cache prefetch | `ONTOINDEX_REQUIRE_LADYBUG_EXTENSIONS=1 ./scripts/install-ontoindex-latest.sh`           | `$env:ONTOINDEX_REQUIRE_LADYBUG_EXTENSIONS='1'; .\scripts\install-ontoindex-latest.ps1` |
 | Skip FTS/vector cache prefetch    | `ONTOINDEX_SKIP_LADYBUG_EXTENSIONS=1 ./scripts/install-ontoindex-latest.sh`              | `$env:ONTOINDEX_SKIP_LADYBUG_EXTENSIONS='1'; .\scripts\install-ontoindex-latest.ps1`    |
 
-### npm Registry Status
+### Install a specific release
 
-OntoIndex 2.2.1 is distributed as a GitHub release tarball. It is not published
-to the public npm registry; install it with the GitHub installer or immutable
-tarball URL below.
-
-### Install from a Release Tarball URL
-
-Use this when you want an immutable GitHub release asset.
-
-| Platform           | Command                                                                                                                                       |
-| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------- |
-| Linux/macOS        | `npm install -g https://github.com/ontograph/ontoindex/releases/download/github-release%2F2.2.1/ontoindex-2.2.1.tgz && ontoindex --version`   |
-| Windows PowerShell | `npm.cmd install -g https://github.com/ontograph/ontoindex/releases/download/github-release%2F2.2.1/ontoindex-2.2.1.tgz; ontoindex --version` |
+Choose a release from [GitHub Releases](https://github.com/ontograph/ontoindex/releases) and copy the URL of its `ontoindex-*.tgz` asset. Install with `npm install -g "<asset-url>"` (`npm.cmd` in Windows PowerShell), then run `ontoindex --version`. Record the URL and version for reproducible installs.
 
 ## First Run
 

@@ -7,7 +7,7 @@
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/License-AGPL--3.0--or--later-blue.svg)](https://www.gnu.org/licenses/agpl-3.0.html)
 [![GitHub](https://img.shields.io/badge/GitHub-ontograph%2Fontoindex-181717?logo=github)](https://github.com/ontograph/ontoindex)
 
-- Текущий релиз: `2.1.3`
+- [Установка через агента](#установка-через-агента) · [Последний релиз](https://github.com/ontograph/ontoindex/releases/latest)
 - Исходный репозиторий: [github.com/ontograph/ontoindex](https://github.com/ontograph/ontoindex)
 - Политика безопасности: [SECURITY.md](SECURITY.md)
 - Enterprise-контакт: [erasyuk@gmail.com](mailto:erasyuk@gmail.com)
@@ -28,11 +28,71 @@ OntoIndex снижает этот риск за счет предварител�
 | Граф кода | Файлы, папки, функции, классы, методы, интерфейсы, свойства, маршруты, инструменты, разделы документации и узлы процессов |
 | Связи | `CONTAINS`, `DEFINES`, `CALLS`, `IMPORTS`, `EXTENDS`, `IMPLEMENTS`, `MEMBER_OF`, `STEP_IN_PROCESS`, `HANDLES_ROUTE` и связанные ребра |
 | Поиск | BM25, поиск по графу, опциональный семантический поиск, опциональный векторный backend zvec, reciprocal-rank fusion и результаты, сгруппированные по процессам |
+| Контекст задачи | `gn_context` подбирает фрагменты кода, вызывающие функции и тесты. Можно раскрыть отдельный метод или читать файл от `start_line` до конца, получая продолжение по курсору. |
 | Безопасность агента | impact analysis, сопоставление diff с символами, pre-commit audit, review-помощники, target test evidence и проверка целевого репозитория |
 | Интерфейсы | CLI, MCP stdio server, HTTP API, генерируемая wiki, генерируемые skills и React/Vite web UI |
 | Multi-repo | Именованный реестр репозиториев, repo labels, group contracts и cross-repo контекст |
 
 ## Установка
+
+### Установка через агента
+
+Откройте в агенте проект, который хотите индексировать, и отправьте ему промт целиком. Агент соберёт версию из `master`, сохранит инструкции для следующих сессий и проверит подключение. В этой ветке могут быть изменения, которых ещё нет в [последнем релизе](https://github.com/ontograph/ontoindex/releases/latest). Для установки готового пакета воспользуйтесь инструкцией ниже.
+
+```text
+Установи OntoIndex для текущего проекта и сохрани себе правила работы с ним.
+
+1. Определи абсолютный корень текущей рабочей копии Git. Проверь существующие
+   подключения MCP, инструкции и хуки. Переиспользуй актуальную установку.
+   Сохрани резервные копии изменяемых настроек. Сохрани остальные интеграции.
+   Не меняй другие клиенты и не коммить изменения в проекте.
+2. Для самой свежей версии клонируй https://github.com/ontograph/ontoindex.git
+   из ветки master в отдельный пользовательский каталог вне проекта. Запиши SHA.
+   Проверь Git, Node.js (>=22.12, <26), npm, средства сборки нативных модулей
+   и при необходимости Rust/Cargo. Выполни npm ci и npm run build сначала
+   в ontoindex-shared, затем в ontoindex. Используй абсолютные пути к Node
+   и к файлу ontoindex/dist/cli/index.js из этой сборки.
+3. Проверь --version и убедись, что Git игнорирует /.ontoindex/. При необходимости
+   добавь это правило в локальный файл из git rev-parse --git-path info/exclude.
+   Из корня целевого проекта выполни начальную индексацию
+   через CLI с аргументами analyze --skip-ai-context. Подключи в текущем клиенте
+   один stdio MCP-сервер. Команда — Node, аргументы — [абсолютный путь к CLI,
+   "mcp", "--project", абсолютный корень проекта]. Не создавай дубли и не
+   привязывай другие проекты к этому каталогу.
+4. Запиши правила ниже в файл инструкций, который этот агент действительно
+   читает в проекте (AGENTS.md для Codex, CLAUDE.md для Claude Code).
+   Обнови один раздел OntoIndex без дублей. Сохрани правила проекта.
+   Убедись, что инструкции доступны и субагентам. Не фиксируй путь или task_id.
+
+   - Для repo определяй абсолютный корень текущей рабочей копии. Перед работой
+     с графом вызови manage(action="ensure_fresh", repo, autoAnalyze=true).
+     При queued/reused опрашивай manage(action="analyze_job", repo, jobId)
+     до complete с exitCode 0 и повтори проверку. Используй граф только при
+     совпадении HEAD и индекса, доверенном состоянии, isStale=false и отсутствии
+     ожидающих заданий. При блокировке сообщи причину и читай исходники напрямую.
+   - Сохраняй один task_id на задачу. В gn_context начинай с action=context
+     для обзора, find для точного текста или read для известного места.
+     Запрашивай метод или строки, объединяй независимые чтения через targets,
+     продолжай по курсору. force_read нужен для возврата пропущенного текста.
+     После правок используй changes с одной базой — snapshot_id или base_ref.
+   - До правок проверь вызывающий код через impact. После проверь diff и запусти
+     нужные тесты. Покажи ошибки, предупреждения и пропуски. Избегай повторных
+     поисков и вывода файла целиком, когда достаточно фрагмента.
+
+5. В Codex предложи автоматический перехват проверок и крупных чтений.
+   Объясни, где сохраняются журналы. С разрешения добавь только два обработчика
+   из раздела «Automatic capture in Codex» в ontoindex/README.md. Используй
+   абсолютные пути и проверку доверия через /hooks только для этих команд.
+6. Переподключи MCP. Убедись, что tools/list содержит manage и gn_context.
+   Проверь свежесть и прочитай реальный символ проекта через gn_context
+   (action=read, format=symbol, path, symbol). Покажи SHA, пути
+   к настройкам и инструкциям, результат проверки и способ отката. Если нужен
+   перезапуск или подтверждение, укажи, что ещё не удалось проверить.
+```
+
+[Настройка перехвата в Codex и доступ к полному выводу](ontoindex/README.md#automatic-capture-in-codex)
+
+Если при автоматической индексации появляется `Managed analysis runner ownership is no longer compatible`, проверьте, перезапускался ли анализатор для изменения лимита памяти Node. Если да, задайте `NODE_OPTIONS=--max-old-space-size=8192` в окружении MCP-сервера. Подберите лимит в МиБ для своего компьютера и сохраните остальные параметры Node. Перезапустите этот сервер и повторите проверку свежести.
 
 ### Сторонние зависимости
 
@@ -126,23 +186,9 @@ if (Test-Path "$env:APPDATA\npm\ontoindex.ps1") { Remove-Item "$env:APPDATA\npm\
 | Обязательная prefetch `fts`/`vector` cache | `ONTOINDEX_REQUIRE_LADYBUG_EXTENSIONS=1 ./scripts/install-ontoindex-latest.sh` | `$env:ONTOINDEX_REQUIRE_LADYBUG_EXTENSIONS='1'; .\scripts\install-ontoindex-latest.ps1` |
 | Пропустить prefetch `fts`/`vector` cache | `ONTOINDEX_SKIP_LADYBUG_EXTENSIONS=1 ./scripts/install-ontoindex-latest.sh` | `$env:ONTOINDEX_SKIP_LADYBUG_EXTENSIONS='1'; .\scripts\install-ontoindex-latest.ps1` |
 
-### Установка через npm
+### Установка конкретного релиза
 
-Используйте этот путь, если публикация в npm доступна в вашей среде.
-
-| Платформа | Команда |
-| --- | --- |
-| Linux/macOS | `npm install -g ontoindex@2.1.3 && ontoindex --version` |
-| Windows PowerShell | `npm.cmd install -g ontoindex@2.1.3; ontoindex --version` |
-
-### Установка из release tarball URL
-
-Используйте этот вариант, когда нужен неизменяемый GitHub release asset.
-
-| Платформа | Команда |
-| --- | --- |
-| Linux/macOS | `npm install -g https://github.com/ontograph/ontoindex/releases/download/v2.1.3/ontoindex-2.1.3.tgz && ontoindex --version` |
-| Windows PowerShell | `npm.cmd install -g https://github.com/ontograph/ontoindex/releases/download/v2.1.3/ontoindex-2.1.3.tgz; ontoindex --version` |
+В [GitHub Releases](https://github.com/ontograph/ontoindex/releases) выберите версию и скопируйте URL её архива `ontoindex-*.tgz`. Выполните `npm install -g "<URL-архива>"` (в Windows PowerShell используйте `npm.cmd`), затем `ontoindex --version`. Сохраните URL и версию для повторной установки.
 
 ## Первый запуск
 

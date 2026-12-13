@@ -308,6 +308,17 @@ describe('capture PreToolUse hook', () => {
     cleanup.push(root);
     execFileSync('git', ['init', '-q'], { cwd: root });
     await fs.writeFile(path.join(root, 'large.txt'), 'x'.repeat(9000));
+    const sources = [
+      'sample.test.ts',
+      'sample.js',
+      'sample.py',
+      'sample.php',
+      'sample.go',
+      'sample.rs',
+    ];
+    for (const file of sources) {
+      await fs.writeFile(path.join(root, file), 'x'.repeat(9000));
+    }
     await fs.writeFile(path.join(root, 'large.json'), 'x'.repeat(9000));
     await fs.writeFile(path.join(root, 'large.csv'), 'x'.repeat(9000));
     await fs.writeFile(path.join(root, 'large.xml'), 'x'.repeat(9000));
@@ -327,7 +338,24 @@ describe('capture PreToolUse hook', () => {
     expect(pre('cat large.txt').hookSpecificOutput).toMatchObject({
       updatedInput: { command: expect.stringContaining('context-capture.mjs') },
     });
-    expect(pre('cat large.txt').hookSpecificOutput.permissionDecision).toBeUndefined();
+    for (const executable of ['cat', '/bin/cat', '/usr/bin/cat']) {
+      expect(pre(`${executable} -- sample.test.ts`).hookSpecificOutput).toMatchObject({
+        hookEventName: 'PreToolUse',
+        permissionDecision: 'allow',
+        updatedInput: { command: expect.stringContaining('context-capture.mjs') },
+      });
+    }
+    for (const executable of ['./cat', '/tmp/cat', 'bin/cat']) {
+      expect(pre(`${executable} sample.test.ts`)).toBeNull();
+    }
+    for (const file of sources) {
+      expect(pre(`cat -- ${file}`).hookSpecificOutput.updatedInput.command).toContain(
+        'context-capture.mjs',
+      );
+    }
+    expect(pre('cat -- sample.test.ts other.ts')).toBeNull();
+    expect(pre('cat sample.test.ts | cat')).toBeNull();
+    expect(pre('cat sample.test.ts > output')).toBeNull();
     expect(pre('cat large.json')).toBeNull();
     expect(pre('cat large.csv')).toBeNull();
     expect(pre('cat large.xml')).toBeNull();
@@ -340,6 +368,31 @@ describe('capture PreToolUse hook', () => {
     expect(pre('cat disguised.txt')).toBeNull();
     expect(pre('cat binary.txt')).toBeNull();
     expect(pre('cat control.txt')).toBeNull();
+  });
+  it('keeps capture when a large delivered source file is read again', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'onto-hook-repeat-'));
+    cleanup.push(root);
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    const content = 'source text\n'.repeat(1000);
+    await fs.writeFile(path.join(root, 'sample.test.ts'), content);
+    const event = { session_id: randomUUID(), turn_id: randomUUID(), cwd: root };
+    const key = `ctx-check-v1-${randomBytes(32).toString('hex')}`;
+    invoke({
+      ...event,
+      tool_name: 'mcp__gitnexus__gn_context',
+      tool_input: { repo: root, task_id: 'a', action: 'context' },
+      tool_response: {
+        content: [
+          { type: 'text', text: JSON.stringify({ action: 'context', captureSession: key }) },
+        ],
+      },
+    });
+    const bash = { ...event, tool_name: 'Bash', tool_input: { command: 'cat -- sample.test.ts' } };
+    invoke({ ...bash, tool_response: { stdout: content, exitCode: 0 } });
+    const output = invoke(bash).hookSpecificOutput;
+    expect(output.additionalContext).toContain('already delivered');
+    expect(output.updatedInput.command).toContain('context-capture.mjs');
+    expect(output.permissionDecision).toBe('allow');
   });
   it('can be disabled in the hook environment', () => {
     expect(rewrite('npm test', 'Bash', { ...process.env, ONTOINDEX_CAPTURE: '0' })).toBeNull();

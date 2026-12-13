@@ -10,7 +10,7 @@ Works with **Cursor**, **Claude Code**, **Codex**, **Ontocode**, **Windsurf**, *
 [![License: AGPL-3.0-or-later](https://img.shields.io/badge/License-AGPL--3.0--or--later-blue.svg)](https://www.gnu.org/licenses/agpl-3.0.html)
 [![GitHub](https://img.shields.io/badge/GitHub-ontograph%2Fontoindex-181717?logo=github)](https://github.com/ontograph/ontoindex)
 
-- **Current release:** `2.1.3`
+- [Latest GitHub release](https://github.com/ontograph/ontoindex/releases/latest)
 - **Repository:** [github.com/ontograph/ontoindex](https://github.com/ontograph/ontoindex)
 - **Web UI:** [ontoindex.vercel.app](https://ontoindex.vercel.app)
 
@@ -18,31 +18,21 @@ Works with **Cursor**, **Claude Code**, **Codex**, **Ontocode**, **Windsurf**, *
 
 ## Why?
 
-AI coding tools don't understand your codebase structure. They edit a function without knowing 47 other functions depend on it. OntoIndex fixes this by **precomputing every dependency, call chain, and relationship** into a queryable graph.
-
-**Three commands to give your AI agent full codebase awareness.**
+OntoIndex maps callers, dependencies and tests so your coding agent can check a change before editing. With `gn_context` it can start from a task description, read a symbol or a line range and ask for changes since a snapshot. Repeated reads can omit unchanged source. Use `force_read` to recover it.
 
 ## Quick Start
 
-```bash
-# Index your repo (run from repo root)
-npx ontoindex analyze
+**Ask your agent to install OntoIndex** using the copyable prompt in [English](https://github.com/ontograph/ontoindex/blob/master/README.md#install-with-your-coding-agent), [Русский](https://github.com/ontograph/ontoindex/blob/master/README.ru.md#установка-через-агента) or [简体中文](https://github.com/ontograph/ontoindex/blob/master/README.zh-CN.md#让编程助手安装). It covers installation from source, MCP configuration, persistent project instructions and a real source read.
 
-# Scope MCP setup to this repo by running setup here.
-npx ontoindex setup
-```
-
-From a source checkout, install the latest GitHub release tarball with:
+For a packaged release, follow the [installation guide](https://github.com/ontograph/ontoindex#installation). From the root of the project you want to index, run these commands if you want OntoIndex to generate project instructions and configure detected clients.
 
 ```bash
-../scripts/install-ontoindex-latest.sh
+ontoindex --version
+ontoindex analyze
+ontoindex setup
 ```
 
-That's it. This indexes the codebase, installs agent skills, registers Claude Code hooks, and creates the local editor context files the integrations need — all in one command.
-
-To configure MCP for your editor, run `npx ontoindex setup` once — or set it up manually below.
-
-`ontoindex setup` auto-detects your editors and writes the correct global MCP config. You only need to run it once.
+Use `ontoindex analyze --skip-ai-context` to manage project instructions yourself. For a single client, you can register `ontoindex mcp --project <absolute-project-root>` in that client instead of using automatic setup. Reconnect MCP and check the tools it advertises. [Automatic capture in Codex](#automatic-capture-in-codex) requires a separate hook configuration.
 
 ### Editor Support
 
@@ -50,7 +40,7 @@ To configure MCP for your editor, run `npx ontoindex setup` once — or set it u
 | --------------- | --- | ------ | -------------------- | ------------ |
 | **Claude Code** | Yes | Yes    | Yes (PreToolUse)     | **Full**     |
 | **Cursor**      | Yes | Yes    | —                    | MCP + Skills |
-| **Codex**       | Yes | Yes    | —                    | MCP + Skills |
+| **Codex**       | Yes | Yes    | Optional capture     | MCP + Skills |
 | **Ontocode**    | Yes | Yes    | —                    | MCP + Skills |
 | **Windsurf**    | Yes | —      | —                    | MCP          |
 | **OpenCode**    | Yes | Yes    | —                    | MCP + Skills |
@@ -309,26 +299,50 @@ node scripts/context-evaluate.mjs observations.json --usage run-1 run-1.jsonl
 
 The collector reads the specified stream only. It sums completed turn usage, reports cached input separately and counts MCP text bytes and recorded command output bytes. Cached input is a subset of input. Reasoning tokens are part of output. Recorded text can already have been compacted. An edit following a failed command alone establishes neither a QA failure nor its resolution. An incomplete run cannot supply complete token totals. The evaluator reports measured counts and partial sums separately. Missing provider usage and quality assessments remain unknown. Retrieval-only tests measure the response size and its token estimate. None of these metrics determines subscription charges.
 
-### Automatic test capture in Codex
+### Automatic capture in Codex
 
-Append the following group to the existing `hooks.PreToolUse` array in `~/.codex/hooks.json`. Replace both absolute paths with trusted local installations. Review and trust this specific command in Codex using `/hooks`.
+The optional hooks keep full command output in private local logs and return a preview with a `capture:` handle. Inspect the scripts in your installed build before enabling them. Captured logs can contain source or other sensitive data.
+
+Merge the two groups below into the corresponding arrays of `~/.codex/hooks.json` (or the active `CODEX_HOME`). Preserve other hooks. Replace both paths in each command with absolute paths to Node and the installed script. Quote paths containing spaces. Avoid duplicate entries.
 
 ```json
 {
-  "matcher": "^Bash$",
-  "hooks": [{
-    "type": "command",
-    "command": "/absolute/path/to/node /absolute/path/to/ontoindex/scripts/context-capture-hook.mjs",
-    "timeout": 5
-  }]
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^Bash$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/node /absolute/path/to/ontoindex/scripts/context-capture-hook.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^(Bash|mcp__gitnexus__gn_context|mcp__ontoindex__gn_context)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/absolute/path/to/node /absolute/path/to/ontoindex/scripts/context-capture-hook.mjs",
+            "timeout": 5
+          }
+        ]
+      }
+    ]
+  }
 }
 ```
 
-The hook rewrites simple test invocations such as `npm test`, `vitest run`, `pytest` and `vendor/bin/phpunit` before execution. The host still executes the command under its own permissions. The hook skips pipelines, redirection, shell expansions, explicit capture, and recognized watch or machine-readable modes. Use `ONTOINDEX_CAPTURE=0 npm test` to opt out, including when a package script starts an interactive runner. A missing or untrusted hook leaves ordinary commands alone.
+1. In Codex, open `/hooks` and review only these two commands. Verify that both are active and trusted. A separate `CODEX_HOME` needs its own setup and trust review. If your server uses a different name, adjust the MCP matcher to the tool name shown by your client.
+2. In a new session, ask the agent to run a standalone `cat` on a non-sensitive UTF-8 source file in the checkout, larger than 8 KiB and at most 32 MiB. Use a single relative path, for example `cat -- src/example.ts` with an existing file. Confirm that the response shows a source preview, log path, handle and exit status. If it prints the full file, check the selected script version, the active profile and hook trust.
+3. For more detail, request a symbol or line range with `gn_context` or retrieve the captured output by handle. A preview does not count as a full read or a successful test. A complete matching read can register a path and digest when the client supplies the full output and exit status.
 
-The hook also recognizes selected build and lint commands, `cargo check`, `go vet ./...`, simple `git diff` and `git log`, and single-file `cat` of UTF-8 repository text (`.md` or `.txt`, over 8 KiB through 32 MiB). It skips compound commands and rejects symlinks and sensitive paths for large text reads. Use explicit capture for structured data. Large summaries include opening lines, sampled diagnostics and the tail. Check the exit code and full log before claiming success.
+The hook handles common source extensions including `.ts`, `.js`, `.py`, `.php`, `.go` and `.rs`, plus `.md` and `.txt`. It skips symlinks, sensitive paths, compound commands, multiple files, pipes and redirection. Structured data files such as JSON are excluded from automatic `cat` capture.
 
-For task association, also add the same command under `hooks.PostToolUse` with matcher `^(Bash|mcp__gitnexus__gn_context|mcp__ontoindex__gn_context)$` and approve it individually. A successful context reply with a session key binds checks to the same turn, working directory, repository, task and mode. A one-use ticket links the wrapper to that task. An exact successful single-file `cat` can register a path and digest when the host supplies full output and exit status. Missing or ambiguous evidence disables association. Short checks retain the output and status. Longer checks show diagnostic samples and a bounded tail. Recover details using the private log handle.
+Run supported checks such as `npm test`, `vitest run` or `pytest` as standalone commands. The hook skips explicit capture and recognized watch or machine-readable modes. Use `ONTOINDEX_CAPTURE=0 npm test` to opt out. Check the exit code, warnings and skips before reporting success. PostToolUse associates eligible results with the current task when the MCP response includes a session key. Without a trusted hook, use explicit capture.
 
 For verbose checks, run `ontoindex-capture -- npm test` from the repository root (or `node /path/to/ontoindex/scripts/context-capture.mjs -- npm test`). It executes the supplied argv directly, prints a bounded heuristic summary and the actual exit code or signal, and streams both outputs to a private temporary log. Write errors and omitted bytes are reported; remove the displayed temporary directory when finished. Logs may contain secrets. The process exits with the command's status, or `128 + signal number` when signaled. Pass the displayed `capture:...` handle as `path` to `action: "output"` on the same host and repository, with the task's `task_id`. Outcome metadata is loaded automatically and remains client-reported. The bundled `skills/ontoindex-context/SKILL.md` describes the compact workflow for agents.
 

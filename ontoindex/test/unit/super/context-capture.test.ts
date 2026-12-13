@@ -39,6 +39,56 @@ function run(root: string, ...args: string[]) {
 }
 
 describe('command capture', () => {
+  it('bounds cat previews, preserves source and errors, and does not publish a check', async () => {
+    if (process.platform === 'win32') return;
+    const root = await setup();
+    const source =
+      Array.from({ length: 30 }, (_, i) => `const warning${i} = "error ${'Ж'.repeat(200)}";`).join(
+        '\n',
+      ) + `\nconst longLine = "${'x'.repeat(20000)}";\n`;
+    const sourcePath = path.join(root, 'source.ts');
+    await fs.writeFile(sourcePath, source);
+    const key = `ctx-check-v1-${randomBytes(32).toString('hex')}`;
+    const result = spawnSync(
+      process.execPath,
+      [script, '--session', key, '--', '/bin/cat', '--', sourcePath],
+      { cwd: root, encoding: 'utf8' },
+    );
+    const handle = /capture: (capture:[a-f0-9-]+)/.exec(result.stdout)?.[1];
+    if (!handle) throw new Error('Missing capture handle');
+    const directory = path.join('/tmp', `ontoindex-capture-${handle.slice(8)}`);
+    captures.push(directory);
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain(`log: ${path.join(directory, 'output.log')}`);
+    expect(result.stdout).not.toContain('diagnostic lines (heuristic)');
+    expect(Buffer.byteLength(result.stdout) + Buffer.byteLength(result.stderr)).toBeLessThan(4096);
+    expect(await fs.readFile(path.join(directory, 'output.log'), 'utf8')).toBe(source);
+    const output = await compactOutput(root, { path: handle }, 4000, 4000, 1000);
+    expect(output.exitCode).toBe(0);
+    const helper = new URL('../../../scripts/context-check-inbox.mjs', import.meta.url).href;
+    const collected = spawnSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `import {collectChecks} from ${JSON.stringify(helper)}; console.log(JSON.stringify(await collectChecks(process.argv[1], process.argv[2])))`,
+        key,
+        root,
+      ],
+      { encoding: 'utf8' },
+    );
+    expect(collected.status).toBe(0);
+    expect(JSON.parse(collected.stdout)).toEqual([]);
+
+    const failed = run(root, 'cat', sourcePath, path.join(root, 'missing.ts'));
+    expect(failed.status).not.toBe(0);
+    expect(failed.stderr).toContain('missing.ts');
+    expect(failed.stdout).toContain(`exit: ${failed.status}; signal: none`);
+    const failedCapture = captures.at(-1);
+    if (!failedCapture) throw new Error('Missing failed capture');
+    expect(await fs.readFile(path.join(failedCapture, 'output.log'), 'utf8')).toContain(source);
+  });
+
   it('counts exact raw and delivered bytes before the stats footer', async () => {
     const root = await setup();
     for (const program of [
