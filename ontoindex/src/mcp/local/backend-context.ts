@@ -1,5 +1,6 @@
 import { queryRowValue as rowValue } from '../../core/lbug/query-row.js';
 import { executeParameterized } from '../../core/lbug/pool-adapter.js';
+import { settleLbugReads } from '../../core/lbug/open-error.js';
 import {
   isAutomaticWorkspaceEnabled,
   getOverlaySnapshot,
@@ -123,9 +124,10 @@ async function expandClassLikeIncomingRefs(
   incomingRows: ContextRelationshipRow[],
 ): Promise<{ truncated: boolean; missingReasons: string[] }> {
   // Each independent query keeps its successful sibling if the other fails.
-  const results = await Promise.allSettled([
-    graphQuery(
-      `
+  const results = await settleLbugReads([
+    () =>
+      graphQuery(
+        `
         MATCH (n)-[hm:CodeRelation]->(ctor:Constructor)
         WHERE n.id = $symId AND hm.type = 'HAS_METHOD'
         MATCH (caller)-[r:CodeRelation]->(ctor)
@@ -133,10 +135,11 @@ async function expandClassLikeIncomingRefs(
         RETURN r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, label(caller) AS kind
         LIMIT ${MAX_CONTEXT_RELATIONSHIP_ROWS + 1}
       `,
-      { symId },
-    ),
-    graphQuery(
-      `
+        { symId },
+      ),
+    () =>
+      graphQuery(
+        `
         MATCH (f:File)-[rel:CodeRelation]->(n)
         WHERE n.id = $symId AND rel.type = 'DEFINES'
         MATCH (caller)-[r:CodeRelation]->(f)
@@ -144,8 +147,8 @@ async function expandClassLikeIncomingRefs(
         RETURN r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, label(caller) AS kind
         LIMIT ${MAX_CONTEXT_RELATIONSHIP_ROWS + 1}
       `,
-      { symId },
-    ),
+        { symId },
+      ),
   ]);
 
   // Deduplicate by (relType, uid) — a caller can have multiple relation

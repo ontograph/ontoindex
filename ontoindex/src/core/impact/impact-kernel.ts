@@ -1,6 +1,10 @@
 import { queryRowValue as rowValueNullish } from '../lbug/query-row.js';
 import { executeParameterized } from '../lbug/pool-adapter.js';
-import { classifyLbugOpenError } from '../lbug/open-error.js';
+import {
+  classifyLbugOpenError,
+  retryLbugBufferPoolRead,
+  settleLbugReads,
+} from '../lbug/open-error.js';
 import { classifyGraphFactProvenance, type GraphFactProvenance } from '../graph/fact-provenance.js';
 
 export type ImpactKernelDirection = 'upstream' | 'downstream';
@@ -245,26 +249,31 @@ async function expandClassSeeds(
       throwIfAborted(signal);
       return query(cypher, params);
     };
-    const results = await Promise.allSettled([
-      guardedQuery(
-        `
+    const results = await settleLbugReads(
+      [
+        () =>
+          guardedQuery(
+            `
         MATCH (n)-[hm:CodeRelation]->(c:Constructor)
         WHERE n.id = $symId AND hm.type = 'HAS_METHOD'
         RETURN c.id AS id, c.name AS name, label(c) AS type, c.filePath AS filePath
         LIMIT 100
       `,
-        { symId },
-      ),
-      guardedQuery(
-        `
+            { symId },
+          ),
+        () =>
+          guardedQuery(
+            `
         MATCH (f:File)-[rel:CodeRelation]->(n)
         WHERE n.id = $symId AND rel.type = 'DEFINES'
         RETURN f.id AS id, f.name AS name, label(f) AS type, f.filePath AS filePath
         LIMIT 100
       `,
-        { symId },
-      ),
-    ]);
+            { symId },
+          ),
+      ],
+      signal,
+    );
     const failures = results.filter((result) => result.status === 'rejected');
     for (const failure of failures) {
       if (classifyLbugOpenError(failure.reason) === 'resource') throw failure.reason;
@@ -348,11 +357,13 @@ export async function runImpactKernel(
 
     let related: ImpactRelatedRow[];
     try {
-      related = (await (
-        opts.query ?? ((cypher, params) => executeParameterized(repo.id, cypher, params))
-      )(query, {
-        frontierIds: frontier,
-      })) as ImpactRelatedRow[];
+      related = (await retryLbugBufferPoolRead(() => {
+        throwIfAborted(opts.signal);
+        return (opts.query ?? ((cypher, params) => executeParameterized(repo.id, cypher, params)))(
+          query,
+          { frontierIds: frontier },
+        );
+      }, opts.signal)) as ImpactRelatedRow[];
     } catch (err) {
       if (classifyLbugOpenError(err) === 'resource') throw err;
       if (isImpactAbortError(err) && impacted.length === 0) throw err;

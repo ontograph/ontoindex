@@ -1,6 +1,11 @@
 import { getRegisteredSuperToolNames } from '../shared/tool-registry.js';
 import type { RepoHandle } from 'ontoindex-shared';
 import type { LocalBackend } from '../local/local-backend.js';
+import { ContextGraphRequired, withContextSourceOnlyProbe } from './context-admission.js';
+import { normalizeContextAuto } from './context-auto.js';
+import type { ContextParams } from './context.js';
+import { realpath } from 'node:fs/promises';
+import { getBatchRead } from './batch-read-cursors.js';
 
 export type SuperTool =
   | 'gn_context'
@@ -87,6 +92,39 @@ const WORKSPACE_READ_SUPER_TOOLS = new Set<SuperTool>([
   'gn_docs',
 ]);
 
+/** Identify source-only reads before any graph is prepared. */
+export function isContextSourceOnlyRead(args: Record<string, unknown>): boolean {
+  if (args.action === 'find') return !args.within_symbol || !!args.cursor;
+  if (args.action !== 'read') return false;
+  // Batch cursor admission is decided from its repository-bound state below.
+  if (typeof args.cursor === 'string') return true;
+  if (Array.isArray(args.targets)) {
+    return args.targets.every(
+      (target) =>
+        target &&
+        typeof target === 'object' &&
+        !(target as Record<string, unknown>).symbol &&
+        !(target as Record<string, unknown>).symbol_uid,
+    );
+  }
+  if (['full', 'slice', 'focus', 'diff'].includes(String(args.format))) return true;
+  const automatic = args.format === 'auto' || (args.format === undefined && args.api_version !== 1);
+  return automatic && !args.symbol && !args.symbol_uid && !args.targets;
+}
+
+function isUnresolvedAutoRead(args: Record<string, unknown>): boolean {
+  return (
+    isContextSourceOnlyRead(args) &&
+    (args.format === 'auto' || (args.format === undefined && args.api_version !== 1)) &&
+    args.literal === undefined &&
+    args.start_line === undefined &&
+    args.end_line === undefined &&
+    !args.force_read &&
+    !args.track_reads &&
+    !args.known_read_receipt
+  );
+}
+
 /** Share graph admission and notices across direct and facade super-tool dispatch. */
 export async function withPreparedSuperRead<T>(
   name: SuperTool,
@@ -99,14 +137,52 @@ export async function withPreparedSuperRead<T>(
   options: { automaticWorkspace: boolean; committedRead: boolean },
   operation: () => Promise<T>,
 ): Promise<T> {
+  if (name === 'gn_context')
+    args = normalizeContextAuto(args as unknown as ContextParams) as unknown as Record<
+      string,
+      unknown
+    >;
+  const batch =
+    name === 'gn_context' &&
+    args.action === 'read' &&
+    typeof args.cursor === 'string' &&
+    args.cursor.startsWith('ctx-batch-v1-')
+      ? getBatchRead(args.cursor, await realpath(repo.repoPath))
+      : undefined;
+  const batchMode = batch ? (batch.readMode ?? 'workspace') : undefined;
+  if (batchMode && args.read_mode && args.read_mode !== batchMode)
+    throw new Error('Batch continuation belongs to a different read mode.');
+  const batchNeedsGraph =
+    !!batch &&
+    (batchMode === 'committed' ||
+      batch.targets
+        .slice(batch.index + (batch.childCursor ? 1 : 0))
+        .some((target) => !!target.symbol || !!target.symbol_uid));
   const docsReadiness =
     name === 'gn_docs' && (args.action === undefined || args.action === 'readiness');
-  const taskContextGraphRead =
+  let taskContextGraphRead =
+    name === 'gn_context' &&
+    (!args.cursor ||
+      (typeof args.cursor === 'string' && args.cursor.startsWith('ctx-batch-v1-'))) &&
+    (args.action === 'context' ||
+      args.action === 'symbol' ||
+      (args.action === 'find' &&
+        (args.read_mode === 'committed' || !isContextSourceOnlyRead(args))) ||
+      (args.action === 'read' &&
+        (batchNeedsGraph || !isContextSourceOnlyRead(args) || args.read_mode === 'committed')));
+  if (
     name === 'gn_context' &&
     !args.cursor &&
-    (args.action === 'context' ||
-      (args.action === 'read' &&
-        ((args.format ?? 'outline') !== 'full' || args.read_mode === 'committed')));
+    args.read_mode !== 'committed' &&
+    isUnresolvedAutoRead(args)
+  ) {
+    try {
+      return await withContextSourceOnlyProbe(operation);
+    } catch (error) {
+      if (!(error instanceof ContextGraphRequired)) throw error;
+      taskContextGraphRead = true;
+    }
+  }
   const graphRead = (GRAPH_BACKED_SUPER_TOOLS.has(name) || taskContextGraphRead) && !docsReadiness;
   if (graphRead) await backend.ensureRepoInitialized(repo.id);
   const preparedRead =
@@ -119,13 +195,16 @@ export async function withPreparedSuperRead<T>(
         taskContextGraphRead
           ? {
               needsRelationships: true,
-              readMode: args.read_mode === 'committed' ? 'committed' : 'workspace',
+              readMode: (batchMode ?? args.read_mode) === 'committed' ? 'committed' : 'workspace',
             }
           : { needsRelationships: true, wantsWorkspaceGraph: true },
         operation,
       )
     : await operation();
-  return graphRead && !(preparedRead && options.automaticWorkspace) && !options.committedRead
+  return graphRead &&
+    !(preparedRead && options.automaticWorkspace) &&
+    !options.committedRead &&
+    batchMode !== 'committed'
     ? ((await backend.withCommittedGraphNotice?.(result, repo)) ?? result)
     : result;
 }

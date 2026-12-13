@@ -13,7 +13,7 @@ const usage: NodeJS.MemoryUsage = {
 describe('buildProcessMemory', () => {
   it('reports the default buffer pool and disabled idle exit', () => {
     expect(buildProcessMemory(usage, {}, 0)).toMatchObject({
-      bufferPoolMB: 64,
+      bufferPoolMB: 256,
       workspaceBufferPoolMB: 256,
       idleExitMs: null,
     });
@@ -24,7 +24,7 @@ describe('buildProcessMemory', () => {
       buildProcessMemory(usage, { ONTOINDEX_LBUG_BUFFER_MB: '128' }, 0).workspaceBufferPoolMB,
     ).toBe(128);
     expect(buildProcessMemory(usage, { ONTOINDEX_LBUG_BUFFER_MB: 'bad' }, 0)).toMatchObject({
-      bufferPoolMB: 64,
+      bufferPoolMB: 256,
       workspaceBufferPoolMB: 256,
     });
   });
@@ -53,13 +53,15 @@ describe('buildProcessMemory', () => {
     'uses the default for invalid buffer setting %s',
     (value) => {
       expect(buildProcessMemory(usage, { ONTOINDEX_LBUG_BUFFER_MB: value }, 0).bufferPoolMB).toBe(
-        64,
+        256,
       );
     },
   );
 
   it.each([undefined, '', '0'])('uses the default for unset buffer setting %s', (value) => {
-    expect(buildProcessMemory(usage, { ONTOINDEX_LBUG_BUFFER_MB: value }, 0).bufferPoolMB).toBe(64);
+    expect(buildProcessMemory(usage, { ONTOINDEX_LBUG_BUFFER_MB: value }, 0).bufferPoolMB).toBe(
+      256,
+    );
   });
 
   it('never reports negative native memory', () => {

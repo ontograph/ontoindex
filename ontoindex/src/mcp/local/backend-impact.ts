@@ -4,7 +4,7 @@ import path from 'node:path';
 import { getLanguageFromFilename } from 'ontoindex-shared';
 import { executeParameterized } from '../../core/lbug/pool-adapter.js';
 import { queryRowValue as rowValueNullish } from '../../core/lbug/query-row.js';
-import { classifyLbugOpenError } from '../../core/lbug/open-error.js';
+import { classifyLbugOpenError, retryLbugBufferPoolRead } from '../../core/lbug/open-error.js';
 import { createKnowledgeGraph } from '../../core/graph/graph.js';
 import { createASTCache } from '../../core/ingestion/ast-cache.js';
 import { processParsing } from '../../core/ingestion/parsing-processor.js';
@@ -660,7 +660,10 @@ export async function runImpactBFS(
       executeParameterized(repo.id, cypher, params));
   const query = async (cypher: string, params: Record<string, unknown>): Promise<unknown[]> => {
     throwIfAborted(opts.signal);
-    const rows = await executeQuery(cypher, params);
+    const rows = await retryLbugBufferPoolRead(() => {
+      throwIfAborted(opts.signal);
+      return executeQuery(cypher, params);
+    }, opts.signal);
     return rows;
   };
   const symId = String(rowValueNullish(sym, 'id', 0) || '');
@@ -741,7 +744,7 @@ export async function runImpactBFS(
           { ids },
         )) as ProcessImpactRow[];
         // Look entry points up separately. Joining them per process row with an unlabeled
-        // `(ep {id: p.entryPointId})` exhausts the default 64 MiB committed read buffer.
+        // `(ep {id: p.entryPointId})` can exhaust a small committed read buffer.
         const entryPointIds = [
           ...new Set(
             rows.map((row) => rowValueNullish(row, 'entryPointId', 3)).filter((id) => id != null),

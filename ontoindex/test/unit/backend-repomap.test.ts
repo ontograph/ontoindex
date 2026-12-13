@@ -23,6 +23,78 @@ withTestLbugDB(
   'backend-repomap',
   (handle) => {
     describe('runRepomap', () => {
+      it('reads only file ranges for a focused outline without loading relationships or source', async () => {
+        const execute = poolAdapter.executeParameterized;
+        const spy = vi
+          .spyOn(poolAdapter, 'executeParameterized')
+          .mockImplementation(async (id, cypher, params) => {
+            if (cypher.includes('CodeRelation') || cypher.includes('.content')) {
+              throw new Error('Buffer manager exception: buffer pool is full');
+            }
+            return execute(id, cypher, params);
+          });
+        try {
+          const result = await runRepomap(
+            { id: handle.repoId },
+            {
+              focus: ['src/focus.ts'],
+              format: 'outline',
+              focus_only: true,
+            },
+          );
+          expect(result).toMatchObject({
+            status: 'success',
+            symbols: expect.arrayContaining([
+              expect.objectContaining({
+                name: 'coreHandler',
+                filePath: 'src/focus.ts',
+                startLine: 120,
+              }),
+            ]),
+          });
+          if ('symbols' in result)
+            expect(result.symbols.every((item) => item.filePath === 'src/focus.ts')).toBe(true);
+          expect(spy).toHaveBeenCalledTimes(1);
+          const missing = await runRepomap(
+            { id: handle.repoId },
+            {
+              focus: ['utilHelper'],
+              format: 'outline',
+              focus_only: true,
+            },
+          );
+          expect(missing).toMatchObject({ symbols: [] });
+        } finally {
+          spy.mockRestore();
+        }
+      });
+      it('respects the token budget and provides all focused ranges across pages', async () => {
+        const allNames: string[] = [];
+        let offset = 0;
+        do {
+          const result = await runRepomap(
+            { id: handle.repoId },
+            {
+              focus: ['src/focus.ts'],
+              format: 'outline',
+              focus_only: true,
+              focus_offset: offset,
+              token_budget: 60,
+            },
+          );
+          if (!('symbols' in result)) throw new Error(JSON.stringify(result));
+          expect(result.tokens_used).toBeLessThanOrEqual(60);
+          expect(result.symbols.length).toBeGreaterThan(0);
+          allNames.push(...result.symbols.map((symbol) => symbol.name ?? ''));
+          if (result.next_focus_offset === undefined) break;
+          expect(result.next_focus_offset).toBeGreaterThan(offset);
+          offset = result.next_focus_offset;
+        } while (true);
+        expect(allNames).toHaveLength(7);
+        expect(new Set(allNames).size).toBe(7);
+        expect(allNames).toContain('coreHandler');
+        expect(allNames).toContain('FocusShapeE');
+      });
       it.each(['signatures', 'outline', 'full', 'compressed', 'files'] as const)(
         'preserves %s output when unlabeled content projections exhaust the pool',
         async (format) => {

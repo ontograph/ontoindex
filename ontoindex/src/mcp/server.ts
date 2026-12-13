@@ -18,6 +18,8 @@ import { findOversizedArgument } from './shared/arg-limits.js';
 import { createIdleTracker, resolveIdleExitMs } from './shared/idle-exit.js';
 import { openPoolCount } from '../core/lbug/pool-adapter.js';
 import { createRequire } from 'module';
+import { realpath } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { UriTemplate } from '@modelcontextprotocol/sdk/shared/uriTemplate.js';
 import { CompatibleStdioServerTransport } from './compatible-stdio-transport.js';
@@ -42,7 +44,22 @@ import {
 import { attachRepoScopeIdentity } from './shared/response-envelope.js';
 import { isMarkedInvocationError } from './shared/invocation-error.js';
 import { projectResponseSourceLines } from './shared/response-source-lines.js';
-import { SUPER_NAMES, withPreparedSuperRead, type SuperTool } from './super/names.js';
+import {
+  compactContextChecks,
+  compactReadLines,
+  DeliveredReadTracker,
+  DeliveredSourceLines,
+  TaskCursorModes,
+} from './shared/context-wire.js';
+import { TaskMemory } from './super/task-memory.js';
+import { normalizeContextAuto } from './super/context-auto.js';
+import type { ContextParams } from './super/context.js';
+import {
+  SUPER_NAMES,
+  isContextSourceOnlyRead,
+  withPreparedSuperRead,
+  type SuperTool,
+} from './super/names.js';
 import {
   getMcpStartupProfileFromEnv,
   getPublicToolDefinitions,
@@ -60,10 +77,15 @@ import {
   boundMcpErrorText,
   MCP_RESPONSE_MAX_BYTES,
   pageMcpResponse,
+  serializedMcpToolResultBytes,
   validateResponseBudget,
 } from './shared/response-pages.js';
 
 const MAX_PROMPT_ARGUMENT_BYTES = 4096;
+const CONTEXT_READ_OPERATIONS = {
+  tool: 'gn_context',
+  actions: ['context', 'read', 'find', 'symbol'],
+} as const;
 
 const COMMITTED_READ_OPERATIONS: ReadonlyArray<{ tool: string; actions?: readonly string[] }> = [
   { tool: 'inspect', actions: ['context', 'related', 'explore'] },
@@ -71,7 +93,7 @@ const COMMITTED_READ_OPERATIONS: ReadonlyArray<{ tool: string; actions?: readonl
   { tool: 'search', actions: ['semantic', 'cypher'] },
   { tool: 'audit', actions: ['safe_edit_check', 'can_delete'] },
   { tool: 'gn_explore' },
-  { tool: 'gn_context', actions: ['context', 'read'] },
+  CONTEXT_READ_OPERATIONS,
   { tool: 'gn_find_related' },
   { tool: 'gn_safe_edit_check' },
   { tool: 'gn_can_delete' },
@@ -79,7 +101,7 @@ const COMMITTED_READ_OPERATIONS: ReadonlyArray<{ tool: string; actions?: readonl
 const WORKSPACE_READ_OPERATIONS = [
   { tool: 'search', actions: ['semantic'] },
   { tool: 'inspect', actions: ['context'] },
-  { tool: 'gn_context', actions: ['context', 'read'] },
+  CONTEXT_READ_OPERATIONS,
   { tool: 'impact', actions: ['symbol'] },
 ] as const;
 const WORKSPACE_READ_SUPPORTED = WORKSPACE_READ_OPERATIONS.map(
@@ -536,8 +558,11 @@ async function dispatchLazySuper(
     LocalBackend,
     'resolveRepo' | 'ensureRepoInitialized' | 'withPreparedRepoRead' | 'callTool'
   >,
+  contextOptions?: import('./super/context.js').ContextDispatchOptions,
 ): Promise<unknown> {
   const { dispatchSuper } = await import('./super/dispatch.js');
+  if (readBackend && name === 'gn_context')
+    return dispatchSuper(name, params, repoId, backend, context, readBackend, contextOptions);
   if (readBackend) return dispatchSuper(name, params, repoId, backend, context, readBackend);
   if (context) return dispatchSuper(name, params, repoId, backend, context);
   return backend
@@ -570,6 +595,14 @@ export function createMCPServer(
   );
 
   const activeRequests = new Set<Promise<unknown>>();
+  const deliveredReads = new DeliveredReadTracker();
+  const taskMemory = new TaskMemory();
+  // HTTP clients can reuse a task label. Never let a label alone cross a client boundary.
+  const artifactPrefix = options.transport === 'http' ? randomUUID() + '\0' : '';
+  const taskCursorModes = new TaskCursorModes();
+  let automaticBaselines: Promise<import('./super/context.js').AutomaticReadBaselines> | undefined;
+  let checkInbox: Promise<import('./super/check-inbox.js').CheckInbox> | undefined;
+  const deliveredSource = new DeliveredSourceLines();
   let closing = false;
   let closePromise: Promise<void> | undefined;
   function trackRequest<T>(
@@ -782,8 +815,18 @@ export function createMCPServer(
         const response = await trackRequest(
           async () => {
             const { name, arguments: args } = request.params;
-            const typedArgs = (args ?? {}) as Record<string, unknown>;
+            let typedArgs = (args ?? {}) as Record<string, unknown>;
+            let normalizationError: unknown;
+            try {
+              if (name === 'gn_context')
+                typedArgs = normalizeContextAuto(
+                  typedArgs as unknown as ContextParams,
+                ) as unknown as Record<string, unknown>;
+            } catch (error) {
+              normalizationError = error;
+            }
             let repoIdentity: RepoIdentity | null = null;
+            let taskReadMode: string | undefined = String(typedArgs.read_mode ?? 'workspace');
             const supportedCommittedRead = COMMITTED_READ_OPERATIONS.some(
               ({ tool, actions }) =>
                 name === tool &&
@@ -807,15 +850,44 @@ export function createMCPServer(
               (!typedArgs.retrieval_policy || typedArgs.retrieval_policy === 'graph-only');
 
             try {
+              if (normalizationError) throw normalizationError;
               const oversized = findOversizedArgument(typedArgs);
               if (oversized) throw new Error(`Invalid arguments for ${name}: ${oversized}`);
               const responseBudgetBytes = validateResponseBudget(typedArgs.response_budget_bytes);
+              if (name === 'gn_context' && !options.full) {
+                const { validateContextParams } = await import('./super/context.js');
+                validateContextParams(
+                  typedArgs as unknown as Parameters<typeof validateContextParams>[0],
+                );
+              }
+              if (
+                name === 'gn_context' &&
+                typeof typedArgs.cursor === 'string' &&
+                typeof typedArgs.task_id === 'string' &&
+                typedArgs.task_id
+              ) {
+                const repo = await backend.resolveRepo(typedArgs.repo as string | undefined);
+                taskReadMode = taskCursorModes.get(
+                  await realpath(repo.repoPath),
+                  typedArgs.task_id,
+                  typedArgs.action,
+                  typedArgs.cursor,
+                );
+              }
               const committedRead = typedArgs.read_mode === 'committed';
               const workspaceRead = typedArgs.read_mode === 'workspace';
+              const memoryAction =
+                name === 'gn_context' &&
+                (typedArgs.action === 'resume' || typedArgs.action === 'reset');
+              const taskAction =
+                name === 'gn_context' &&
+                ['artifact', 'batch', 'handoff'].includes(String(typedArgs.action));
               if (typedArgs.read_mode !== undefined) {
                 if (
                   (!committedRead && !workspaceRead) ||
-                  !(committedRead ? supportedCommittedRead : supportedWorkspaceRead) ||
+                  (!(committedRead ? supportedCommittedRead : supportedWorkspaceRead) &&
+                    !memoryAction &&
+                    !(taskAction && typedArgs.action === 'handoff')) ||
                   options.full ||
                   typeof typedArgs.repo !== 'string' ||
                   !typedArgs.repo.trim() ||
@@ -862,9 +934,33 @@ export function createMCPServer(
                   cursor: responseCursor,
                   responseBudgetBytes,
                 });
+                if (
+                  typeof typedArgs.task_id === 'string' &&
+                  typedArgs.task_id &&
+                  typeof typedArgs.repo === 'string'
+                ) {
+                  try {
+                    const repo = await backend.resolveRepo(typedArgs.repo);
+                    const root = await realpath(repo.repoPath);
+                    taskMemory.account(
+                      root,
+                      `${typedArgs.task_id}\u0000${String(typedArgs.read_mode ?? 'workspace')}`,
+                      name,
+                      typedArgs,
+                      page.text,
+                      [],
+                      undefined,
+                    );
+                  } catch {
+                    /* A continuation must remain available when accounting cannot resolve its scope. */
+                  }
+                }
                 return { content: [{ type: 'text', text: page.text }] };
               }
 
+              let automaticSnapshotId: string | undefined;
+              let captureSession: string | undefined;
+              const captureWarnings = new Set<string>();
               const execute = async () => {
                 let result: unknown;
                 if (!options.full && SUPER_NAMES.has(name as SuperTool)) {
@@ -876,6 +972,135 @@ export function createMCPServer(
                       repoLabel: repo.name ?? repo.id,
                       repoPath: repo.repoPath,
                     };
+                    if (
+                      name === 'gn_context' &&
+                      taskReadMode &&
+                      typeof typedArgs.task_id === 'string' &&
+                      typedArgs.task_id &&
+                      [
+                        'context',
+                        'read',
+                        'find',
+                        'symbol',
+                        'resume',
+                        'artifact',
+                        'batch',
+                        'handoff',
+                      ].includes(String(typedArgs.action))
+                    ) {
+                      const root = await realpath(repo.repoPath);
+                      const mode = taskReadMode;
+                      const inbox = await (checkInbox ??= import('./super/check-inbox.js').then(
+                        ({ CheckInbox }) => new CheckInbox(),
+                      ));
+                      captureSession = inbox.key(root, typedArgs.task_id, mode);
+                      const checks = await inbox.collect(captureSession, root);
+                      for (const check of checks) {
+                        if (!inbox.isCurrent(root, typedArgs.task_id, mode, captureSession)) break;
+                        await taskMemory.delivered(
+                          root,
+                          `${typedArgs.task_id}\u0000${mode}`,
+                          { action: 'output', path: check.handle },
+                          {
+                            outcomeSource: 'capture-metadata',
+                            exitCode: check.exitCode,
+                            signal: check.signal,
+                          },
+                        );
+                        if (mode === 'workspace' && process.env.ONTOINDEX_ARTIFACTS !== '0') {
+                          try {
+                            const { contextStore } = await import('./super/context-store.js');
+                            const indexed = await contextStore(
+                              root,
+                              artifactPrefix + typedArgs.task_id + '\0workspace',
+                              { op: 'put', path: check.handle, id: check.handle.slice(8) },
+                              4096,
+                            );
+                            if (!indexed.complete)
+                              captureWarnings.add(
+                                'Partial capture index. Inspect the original log via its capture handle.',
+                              );
+                          } catch {
+                            captureWarnings.add(
+                              'Capture indexing failed. Use the original capture handle; search results may be incomplete.',
+                            );
+                          }
+                        }
+                      }
+                      const sources = await inbox.collectSources(captureSession, root);
+                      if (mode === 'workspace')
+                        for (const source of sources) {
+                          if (!inbox.isCurrent(root, typedArgs.task_id, mode, captureSession))
+                            break;
+                          deliveredReads.externalRead(
+                            root,
+                            typedArgs.task_id,
+                            source.path,
+                            source.sha256,
+                          );
+                        }
+                    }
+                    if (taskAction) {
+                      const { taskOperation } = await import('./super/context-operations.js');
+                      const root = await realpath(repo.repoPath);
+                      const available =
+                        wireLimit -
+                        serializedMcpToolResultBytes(JSON.stringify(repoIdentity)) -
+                        300;
+                      if (available < 512) throw new Error('Increase the task operation budget.');
+                      const data = await taskOperation(
+                        root,
+                        typedArgs,
+                        taskMemory,
+                        available,
+                        async (member) => {
+                          const scoped = { ...member, repo: root, task_id: typedArgs.task_id };
+                          const nested = await withPreparedSuperRead(
+                            'gn_context',
+                            scoped,
+                            repo,
+                            backend,
+                            {
+                              automaticWorkspace: isAutomaticWorkspaceEnabled(),
+                              committedRead: false,
+                            },
+                            () =>
+                              dispatchLazySuper(
+                                'gn_context',
+                                scoped,
+                                repo.id,
+                                undefined,
+                                undefined,
+                                backend,
+                                {
+                                  repackContext: member.action === 'context',
+                                  maxDiscoveryBytes: Number(member.budget_bytes),
+                                },
+                              ),
+                          );
+                          return projectResponseSourceLines('gn_context', member.action, nested);
+                        },
+                        artifactPrefix,
+                      );
+                      return attachRepoScopeIdentity(data, repo);
+                    }
+                    if (memoryAction) {
+                      const root = await realpath(repo.repoPath);
+                      const id = `${String(typedArgs.task_id ?? '')}\u0000${String(typedArgs.read_mode ?? 'workspace')}`;
+                      taskMemory.setBudget(root, id, typedArgs.task_budget_tokens);
+                      result =
+                        typedArgs.action === 'reset'
+                          ? { version: 1, action: 'reset', cleared: true, scope: 'mcp-session' }
+                          : await taskMemory.resume(
+                              root,
+                              id,
+                              typedArgs.decisions as string[] | undefined,
+                              typedArgs.open_issues as string[] | undefined,
+                            );
+                      if (typedArgs.api_version === 1 && result && typeof result === 'object')
+                        delete (result as Record<string, unknown>).guidance;
+                      return attachRepoScopeIdentity(result, repo);
+                    }
                     const operation = () =>
                       dispatchLazySuper(
                         name as SuperTool,
@@ -895,6 +1120,15 @@ export function createMCPServer(
                         name === 'gn_test_gap' || name === 'gn_verify_diff' || name === 'gn_context'
                           ? backend
                           : undefined,
+                        {
+                          automaticSnapshotId,
+                          repackContext:
+                            name === 'gn_context' &&
+                            typedArgs.action === 'context' &&
+                            !typedArgs.cursor,
+                          reserveEvidence: taskFraction === 1,
+                          maxDiscoveryBytes: wireLimit,
+                        },
                       );
                     const superResult = await withPreparedSuperRead(
                       name as SuperTool,
@@ -916,39 +1150,748 @@ export function createMCPServer(
                 scope.setResponseSize(Buffer.byteLength(JSON.stringify(result ?? ''), 'utf8'));
                 return result;
               };
-              let result: unknown;
               const workspaceSourceOnlyRead =
+                name === 'gn_context' && isContextSourceOnlyRead(typedArgs) && workspaceRead;
+              const run = async (): Promise<unknown> => {
+                if (
+                  !memoryAction &&
+                  !taskAction &&
+                  (committedRead || (workspaceRead && !workspaceSourceOnlyRead))
+                ) {
+                  const repo = await backend.resolveRepo(typedArgs.repo as string);
+                  repoIdentity = { repoLabel: repo.name ?? repo.id, repoPath: repo.repoPath };
+                  await backend.ensureRepoInitialized(repo.id);
+                  return backend.withPreparedRepoRead(
+                    repo,
+                    {
+                      needsRelationships: true,
+                      readMode: committedRead ? 'committed' : 'workspace',
+                    },
+                    execute,
+                  );
+                }
+                return execute();
+              };
+              const isContext = name === 'gn_context' && !options.full;
+              const baselineStore = isContext
+                ? await (automaticBaselines ??= import('./super/context.js').then(
+                    ({ AutomaticReadBaselines }) => new AutomaticReadBaselines(),
+                  ))
+                : undefined;
+              if (
+                isContext &&
+                typedArgs.action === 'read' &&
+                typedArgs.api_version !== 1 &&
+                (options.transport !== 'http' || typeof typedArgs.task_id === 'string') &&
+                typedArgs.read_mode !== 'committed' &&
+                typeof typedArgs.path === 'string' &&
+                (typedArgs.format === undefined || typedArgs.format === 'auto') &&
+                !typedArgs.cursor &&
+                typedArgs.force_read !== true &&
+                typedArgs.anchored !== true &&
+                !typedArgs.known_read_receipt &&
+                !typedArgs.track_reads &&
+                !typedArgs.targets &&
+                !typedArgs.symbol &&
+                !typedArgs.symbol_uid &&
+                !typedArgs.start_line &&
+                !typedArgs.end_line &&
+                !typedArgs.literal
+              ) {
+                const repo = await backend.resolveRepo(typedArgs.repo as string | undefined);
+                automaticSnapshotId = baselineStore!.get(
+                  await realpath(repo.repoPath),
+                  typedArgs.task_id,
+                  'workspace',
+                  typedArgs.path,
+                );
+              }
+              const isChanges =
+                isContext &&
+                (Boolean(automaticSnapshotId) ||
+                  typedArgs.action === 'changes' ||
+                  typedArgs.format === 'diff' ||
+                  (typeof typedArgs.cursor === 'string' &&
+                    typedArgs.cursor.startsWith('ctx-snapshot-diff-v1-')));
+              const originalBudget = typedArgs.budget_bytes;
+              const originalTokens = typedArgs.token_budget;
+              const requestedBytes = typeof originalBudget === 'number' ? originalBudget : 16_000;
+              const requestedTokens =
+                typeof originalTokens === 'number'
+                  ? originalTokens
+                  : isContext
+                    ? (await import('./super/context.js')).defaultContextTokenBudget(
+                        typedArgs as never,
+                      )
+                    : 4_000;
+              const effectiveBytes =
+                typedArgs.api_version === 1 ? requestedBytes : Math.min(requestedBytes, 40_000);
+              const effectiveTokens =
+                typedArgs.api_version === 1 ? requestedTokens : Math.min(requestedTokens, 10_000);
+              const wireLimit = Math.min(
+                effectiveBytes,
+                effectiveTokens * 4,
+                responseBudgetBytes ?? MCP_RESPONSE_MAX_BYTES,
+                MCP_RESPONSE_MAX_BYTES,
+              );
+              let innerBudget = Math.min(effectiveBytes, effectiveTokens * 4);
+              let taskFraction = 1;
+              if (
+                isContext &&
+                typedArgs.action === 'context' &&
+                !typedArgs.cursor &&
+                typedArgs.api_version !== 1 &&
+                typedArgs.force_read !== true
+              ) {
+                const { adaptiveContextTokenBudget } = await import('./super/context.js');
+                innerBudget = Math.min(
+                  innerBudget,
+                  adaptiveContextTokenBudget(typedArgs as never) * 4,
+                );
+              }
+              if (
+                isContext &&
+                taskReadMode &&
+                typeof typedArgs.task_id === 'string' &&
+                typedArgs.task_id &&
+                typedArgs.repo &&
+                !memoryAction
+              ) {
+                const repo = await backend.resolveRepo(typedArgs.repo as string);
+                const root = await realpath(repo.repoPath);
+                const id = `${typedArgs.task_id}\u0000${taskReadMode}`;
+                taskMemory.setBudget(root, id, typedArgs.task_budget_tokens);
+                const mode = taskMemory.budgetMode(root, id);
+                // Explicit budgets, formats, forced reads and continuation pages are disclosures.
+                if (
+                  !typedArgs.cursor &&
+                  typedArgs.api_version !== 1 &&
+                  originalBudget === undefined &&
+                  originalTokens === undefined &&
+                  typedArgs.force_read !== true &&
+                  typedArgs.anchored !== true &&
+                  (typedArgs.action === 'context' ||
+                    (typedArgs.action === 'read' &&
+                      (typedArgs.format === undefined || typedArgs.format === 'auto')))
+                ) {
+                  taskFraction = { normal: 1, compact: 0.75, tight: 0.5, critical: 0.25 }[mode];
+                }
+              }
+              let result: unknown;
+              let projectedResult: unknown;
+              let deliveredSourceScope: string | undefined;
+              let retryPage: ((budget: number) => Promise<Record<string, unknown>>) | undefined;
+              try {
+                if (isContext) {
+                  if (typeof originalBudget === 'number') typedArgs.budget_bytes = effectiveBytes;
+                  if (typeof originalTokens === 'number') typedArgs.token_budget = effectiveTokens;
+                }
+                if (isChanges) {
+                  innerBudget = Math.min(innerBudget, Math.max(1536, Math.floor(wireLimit * 0.75)));
+                  typedArgs.budget_bytes = innerBudget;
+                } else if (
+                  isContext &&
+                  (typedArgs.action === 'context' ||
+                    (typedArgs.action === 'read' &&
+                      ['outline', 'signatures'].includes(String(typedArgs.format ?? 'outline')))) &&
+                  innerBudget > 2048
+                ) {
+                  innerBudget = Math.max(1024, Math.floor(innerBudget * 0.8));
+                  typedArgs.budget_bytes = innerBudget;
+                }
+                // Scale the space above the minimum page size, even for small symbol lookups.
+                if (taskFraction < 1 && innerBudget > 1024)
+                  innerBudget = 1024 + Math.floor((innerBudget - 1024) * taskFraction);
+                if (isContext && innerBudget < Math.min(effectiveBytes, effectiveTokens * 4))
+                  typedArgs.budget_bytes = innerBudget;
+                for (let attempt = 0; ; attempt++) {
+                  if (isContext && attempt > 0) typedArgs.budget_bytes = innerBudget;
+                  try {
+                    if (retryPage) {
+                      const previous = result as Record<string, unknown>;
+                      const page = await retryPage(innerBudget);
+                      result = { ...previous, ...page };
+                      if (typedArgs.action === 'context' || typedArgs.action === 'find') {
+                        const merged = result as Record<string, unknown>;
+                        if (!('continuationCursor' in page)) delete merged.continuationCursor;
+                        if (Array.isArray(previous.warnings) && Array.isArray(page.warnings))
+                          merged.warnings = [...new Set([...previous.warnings, ...page.warnings])];
+                      }
+                    } else result = await run();
+                  } catch (error) {
+                    if (
+                      attempt !== 0 ||
+                      isChanges ||
+                      innerBudget >= Math.min(effectiveBytes, effectiveTokens * 4)
+                    )
+                      throw error;
+                    innerBudget = Math.min(effectiveBytes, effectiveTokens * 4);
+                    typedArgs.budget_bytes = innerBudget;
+                    result = await run();
+                  }
+                  if (
+                    isContext &&
+                    typedArgs.action === 'context' &&
+                    typeof typedArgs.query === 'string' &&
+                    repoIdentity?.repoPath
+                  ) {
+                    await taskMemory.rerank(
+                      await realpath(repoIdentity.repoPath),
+                      `${String(typedArgs.task_id ?? '')}\u0000${String(typedArgs.read_mode ?? 'workspace')}`,
+                      typedArgs.query,
+                      result,
+                    );
+                  }
+                  projectedResult = projectResponseSourceLines(name, typedArgs.action, result);
+                  repoIdentity ??= readRepoIdentity(result);
+                  if (
+                    isContext &&
+                    typedArgs.action === 'context' &&
+                    typedArgs.api_version !== 1 &&
+                    !typedArgs.cursor &&
+                    typedArgs.force_read !== true &&
+                    typedArgs.read_mode !== 'committed' &&
+                    typeof typedArgs.task_id === 'string' &&
+                    typedArgs.task_id &&
+                    repoIdentity?.repoPath
+                  ) {
+                    projectedResult = await taskMemory.suppressContext(
+                      await realpath(repoIdentity.repoPath),
+                      `${typedArgs.task_id}\u0000workspace`,
+                      projectedResult,
+                      typedArgs,
+                    );
+                  }
+                  const inspectResult =
+                    name === 'inspect' &&
+                    !options.full &&
+                    typedArgs.action === 'context' &&
+                    projectedResult &&
+                    typeof projectedResult === 'object' &&
+                    !Array.isArray(projectedResult)
+                      ? (projectedResult as Record<string, unknown>)
+                      : undefined;
+                  const inspectSymbol =
+                    inspectResult?.symbol &&
+                    typeof inspectResult.symbol === 'object' &&
+                    !Array.isArray(inspectResult.symbol)
+                      ? (inspectResult.symbol as Record<string, unknown>)
+                      : undefined;
+                  const inspectSource =
+                    inspectResult?.status === 'found' && typeof inspectSymbol?.content === 'string';
+                  if (
+                    ((isContext &&
+                      typedArgs.api_version !== 1 &&
+                      (typedArgs.action === 'context' ||
+                        typedArgs.action === 'read' ||
+                        typedArgs.action === 'find')) ||
+                      inspectSource ||
+                      (name === 'search' && typedArgs.action === 'semantic')) &&
+                    repoIdentity?.repoPath &&
+                    (options.transport !== 'http' || typeof typedArgs.task_id === 'string')
+                  ) {
+                    const root = inspectSource
+                      ? await realpath(repoIdentity.repoPath).catch(() => undefined)
+                      : await realpath(repoIdentity.repoPath);
+                    if (root) {
+                      deliveredSourceScope = taskReadMode
+                        ? JSON.stringify([root, typedArgs.task_id ?? null, taskReadMode])
+                        : undefined;
+                      if (
+                        deliveredSourceScope &&
+                        typedArgs.force_read !== true &&
+                        !(isContext && typedArgs.cursor) &&
+                        !(name === 'search' && typedArgs.include_content === true) &&
+                        typedArgs.anchored !== true &&
+                        (projectedResult as Record<string, unknown>)?.anchored !== true &&
+                        !(
+                          isContext &&
+                          typedArgs.action === 'read' &&
+                          (typedArgs.cursor ||
+                            ![undefined, 'auto', 'slice'].includes(
+                              typedArgs.format as string | undefined,
+                            ))
+                        )
+                      ) {
+                        projectedResult = deliveredSource.suppress(
+                          deliveredSourceScope,
+                          name,
+                          projectedResult,
+                        );
+                      }
+                    }
+                  }
+                  if (!isContext) break;
+                  if (
+                    typedArgs.api_version !== 1 &&
+                    typedArgs.anchored !== true &&
+                    (projectedResult as Record<string, unknown>)?.anchored !== true
+                  ) {
+                    // A continuation does not carry the original format choice.
+                    // Keep its existing shape rather than guessing that it was automatic.
+                    const automatic =
+                      !typedArgs.cursor &&
+                      typedArgs.force_read !== true &&
+                      (typedArgs.format === undefined || typedArgs.format === 'auto');
+                    projectedResult = compactReadLines(projectedResult, automatic);
+                    if (automatic && typedArgs.action === 'context' && !typedArgs.cursor)
+                      projectedResult = compactContextChecks(projectedResult);
+                  }
+                  if (
+                    captureSession &&
+                    typedArgs.api_version !== 1 &&
+                    projectedResult &&
+                    typeof projectedResult === 'object' &&
+                    serializedMcpToolResultBytes(
+                      JSON.stringify({
+                        ...(projectedResult as Record<string, unknown>),
+                        captureSession,
+                      }),
+                    ) +
+                      200 <=
+                      wireLimit
+                  ) {
+                    (projectedResult as Record<string, unknown>).captureSession = captureSession;
+                  }
+                  if (
+                    typedArgs.action === 'context' &&
+                    typedArgs.api_version !== 1 &&
+                    typedArgs.force_read !== true &&
+                    !typedArgs.cursor &&
+                    typeof typedArgs.task_id === 'string' &&
+                    typedArgs.task_id &&
+                    typeof typedArgs.query === 'string' &&
+                    repoIdentity?.repoPath &&
+                    projectedResult &&
+                    typeof projectedResult === 'object'
+                  ) {
+                    const guidance = await taskMemory.guidance(
+                      await realpath(repoIdentity.repoPath),
+                      `${typedArgs.task_id}\u0000${String(typedArgs.read_mode ?? 'workspace')}`,
+                      typedArgs.query,
+                    );
+                    if (
+                      guidance &&
+                      serializedMcpToolResultBytes(
+                        JSON.stringify({
+                          ...(projectedResult as Record<string, unknown>),
+                          guidance,
+                        }),
+                      ) +
+                        200 <=
+                        wireLimit
+                    )
+                      (projectedResult as Record<string, unknown>).guidance = guidance;
+                  }
+                  if (
+                    typedArgs.action === 'context' &&
+                    typedArgs.api_version !== 1 &&
+                    typeof typedArgs.task_id === 'string' &&
+                    !(projectedResult as Record<string, unknown> | undefined)?.repeatedEvidence &&
+                    typeof typedArgs.query === 'string' &&
+                    !typedArgs.cursor &&
+                    repoIdentity?.repoPath &&
+                    projectedResult &&
+                    typeof projectedResult === 'object'
+                  ) {
+                    const previous = await taskMemory.resume(
+                      await realpath(repoIdentity.repoPath),
+                      `${typedArgs.task_id}\u0000${String(typedArgs.read_mode ?? 'workspace')}`,
+                    );
+                    const words = (value: string) =>
+                      new Set(value.toLowerCase().match(/[\p{L}\p{N}_]{4,}/gu) ?? []);
+                    const before = words(typeof previous.query === 'string' ? previous.query : '');
+                    const related = [...words(typedArgs.query)].some((word) => before.has(word));
+                    const count = [
+                      'files',
+                      'symbols',
+                      'relationships',
+                      'tests',
+                      'reads',
+                      'changes',
+                      'checks',
+                      'decisions',
+                      'openIssues',
+                    ].reduce(
+                      (sum, key) =>
+                        sum +
+                        (Array.isArray(previous[key]) ? (previous[key] as unknown[]).length : 0),
+                      0,
+                    );
+                    const resume = {
+                      available: true,
+                      instruction:
+                        'Use gn_context action resume with this task_id for prior delivered evidence.',
+                    };
+                    if (
+                      related &&
+                      count &&
+                      serializedMcpToolResultBytes(
+                        JSON.stringify({
+                          ...(projectedResult as Record<string, unknown>),
+                          taskResume: resume,
+                        }),
+                      ) +
+                        200 <=
+                        wireLimit
+                    ) {
+                      (projectedResult as Record<string, unknown>).taskResume = resume;
+                    }
+                  }
+                  const projected = projectedResult as Record<string, unknown>;
+                  if (captureWarnings.size)
+                    projected.warnings = [
+                      ...new Set([
+                        ...(Array.isArray(projected.warnings) ? projected.warnings : []),
+                        ...captureWarnings,
+                      ]),
+                    ];
+                  if (taskAction)
+                    projected.budget = {
+                      requestedBytes,
+                      requestedTokens,
+                      effectiveBytes: wireLimit,
+                      returnedBytes: 0,
+                      estimatedTokens: 0,
+                      truncated: projected.complete === false,
+                    };
+                  if (memoryAction || typedArgs.action === 'find')
+                    projected.budget = {
+                      requestedBytes,
+                      requestedTokens,
+                      effectiveBytes: wireLimit,
+                      returnedBytes: 0,
+                      estimatedTokens: 0,
+                      truncated: Boolean(projected.continuationCursor),
+                    };
+                  const budget =
+                    projected && typeof projected === 'object'
+                      ? (projected.budget as Record<string, unknown> | undefined)
+                      : undefined;
+                  if (budget) {
+                    budget.requestedBytes = requestedBytes;
+                    budget.requestedTokens = requestedTokens;
+                    budget.effectiveBytes = wireLimit;
+                    const corrections: Record<string, unknown> = {};
+                    if (effectiveBytes !== requestedBytes)
+                      corrections.budget_bytes = {
+                        requested: requestedBytes,
+                        used: effectiveBytes,
+                      };
+                    if (effectiveTokens !== requestedTokens)
+                      corrections.token_budget = {
+                        requested: requestedTokens,
+                        used: effectiveTokens,
+                      };
+                    if (Object.keys(corrections).length) budget.corrections = corrections;
+                    for (let i = 0; i < 6; i++) {
+                      const bytes = serializedMcpToolResultBytes(
+                        JSON.stringify(projectedResult),
+                        isMarkedInvocationError(result),
+                      );
+                      budget.returnedBytes = bytes;
+                      budget.estimatedTokens = Math.ceil(bytes / 4);
+                    }
+                  }
+                  const wireBytes = serializedMcpToolResultBytes(
+                    JSON.stringify(projectedResult),
+                    isMarkedInvocationError(result),
+                  );
+                  const retryControl = (
+                    projectedResult as Record<
+                      symbol,
+                      { retry?: typeof retryPage; release?: () => Promise<void> }
+                    >
+                  )[Symbol.for('ontoindex.context.pageRetry')];
+                  if (wireBytes <= wireLimit) {
+                    await retryControl?.release?.();
+                    break;
+                  }
+                  // put, delete and save must never be replayed by response fitting.
+                  if (taskAction)
+                    throw new Error(
+                      'Task operation response exceeds wire budget. Increase the budget or narrow the request.',
+                    );
+                  if (
+                    isChanges ||
+                    (typedArgs.action === 'context' && !typedArgs.cursor) ||
+                    typedArgs.action === 'find'
+                  ) {
+                    retryPage = retryControl?.retry;
+                    if ((isChanges || typedArgs.action === 'find') && !retryPage)
+                      throw new Error(
+                        `gn_context ${String(typedArgs.action)} page needs ${wireBytes} serialized bytes; increase the budget.`,
+                      );
+                  }
+                  const retryFloor = typedArgs.action === 'find' && retryPage ? 512 : 1024;
+                  if (innerBudget <= retryFloor)
+                    throw new Error(
+                      `gn_context diagnostics and source cannot fit within ${wireLimit} serialized bytes.`,
+                    );
+                  innerBudget =
+                    attempt >= 7
+                      ? retryFloor
+                      : Math.max(
+                          retryFloor,
+                          Math.min(
+                            innerBudget - 1,
+                            Math.floor(innerBudget * Math.min(0.88, (0.9 * wireLimit) / wireBytes)),
+                          ),
+                        );
+                }
+              } finally {
+                if (isContext) {
+                  if (originalBudget === undefined) delete typedArgs.budget_bytes;
+                  else typedArgs.budget_bytes = originalBudget;
+                  if (originalTokens === undefined) delete typedArgs.token_budget;
+                  else typedArgs.token_budget = originalTokens;
+                }
+              }
+              let readKey: string | undefined;
+              const contextRead =
                 name === 'gn_context' &&
                 typedArgs.action === 'read' &&
-                typedArgs.format === 'full' &&
-                workspaceRead;
-              if (committedRead || (workspaceRead && !workspaceSourceOnlyRead)) {
-                const repo = await backend.resolveRepo(typedArgs.repo as string);
-                repoIdentity = { repoLabel: repo.name ?? repo.id, repoPath: repo.repoPath };
-                await backend.ensureRepoInitialized(repo.id);
-                result = await backend.withPreparedRepoRead(
-                  repo,
-                  { needsRelationships: true, readMode: committedRead ? 'committed' : 'workspace' },
-                  execute,
+                typedArgs.api_version !== 1 &&
+                projectedResult !== null &&
+                !typedArgs.targets &&
+                typedArgs.anchored !== true &&
+                (projectedResult as Record<string, unknown>)?.anchored !== true &&
+                (options.transport !== 'http' || typeof typedArgs.task_id === 'string') &&
+                typedArgs.track_reads === undefined &&
+                !typedArgs.known_read_receipt &&
+                typeof projectedResult === 'object' &&
+                !Array.isArray(projectedResult);
+              if (contextRead) {
+                const read = projectedResult as Record<string, unknown>;
+                readKey = deliveredReads.key(
+                  typedArgs,
+                  read,
+                  repoIdentity?.repoPath ? await realpath(repoIdentity.repoPath) : '',
                 );
-              } else {
-                result = await execute();
+                if (
+                  readKey &&
+                  !typedArgs.cursor &&
+                  typedArgs.force_read !== true &&
+                  deliveredReads.has(readKey)
+                ) {
+                  const unchanged: Record<string, unknown> = {
+                    ...read,
+                    ...(read.budget && typeof read.budget === 'object'
+                      ? { budget: { ...(read.budget as Record<string, unknown>) } }
+                      : {}),
+                    status: 'unchanged',
+                    lines: [],
+                    linesText: '',
+                    truncation: undefined,
+                    range: undefined,
+                    repeatRead: {
+                      reused: true,
+                      instruction: 'Use force_read: true to read the source again.',
+                    },
+                    continuationCursor: undefined,
+                  };
+                  const budget = unchanged.budget as Record<string, unknown> | undefined;
+                  if (budget) {
+                    budget.truncated = false;
+                    for (let i = 0; i < 6; i++) {
+                      const bytes = serializedMcpToolResultBytes(JSON.stringify(unchanged));
+                      budget.returnedBytes = bytes;
+                      budget.estimatedTokens = Math.ceil(bytes / 4);
+                    }
+                  }
+                  if (serializedMcpToolResultBytes(JSON.stringify(unchanged)) <= wireLimit)
+                    projectedResult = unchanged;
+                }
               }
-              const projectedResult = projectResponseSourceLines(name, typedArgs.action, result);
               const resultText =
                 typeof projectedResult === 'string'
                   ? projectedResult
-                  : JSON.stringify(projectedResult, null, 2);
+                  : JSON.stringify(projectedResult, null, name === 'gn_context' ? undefined : 2);
+              if (
+                process.env.ONTOINDEX_ARTIFACTS !== '0' &&
+                repoIdentity?.repoPath &&
+                taskReadMode === 'workspace' &&
+                typeof typedArgs.task_id === 'string' &&
+                typedArgs.task_id &&
+                !isMarkedInvocationError(result) &&
+                ((isContext && ['context', 'find', 'symbol'].includes(String(typedArgs.action))) ||
+                  name === 'search' ||
+                  name === 'inspect') &&
+                Buffer.byteLength(resultText) >= 8192
+              ) {
+                try {
+                  const { archiveNavigation } = await import('./super/context-operations.js');
+                  await archiveNavigation(
+                    await realpath(repoIdentity.repoPath),
+                    artifactPrefix + typedArgs.task_id + '\0workspace',
+                    projectedResult,
+                  );
+                } catch {
+                  // Auxiliary indexing cannot invalidate or replay an otherwise successful read.
+                  console.error(
+                    '[ontoindex] Navigation page was not indexed. Original response and continuation remain available.',
+                  );
+                }
+              }
               const hint =
-                responseBudgetBytes === undefined ? getNextStepHint(name, typedArgs) : '';
-              const page = await pageMcpResponse({
-                tool: name,
-                args: typedArgs,
-                text: resultText + hint,
-                identityText: resultText,
-                responseBudgetBytes,
-                isError: isMarkedInvocationError(result),
-              });
+                responseBudgetBytes === undefined && !isContext
+                  ? getNextStepHint(name, typedArgs)
+                  : '';
+              const page = isContext
+                ? { text: resultText, paged: false }
+                : await pageMcpResponse({
+                    tool: name,
+                    args: typedArgs,
+                    text: resultText + hint,
+                    identityText: resultText,
+                    responseBudgetBytes,
+                    isError: isMarkedInvocationError(result),
+                  });
+              if (
+                contextRead &&
+                !page.paged &&
+                (projectedResult as Record<string, unknown>).status !== 'unchanged'
+              ) {
+                deliveredReads.delivered(
+                  readKey,
+                  typedArgs.cursor,
+                  (projectedResult as Record<string, unknown>).continuationCursor,
+                  repoIdentity?.repoPath ? await realpath(repoIdentity.repoPath) : undefined,
+                  typedArgs.task_id,
+                );
+              }
+              if (memoryAction && repoIdentity?.repoPath) {
+                const root = await realpath(repoIdentity.repoPath);
+                const id = `${String(typedArgs.task_id ?? '')}\u0000${String(typedArgs.read_mode ?? 'workspace')}`;
+                if (typedArgs.action === 'reset') {
+                  taskMemory.reset(root, id);
+                  taskCursorModes.reset(
+                    root,
+                    String(typedArgs.task_id ?? ''),
+                    String(typedArgs.read_mode ?? 'workspace'),
+                  );
+                  deliveredReads.reset(
+                    root,
+                    typedArgs.task_id,
+                    String(typedArgs.read_mode ?? 'workspace'),
+                  );
+                  baselineStore!.reset(
+                    root,
+                    typedArgs.task_id,
+                    String(typedArgs.read_mode ?? 'workspace'),
+                  );
+                  deliveredSource.reset(
+                    JSON.stringify([
+                      root,
+                      typedArgs.task_id ?? null,
+                      typedArgs.read_mode ?? 'workspace',
+                    ]),
+                  );
+                  if (typeof typedArgs.task_id === 'string' && checkInbox)
+                    (await checkInbox).reset(
+                      root,
+                      typedArgs.task_id,
+                      String(typedArgs.read_mode ?? 'workspace'),
+                    );
+                } else
+                  taskMemory.commitNotes(
+                    root,
+                    id,
+                    typedArgs.decisions as string[] | undefined,
+                    typedArgs.open_issues as string[] | undefined,
+                  );
+              }
+              if (
+                isContext &&
+                !memoryAction &&
+                !isMarkedInvocationError(result) &&
+                repoIdentity?.repoPath
+              ) {
+                if (!typedArgs.cursor) {
+                  const memoryArgs =
+                    projectedResult &&
+                    typeof projectedResult === 'object' &&
+                    (projectedResult as Record<string, unknown>).action === 'changes'
+                      ? { ...typedArgs, action: 'changes' }
+                      : typedArgs;
+                  await taskMemory.delivered(
+                    await realpath(repoIdentity.repoPath),
+                    `${String(typedArgs.task_id ?? '')}\u0000${String(typedArgs.read_mode ?? 'workspace')}`,
+                    memoryArgs,
+                    projectedResult,
+                  );
+                  if (
+                    !page.paged &&
+                    typedArgs.action === 'context' &&
+                    typedArgs.api_version !== 1 &&
+                    typedArgs.read_mode !== 'committed' &&
+                    typeof typedArgs.task_id === 'string' &&
+                    typedArgs.task_id
+                  )
+                    await taskMemory.recordContext(
+                      await realpath(repoIdentity.repoPath),
+                      `${typedArgs.task_id}\u0000workspace`,
+                      projectedResult,
+                    );
+                }
+                if (
+                  !page.paged &&
+                  taskReadMode &&
+                  typedArgs.action === 'read' &&
+                  typedArgs.api_version !== 1 &&
+                  (options.transport !== 'http' || typeof typedArgs.task_id === 'string') &&
+                  projectedResult &&
+                  typeof projectedResult === 'object' &&
+                  !Array.isArray(projectedResult)
+                ) {
+                  baselineStore!.record(
+                    await realpath(repoIdentity.repoPath),
+                    typedArgs.task_id,
+                    taskReadMode,
+                    typeof typedArgs.path === 'string' ? typedArgs.path : undefined,
+                    projectedResult as Record<string, unknown>,
+                    typeof typedArgs.cursor === 'string' ? typedArgs.cursor : undefined,
+                  );
+                }
+              }
+              if (!page.paged && !isMarkedInvocationError(result) && deliveredSourceScope) {
+                deliveredSource.delivered(deliveredSourceScope, name, projectedResult);
+              }
+              if (
+                repoIdentity?.repoPath &&
+                taskReadMode &&
+                typeof typedArgs.task_id === 'string' &&
+                typedArgs.task_id &&
+                typedArgs.action !== 'reset'
+              ) {
+                const root = await realpath(repoIdentity.repoPath);
+                const id = `${typedArgs.task_id}\u0000${taskReadMode}`;
+                taskMemory.setBudget(root, id, typedArgs.task_budget_tokens);
+                taskMemory.account(
+                  root,
+                  id,
+                  name,
+                  typedArgs,
+                  page.text,
+                  page.paged ? [] : deliveredSource.extract(name, projectedResult),
+                  projectedResult,
+                  isMarkedInvocationError(result),
+                );
+                if (
+                  isContext &&
+                  !isMarkedInvocationError(result) &&
+                  !page.paged &&
+                  projectedResult &&
+                  typeof projectedResult === 'object'
+                )
+                  taskCursorModes.set(
+                    root,
+                    typedArgs.task_id,
+                    (projectedResult as Record<string, unknown>).action ?? typedArgs.action,
+                    (projectedResult as Record<string, unknown>).continuationCursor,
+                    taskReadMode,
+                  );
+              }
               return {
                 content: [{ type: 'text', text: page.text }],
                 ...(isMarkedInvocationError(result) ? { isError: true } : {}),
@@ -990,15 +1933,36 @@ export function createMCPServer(
                   if (timeout) clearTimeout(timeout);
                 }
               }
+              const errorText = formatToolCallErrorMessage(
+                error,
+                scopedRepoIdentity,
+                errorCommittedFallbackAvailable,
+              );
+              if (
+                scopedRepoIdentity?.repoPath &&
+                taskReadMode &&
+                typeof typedArgs.task_id === 'string' &&
+                typedArgs.task_id &&
+                typedArgs.action !== 'reset'
+              ) {
+                const root = await realpath(scopedRepoIdentity.repoPath).catch(() => undefined);
+                if (root)
+                  taskMemory.account(
+                    root,
+                    `${typedArgs.task_id}\u0000${taskReadMode}`,
+                    name,
+                    typedArgs,
+                    errorText,
+                    [],
+                    undefined,
+                    true,
+                  );
+              }
               return {
                 content: [
                   {
                     type: 'text',
-                    text: formatToolCallErrorMessage(
-                      error,
-                      scopedRepoIdentity,
-                      errorCommittedFallbackAvailable,
-                    ),
+                    text: errorText,
                   },
                 ],
                 isError: true,

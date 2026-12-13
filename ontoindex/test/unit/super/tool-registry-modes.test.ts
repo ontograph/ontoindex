@@ -368,12 +368,21 @@ describe('tool-registry — MCP startup profiles (ADR 0027)', () => {
     expect(coreSuperNames).toEqual(['gn_context']);
   });
 
-  it('advertises the shared byte and estimated-token budgets on gn_context', () => {
+  it('lets gn_context choose defaults and report capped budgets at runtime', () => {
     const context = ONTOINDEX_SUPER_TOOLS.find((tool) => tool.name === 'gn_context');
-    expect(context?.inputSchema.properties).toMatchObject({
-      budget_bytes: { type: 'integer', minimum: 1024, maximum: 40000, default: 16000 },
-      token_budget: { type: 'integer', minimum: 256, maximum: 10000, default: 4000 },
-    });
+    for (const [name, minimum, cap] of [
+      ['budget_bytes', 1024, 40000],
+      ['token_budget', 256, 10000],
+    ] as const) {
+      const property = context?.inputSchema.properties[name];
+      expect(property).toMatchObject({
+        type: 'integer',
+        minimum,
+        description: expect.stringContaining(`${cap} are capped and reported`),
+      });
+      expect(property).not.toHaveProperty('default');
+      expect(property).not.toHaveProperty('maximum');
+    }
   });
 
   it.each(['query', 'audit', 'refactor', 'systems'] as const)(

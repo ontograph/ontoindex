@@ -43,7 +43,7 @@ import {
 import type { EvidenceReadClass } from '../../core/runtime/evidence-read-ledger.js';
 import { getStoragePaths, resolveActiveLbugPath } from '../../storage/repo-manager.js';
 import { getLbugRuntimeDiagnostics } from '../../core/lbug/lbug-adapter.js';
-import { openPoolCount } from '../../core/lbug/pool-adapter.js';
+import { DEFAULT_READ_BUFFER_MB, openPoolCount } from '../../core/lbug/pool-adapter.js';
 import { resolveIdleExitMs } from '../shared/idle-exit.js';
 
 const WHICH_TIMEOUT_MS = 2_000;
@@ -233,11 +233,11 @@ function explicitBufferPoolMB(env: NodeJS.ProcessEnv): number | undefined {
 }
 
 function readBufferPoolMB(env: NodeJS.ProcessEnv): number {
-  return explicitBufferPoolMB(env) ?? 64;
+  return explicitBufferPoolMB(env) ?? DEFAULT_READ_BUFFER_MB;
 }
 
 function readWorkspaceBufferPoolMB(env: NodeJS.ProcessEnv): number {
-  return explicitBufferPoolMB(env) ?? 256;
+  return explicitBufferPoolMB(env) ?? DEFAULT_READ_BUFFER_MB;
 }
 
 export function buildProcessMemory(

@@ -75,8 +75,33 @@ async function createContextCall(
 }
 
 function parseResponse(response: ContextHandlerResponse): Record<string, unknown> {
-  expect(response.isError).toBeUndefined();
+  expect(response.isError, JSON.stringify(response)).toBeUndefined();
   return JSON.parse(response.content[0].text) as Record<string, unknown>;
+}
+
+async function collectPatches(
+  call: (args: Record<string, unknown>) => Promise<ContextHandlerResponse>,
+  first: Record<string, unknown>,
+  budget: number,
+): Promise<Map<string, string>> {
+  const patches = new Map<string, string>();
+  const indexes = new Map<string, number>();
+  let page = first;
+  for (;;) {
+    for (const item of page.files as Array<{
+      path: string;
+      patch: string;
+      patchPart: { index: number };
+    }>) {
+      expect(item.patchPart.index).toBe((indexes.get(item.path) ?? 0) + 1);
+      indexes.set(item.path, item.patchPart.index);
+      patches.set(item.path, (patches.get(item.path) ?? '') + item.patch);
+    }
+    if (!page.continuationCursor) return patches;
+    page = parseResponse(
+      await call({ action: 'changes', cursor: page.continuationCursor, budget_bytes: budget }),
+    );
+  }
 }
 
 afterEach(async () => {
@@ -101,6 +126,274 @@ beforeEach(async () => {
 });
 
 describe('gn_context MCP dispatch for Git changes', () => {
+  it('accepts safe selector aliases through MCP and rejects conflicts before backend access', async () => {
+    const { getPublicToolDefinitions } = await import('../../../src/mcp/shared/tool-registry.js');
+    const definition = getPublicToolDefinitions({ includeFacades: true }).find(
+      (tool) => tool.name === 'gn_context',
+    );
+    const properties = definition!.inputSchema.properties as Record<string, any>;
+    expect(properties).toMatchObject({
+      literal: { type: 'string' },
+      query: { type: 'string' },
+      path: { type: 'string' },
+      scope: { type: 'string' },
+      start_line: { type: 'integer' },
+      end_line: { type: 'integer' },
+    });
+    expect(properties.targets.items.properties.format.enum).toEqual([
+      'auto',
+      'full',
+      'slice',
+      'symbol',
+    ]);
+    const root = await createGitRoot();
+    await fs.mkdir(path.join(root, 'src'));
+    await fs.writeFile(path.join(root, 'src', 'sample.ts'), 'one\ntwo\nthree\n');
+    const callContext = await createContextCall(root);
+    for (const selector of [
+      { query: 'two' },
+      { literal: 'two' },
+      { pattern: 'two', path: 'src/' },
+      { pattern: 'two', scope: '/' },
+    ]) {
+      const found = parseResponse(await callContext({ action: 'find', ...selector }));
+      expect(found.matches).toEqual(
+        expect.arrayContaining([expect.objectContaining({ path: 'src/sample.ts', line: 2 })]),
+      );
+    }
+    const slice = parseResponse(
+      await callContext({
+        action: 'read',
+        path: 'src/sample.ts',
+        api_version: 1,
+        start_line: 2,
+        end_line: 3,
+      }),
+    );
+    expect(slice).toMatchObject({
+      format: 'slice',
+      lines: [
+        expect.objectContaining({ line: 2, text: 'two' }),
+        expect.objectContaining({ line: 3, text: 'three' }),
+      ],
+    });
+    const batch = parseResponse(
+      await callContext({
+        action: 'read',
+        targets: [
+          { path: 'src/sample.ts', format: 'full' },
+          { path: 'src/sample.ts', format: 'slice', start_line: 2, end_line: 3 },
+        ],
+      }),
+    );
+    expect(batch.results).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ targetIndex: 0, linesText: '1|one\n2|two\n3|three' }),
+        expect.objectContaining({ targetIndex: 1, linesText: '2|two\n3|three' }),
+      ]),
+    );
+    for (const invalid of [
+      { action: 'auto', cursor: 'x' },
+      { action: 'find', pattern: 'x', targets: [{ path: 'src/sample.ts' }] },
+      { action: 'find', pattern: 'x', scope: '/etc/' },
+      { action: 'find', pattern: 'x', scope: '../' },
+      {
+        action: 'read',
+        format: 'full',
+        targets: [
+          { path: 'src/sample.ts', start_line: 1, end_line: 2 },
+          { path: 'src/sample.ts', start_line: 2, end_line: 3 },
+        ],
+      },
+      {
+        action: 'read',
+        targets: [{ path: 'src/sample.ts', format: 'full', start_line: 1, end_line: 2 }],
+      },
+      {
+        action: 'read',
+        targets: [{ path: 'src/sample.ts', format: 'full' }],
+        start_line: 1,
+        end_line: 2,
+      },
+    ])
+      expect((await callContext(invalid)).isError, JSON.stringify(invalid)).toBe(true);
+  });
+  it('accepts mixed read targets over MCP and reports invalid target selectors', async () => {
+    const root = await createGitRoot();
+    await fs.writeFile(path.join(root, 'sample.ts'), 'one\ntwo\nthree\n');
+    const callContext = await createContextCall(root);
+    const page = parseResponse(
+      await callContext({
+        action: 'auto',
+        targets: [{ path: 'sample.ts' }, { path: 'sample.ts', start_line: 2, end_line: 3 }],
+      }),
+    );
+    expect(page, JSON.stringify(page)).toMatchObject({
+      action: 'read',
+      format: 'auto',
+      results: [
+        { targetIndex: 0, linesText: '1|one\n2|two\n3|three' },
+        { targetIndex: 1, linesText: '2|two\n3|three' },
+      ],
+    });
+    for (const target of [
+      { path: 'sample.ts', end_line: 2 },
+      { path: 'sample.ts', start_line: 1, end_line: 2, symbol: 'f' },
+      { path: 'sample.ts', symbol: 'f', symbol_uid: 'uid' },
+    ]) {
+      const error = await callContext({ action: 'read', targets: [target] });
+      expect(error.isError).toBe(true);
+      expect(error.content[0].text).toMatch(/target|line range/i);
+    }
+  });
+  it('skips graph preparation for unambiguous automatic workspace reads only', async () => {
+    const root = await createGitRoot();
+    await fs.writeFile(path.join(root, 'sample.ts'), 'one\ntwo\nthree\n');
+    const ensureRepoInitialized = vi.fn(async () => {
+      throw new Error('graph unavailable');
+    });
+    const withPreparedRepoRead = vi.fn(
+      async (_repo: unknown, _options: unknown, operation: () => Promise<unknown>) => operation(),
+    );
+    const callContext = await createContextCall(root, 'fixture', {
+      ensureRepoInitialized,
+      withPreparedRepoRead,
+    });
+    for (const selector of [
+      { literal: 'two' },
+      { start_line: 2, end_line: 2 },
+      { format: 'auto', force_read: true },
+      { literal: 'two', read_mode: 'workspace' },
+      { start_line: 2, end_line: 2, read_mode: 'workspace' },
+      {},
+      { format: 'auto', read_mode: 'workspace' },
+    ]) {
+      const result = parseResponse(
+        await callContext({ action: 'read', path: 'sample.ts', ...selector }),
+      );
+      expect(['focus', 'slice', 'full']).toContain(result.format);
+    }
+    expect(ensureRepoInitialized).not.toHaveBeenCalled();
+    expect(withPreparedRepoRead).not.toHaveBeenCalled();
+    await fs.writeFile(
+      path.join(root, 'sample.ts'),
+      Array.from({ length: 200 }, (_, i) => `const value${i} = ${i};`).join('\n'),
+    );
+    for (const selector of [{}, { format: 'auto', read_mode: 'workspace' }]) {
+      const result = parseResponse(
+        await callContext({ action: 'read', path: 'sample.ts', ...selector }),
+      );
+      expect(result).toMatchObject({ action: 'changes', automaticDiff: true, changed: true });
+    }
+    expect(ensureRepoInitialized).not.toHaveBeenCalled();
+    expect(withPreparedRepoRead).not.toHaveBeenCalled();
+    await callContext({ action: 'reset' });
+    for (const selector of [
+      { literal: 'two', read_mode: 'committed' },
+      { format: 'signatures' },
+      { symbol: 'two' },
+      { format: 'signatures', read_mode: 'workspace' },
+      { symbol: 'two', read_mode: 'workspace' },
+      { api_version: 1 },
+      {},
+      { format: 'auto', read_mode: 'workspace' },
+    ]) {
+      const previousCalls = ensureRepoInitialized.mock.calls.length;
+      const result = await callContext({ action: 'read', path: 'sample.ts', ...selector });
+      expect(result.isError).toBe(true);
+      expect(result.content[0].text).toContain('graph unavailable');
+      expect(ensureRepoInitialized.mock.calls.length).toBeGreaterThan(previousCalls);
+    }
+  });
+
+  it('prepares the graph before an automatic large-file outline', async () => {
+    const root = await createGitRoot();
+    await fs.writeFile(
+      path.join(root, 'sample.ts'),
+      Array.from({ length: 200 }, (_, i) => `const value${i} = ${i};`).join('\n'),
+    );
+    let prepared = false;
+    const ensureRepoInitialized = vi.fn(async () => undefined);
+    const withPreparedRepoRead = vi.fn(
+      async (_repo: unknown, _options: unknown, operation: () => Promise<unknown>) => {
+        prepared = true;
+        return operation();
+      },
+    );
+    const callTool = vi.fn(async () => {
+      expect(prepared).toBe(true);
+      return { symbols: [] };
+    });
+    const callContext = await createContextCall(root, 'fixture', {
+      ensureRepoInitialized,
+      withPreparedRepoRead,
+      callTool,
+    });
+    const result = parseResponse(
+      await callContext({
+        action: 'read',
+        path: 'sample.ts',
+        format: 'auto',
+        read_mode: 'workspace',
+      }),
+    );
+    expect(result.format).toBe('signatures');
+    expect(ensureRepoInitialized).toHaveBeenCalled();
+    expect(withPreparedRepoRead).toHaveBeenCalled();
+    expect(callTool).toHaveBeenCalled();
+  });
+
+  it('passes explicit read receipts through the MCP boundary without affecting ordinary reads', async () => {
+    const root = await createGitRoot();
+    const source =
+      Array.from({ length: 60 }, (_, i) => `export const value${i} = ${i};`).join('\n') + '\n';
+    await fs.writeFile(path.join(root, 'sample.ts'), source);
+    const callContext = await createContextCall(root);
+    let page = parseResponse(
+      await callContext({
+        action: 'read',
+        path: 'sample.ts',
+        format: 'full',
+        api_version: 1,
+        track_reads: true,
+        budget_bytes: 2048,
+      }),
+    );
+    const lines = [...(page.lines as Array<{ text: string }>)];
+    while (page.continuationCursor) {
+      expect(page.readReceipt).toBeUndefined();
+      page = parseResponse(
+        await callContext({
+          action: 'read',
+          cursor: page.continuationCursor,
+          api_version: 1,
+          budget_bytes: 2048,
+        }),
+      );
+      lines.push(...(page.lines as Array<{ text: string }>));
+    }
+    expect(lines.map(({ text }) => text).join('\n') + '\n').toBe(source);
+    expect(page.readReceipt).toBeTruthy();
+    const repeat = parseResponse(
+      await callContext({
+        action: 'read',
+        path: 'sample.ts',
+        format: 'full',
+        api_version: 1,
+        known_read_receipt: page.readReceipt,
+      }),
+    );
+    expect(repeat).toMatchObject({
+      status: 'unchanged',
+      lines: [],
+      repeatRead: { originalAvailable: true },
+    });
+    const full = parseResponse(
+      await callContext({ action: 'read', path: 'sample.ts', format: 'full', api_version: 1 }),
+    );
+    expect((full.lines as unknown[]).length).toBe(60);
+  });
+
   it('includes untracked descendants for a directory path filter', async () => {
     const root = await createGitRoot();
     await fs.writeFile(path.join(root, 'tracked.ts'), 'export const base = true;\n');
@@ -367,7 +660,7 @@ describe('gn_context MCP dispatch for Git changes', () => {
     pages.push(response);
     let cursor = response.continuationCursor as string | undefined;
     let requests = 1;
-    while (cursor && requests < 400) {
+    while (cursor && requests < 1_000) {
       response = parseResponse(
         await callContext({
           action: 'changes',
@@ -424,7 +717,7 @@ describe('gn_context MCP dispatch for Git changes', () => {
     expect(pages.every((page) => (page.truncation as { patches: number }).patches === 0)).toBe(
       true,
     );
-  });
+  }, 120_000);
 
   it('continues through more than 100 changed files without dropping any', async () => {
     const root = await createGitRoot();
@@ -442,28 +735,59 @@ describe('gn_context MCP dispatch for Git changes', () => {
     const callContext = await createContextCall(root);
     const budget = 4_096;
     const collected: string[] = [];
+    const patches = new Map<string, string>();
+    const indexes = new Map<string, number>();
+    const collect = (page: Record<string, unknown>) => {
+      for (const item of page.files as Array<{
+        path: string;
+        patch: string;
+        patchPart: { index: number };
+      }>) {
+        expect(item.patchPart.index).toBe((indexes.get(item.path) ?? 0) + 1);
+        indexes.set(item.path, item.patchPart.index);
+        collected.push(item.path);
+        patches.set(item.path, (patches.get(item.path) ?? '') + item.patch);
+      }
+    };
     let response = parseResponse(
       await callContext({ action: 'changes', base_ref: 'HEAD', budget_bytes: budget }),
     );
     let cursor = response.continuationCursor as string | undefined;
     let requests = 1;
     while (cursor && requests < 100) {
-      collected.push(
-        ...(response.files as Array<{ path: string }>).map(({ path: filePath }) => filePath),
-      );
+      collect(response);
       response = parseResponse(
         await callContext({ action: 'changes', cursor, budget_bytes: budget }),
       );
       cursor = response.continuationCursor as string | undefined;
       requests += 1;
     }
-    collected.push(
-      ...(response.files as Array<{ path: string }>).map(({ path: filePath }) => filePath),
-    );
+    collect(response);
 
     expect(cursor).toBeUndefined();
     expect(requests).toBeGreaterThan(1);
-    expect(collected.sort()).toEqual(expected.sort());
+    expect([...new Set(collected)].sort()).toEqual(expected.sort());
+    for (let index = 0; index < 107; index++) {
+      const file = `added/file-${index}.ts`;
+      const exact = spawnSync(
+        'git',
+        [
+          'diff',
+          '--no-index',
+          '--binary',
+          '--no-ext-diff',
+          '--no-textconv',
+          '--no-renames',
+          '--unified=2',
+          '--',
+          '/dev/null',
+          file,
+        ],
+        { cwd: root, encoding: 'utf8' },
+      );
+      expect(exact.status).toBe(1);
+      expect(patches.get(file)).toBe(exact.stdout);
+    }
     expect(response.changedCount).toBe(107);
     expect((response.budget as { returnedBytes: number }).returnedBytes).toBeLessThanOrEqual(
       budget,
@@ -524,9 +848,21 @@ describe('gn_context MCP dispatch for Git changes', () => {
     const result = parseResponse(
       await callContext({ action: 'changes', base_ref: 'HEAD', budget_bytes: 4_096 }),
     );
-    const files = result.files as Array<{ path: string; patch: string }>;
-    expect(files.map(({ path: filePath }) => filePath).sort()).toEqual(['new.bin', 'tracked.bin']);
-    expect(files.every(({ patch }) => patch.includes('GIT binary patch'))).toBe(true);
+    const patches = await collectPatches(callContext, result, 4_096);
+    expect([...patches.keys()].sort()).toEqual(['new.bin', 'tracked.bin']);
+    expect([...patches.values()].every((patch) => patch.includes('GIT binary patch'))).toBe(true);
+    const flags = ['--binary', '--no-ext-diff', '--no-textconv', '--no-renames', '--unified=2'];
+    const tracked = spawnSync(
+      'git',
+      ['--literal-pathspecs', 'diff', ...flags, 'HEAD', '--', 'tracked.bin'],
+      { cwd: root, encoding: 'utf8' },
+    );
+    const added = spawnSync('git', ['diff', ...flags, '--no-index', '--', '/dev/null', 'new.bin'], {
+      cwd: root,
+      encoding: 'utf8',
+    });
+    expect(patches.get('tracked.bin')).toBe(tracked.stdout);
+    expect(patches.get('new.bin')).toBe(added.stdout);
   });
 
   it('quotes untracked symlink paths and records the link without reading its target', async () => {
@@ -546,9 +882,7 @@ describe('gn_context MCP dispatch for Git changes', () => {
     const result = parseResponse(
       await callContext({ action: 'changes', base_ref: 'HEAD', budget_bytes: 4_096 }),
     );
-    const file = (result.files as Array<{ path: string; patch: string }>).find(
-      ({ path: filePath }) => filePath === linkPath,
-    );
+    const patch = (await collectPatches(callContext, result, 4_096)).get(linkPath);
     const expected = spawnSync(
       'git',
       [
@@ -567,9 +901,8 @@ describe('gn_context MCP dispatch for Git changes', () => {
     );
 
     expect(expected.status).toBe(1);
-    expect(file).toBeDefined();
-    expect(file?.patch).toBe(expected.stdout);
-    expect(file?.patch).toContain(`+${target}`);
-    expect(file?.patch).not.toContain('must not be read through the symlink');
+    expect(patch).toBe(expected.stdout);
+    expect(patch).toContain(`+${target}`);
+    expect(patch).not.toContain('must not be read through the symlink');
   });
 });

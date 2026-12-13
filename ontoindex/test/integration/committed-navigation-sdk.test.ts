@@ -497,6 +497,7 @@ describe('explicit committed navigation over MCP', () => {
       'search',
       'inspect',
       'impact',
+      'gn_context',
       'gn_help',
       'gn_tool_contract',
       'gn_explore',
@@ -624,14 +625,15 @@ describe('explicit committed navigation over MCP', () => {
 
   it('isolates explicit committed reads from concurrent workspace reads', async () => {
     const call = calls[1];
+    // Prior calls in this session may already have delivered both symbols.
     const [committed, workspace] = await Promise.all([
       client.callTool({
         ...call,
-        arguments: { ...call.arguments, repo: repoName, read_mode: 'committed' },
+        arguments: { ...call.arguments, repo: repoName, read_mode: 'committed', force_read: true },
       }),
       client.callTool({
         ...call,
-        arguments: { ...call.arguments, target: 'dirtyOnly', repo: repoName },
+        arguments: { ...call.arguments, target: 'dirtyOnly', repo: repoName, force_read: true },
       }),
     ]);
     expect(committed.isError, JSON.stringify(committed)).not.toBe(true);
@@ -657,12 +659,13 @@ describe('explicit committed navigation over MCP', () => {
         path: 'src/base.ts',
         format: 'full',
         read_mode: 'workspace',
+        force_read: true,
       },
     });
     expect(workspaceRead.isError, JSON.stringify(workspaceRead)).not.toBe(true);
     expect(payloadOf(workspaceRead)).toMatchObject({
       provenance: { source: 'working-tree' },
-      lines: expect.arrayContaining([{ line: 1, text: expect.stringContaining('DIRTY_MARKER') }]),
+      linesText: expect.stringMatching(/^1\|[^\n]*DIRTY_MARKER/m),
     });
 
     const committedRead = await client.callTool({
@@ -673,15 +676,14 @@ describe('explicit committed navigation over MCP', () => {
         path: 'src/base.ts',
         format: 'full',
         read_mode: 'committed',
+        force_read: true,
       },
     });
     expect(committedRead.isError, JSON.stringify(committedRead)).not.toBe(true);
     expect(payloadOf(committedRead)).toMatchObject({
       provenance: { source: 'committed-index', indexedCommit: committedSha },
       readContext: { mode: 'committed', indexedCommit: committedSha, workingTreeIncluded: false },
-      lines: expect.arrayContaining([
-        { line: 1, text: expect.stringContaining('COMMITTED_MARKER') },
-      ]),
+      linesText: expect.stringMatching(/^1\|[^\n]*COMMITTED_MARKER/m),
     });
     expect(JSON.stringify(committedRead)).not.toContain('DIRTY_MARKER');
 
@@ -710,6 +712,7 @@ describe('explicit committed navigation over MCP', () => {
         repo: repoName,
         action: 'context',
         query: 'dirtyOnly',
+        force_read: true,
         read_mode: 'workspace',
       },
     });
@@ -722,6 +725,7 @@ describe('explicit committed navigation over MCP', () => {
         repo: repoName,
         action: 'context',
         query: 'baseline',
+        force_read: true,
         read_mode: 'committed',
       },
     });
@@ -734,6 +738,46 @@ describe('explicit committed navigation over MCP', () => {
     expect(JSON.stringify(payloadOf(committedContext))).toContain('COMMITTED_MARKER');
     expect(JSON.stringify(committedContext)).not.toContain('DIRTY_MARKER');
   });
+
+  it.each(['committed', 'workspace'] as const)(
+    'honors explicit %s mode for gn_context find and symbol through the public SDK',
+    async (mode) => {
+      const committed = mode === 'committed';
+      const symbol = committed ? 'baseline' : 'dirtyOnly';
+      const marker = committed ? 'COMMITTED_MARKER' : 'DIRTY_MARKER';
+      const excluded = committed ? 'DIRTY_MARKER' : 'COMMITTED_MARKER';
+      const args = { repo: repoName, read_mode: mode };
+      for (const action of ['find', 'auto']) {
+        const found = await client.callTool({
+          name: 'gn_context',
+          arguments: {
+            ...args,
+            action,
+            pattern: '_MARKER',
+            scope: 'src/base.ts',
+            force_read: true,
+          },
+        });
+        expect(found.isError, JSON.stringify(found)).not.toBe(true);
+        expect(payloadOf(found)).toMatchObject({
+          source: committed ? 'committed-index' : 'working-tree',
+          matches: [expect.objectContaining({ text: expect.stringContaining(marker) })],
+        });
+        expect(JSON.stringify(found)).not.toContain(excluded);
+      }
+      for (const action of ['symbol', 'auto']) {
+        const inspected = await client.callTool({
+          name: 'gn_context',
+          arguments: { ...args, action, symbol },
+        });
+        expect(inspected.isError, JSON.stringify(inspected)).not.toBe(true);
+        expect(payloadOf(inspected)).toMatchObject({
+          source: committed ? 'committed-index' : 'workspace-graph',
+          result: { symbol: { name: symbol, filePath: 'src/base.ts' } },
+        });
+      }
+    },
+  );
 
   it('gives a clear MCP refusal when committed provenance cannot be verified', async () => {
     const repo = await backend.resolveRepo(repoName);

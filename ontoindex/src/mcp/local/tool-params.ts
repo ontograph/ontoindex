@@ -252,6 +252,8 @@ export const RepomapSchema = BaseRepoSchema.extend({
   focus: z.array(z.string()),
   token_budget: z.number().default(4000),
   format: z.enum(['signatures', 'outline', 'full', 'compressed', 'files']).default('signatures'),
+  focus_only: z.boolean().optional(),
+  focus_offset: z.number().int().min(0).optional(),
 });
 
 export interface RepomapParams extends z.input<typeof RepomapSchema> {}

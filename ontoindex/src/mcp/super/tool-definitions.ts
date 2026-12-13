@@ -24,9 +24,15 @@ interface ToolDefinition {
       string,
       {
         type: string | string[];
+        pattern?: string;
         description?: string;
         enum?: string[];
-        items?: { type: string; enum?: string[] };
+        items?: {
+          type: string;
+          enum?: string[];
+          properties?: Record<string, { type: string; minimum?: number; enum?: string[] }>;
+          required?: string[];
+        };
         default?: unknown;
         minimum?: number;
         maximum?: number;
@@ -51,14 +57,41 @@ export const ONTOINDEX_SUPER_TOOLS: ToolDefinition[] = [
   {
     name: 'gn_context',
     description:
-      'Task context package with three actions: context ranks relevant files and symbols with graph relationships, tests, and source excerpts; read returns an outline, one symbol, or full file with line numbers; changes compares a prior read snapshot or an explicit Git base. The package has one shared serialized-byte limit and an estimated token limit, and reports source provenance, missing capabilities, and truncation. Context/read/changes return a continuationCursor when detail arrays do not fit. Large Git patches are returned in ordered patchPart chunks. Binary reads return base64 chunks; long lines split into ordered UTF-8 byte-offset parts. Source, continuation, and Git-change data use private temporary disk spools with a 30-minute idle TTL that extends on use; active operations are protected. Spool admission checks available temporary storage and does not evict retained cursors. Restarting the server invalidates cursors. Existing search, inspect, and gn_explore tools remain available.',
+      'Use a consistent task_id. Try action=auto with a task query, exact pattern, symbol or path. For independent source reads pass targets with paths and optional symbols or line ranges. Follow the returned read cursor. Use find for scoped patterns and anchored for a single edit check. Omit format and budgets for automatic selection. Use force_read=true for source after a repeat. Pass a capture: handle as action=output path for logs. Resume shows usage and notes. Reset clears task memory. Snapshots and cursors expire or become invalid on restart.',
     inputSchema: {
       type: 'object',
       properties: {
         action: {
           type: 'string',
-          enum: ['context', 'read', 'changes'],
-          description: 'Package context, read source, or compare source changes.',
+          enum: [
+            'auto',
+            'symbol',
+            'find',
+            'context',
+            'read',
+            'changes',
+            'output',
+            'resume',
+            'reset',
+            'artifact',
+            'batch',
+            'handoff',
+          ],
+          description:
+            'Use task_id for artifact (local data), batch (read-only operations), handoff (private checkpoint).',
+        },
+        request: {
+          type: 'object',
+          description:
+            'artifact: op put (path, capture: path or text, optional id), list, discover (source_prefix?, id_prefix?, limit?), search (query, ids?, source_prefix?, limit?), read (id,line,context,offset from nextOffset), common (ids), analyze (id, operation schema/count/group/filter/sort/compare/project/anomaly/query/diagnostics). query accepts where:{field,value} and either fields or group_by; diagnostics groups severity lines with source line samples. Results stay task-scoped; read(id,line) recovers source. delete (id). handoff: op save (checkpoint with objective, constraints, decisions, confirmedFacts, evidencePaths, edits, checks, outstandingIssues, resultHandles) or load (capability, offset from nextOffset, digest).',
+        },
+        operations: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 8,
+          items: { type: 'object' },
+          description:
+            'For batch: gn_context navigation or artifact read requests. No nested batches, repo overrides or individual budgets. sameAs refers to a zero-based result index.',
         },
         repo: { type: 'string', description: 'Repository name or path.' },
         api_version: {
@@ -67,12 +100,101 @@ export const ONTOINDEX_SUPER_TOOLS: ToolDefinition[] = [
         },
         query: {
           type: 'string',
-          description: 'Required for action=context: describe the code task or concept.',
+          description:
+            'Describe a code task or concept for context or auto. For find, query is an alias for pattern; use only one selector. For change consequences use impact.',
+        },
+        pattern: {
+          type: 'string',
+          description:
+            'For find: one exact single-line string, or an extended regular expression when regex=true.',
+        },
+        patterns: {
+          type: 'array',
+          items: { type: 'string' },
+          minItems: 1,
+          maxItems: 20,
+          description: 'For find: match any of these patterns. Pass pattern or patterns.',
+        },
+        regex: {
+          type: 'boolean',
+          description: 'Interpret find patterns as Git extended regular expressions.',
+        },
+        scope: {
+          type: 'string',
+          description:
+            'For find: repository-relative file or directory; path is an alias. Omit scope or use . or / for the repository root.',
+        },
+        extensions: {
+          type: 'array',
+          items: { type: 'string' },
+          maxItems: 50,
+          description: 'For find: file extensions.',
+        },
+        filenames: {
+          type: 'array',
+          items: { type: 'string' },
+          maxItems: 50,
+          description: 'For find: exact file names.',
+        },
+        within_symbol: {
+          type: 'string',
+          description: 'For find: restrict to an unambiguously resolved indexed class or method.',
+        },
+        direction: {
+          type: 'string',
+          enum: ['upstream', 'downstream'],
+          description:
+            'With auto or symbol, request impact of an exact symbol or UID in this direction.',
         },
         path: {
           type: 'string',
           description:
-            'Repository-relative file path for read, or a Git changes path filter. Directory filters include descendants.',
+            'Repository-relative path for read or output, or a Git changes path filter. Output also accepts a capture: handle from ontoindex-capture on the same host and repository. Existing logs must be regular text files without symlink components or traversal.',
+        },
+        exit_code: {
+          type: 'integer',
+          description:
+            'For output: real command exit code captured by the caller; omit when unknown.',
+        },
+        signal: {
+          type: 'string',
+          description: 'For output: termination signal reported by the caller, when known.',
+        },
+        task_id: {
+          type: 'string',
+          description:
+            'Optional task identifier; omitted selects the session default. For output, only caller-reported exit metadata and path are remembered.',
+        },
+        task_budget_tokens: {
+          type: 'integer',
+          minimum: 1000,
+          maximum: 10000000,
+          description:
+            'Override the soft target of 20000 estimated tokens for this task_id. Use resume to inspect usage.',
+        },
+        anchored: {
+          type: 'boolean',
+          description:
+            'Read one source with 16 hex SHA-256 characters on the first part of each line (UTF-8 excluding LF).',
+        },
+        expected_sha256: {
+          type: 'string',
+          pattern: '^[a-f0-9]{64}$',
+          description:
+            'For anchored workspace reads before editing, reject a file differing from the previous provenance.sha256.',
+        },
+        decisions: {
+          type: 'array',
+          items: { type: 'string' },
+          maxItems: 10,
+          description: 'For resume: explicit decisions to record, each at most 256 characters.',
+        },
+        open_issues: {
+          type: 'array',
+          items: { type: 'string' },
+          maxItems: 10,
+          description:
+            'For resume: explicit unresolved issues to record, each at most 256 characters.',
         },
         paths: {
           type: 'array',
@@ -80,18 +202,74 @@ export const ONTOINDEX_SUPER_TOOLS: ToolDefinition[] = [
           minItems: 1,
           maxItems: 20,
           description:
-            'Optional repository-relative Git path filters. A directory filter includes its descendant files.',
+            'For changes or find: up to 20 repository-relative files or directories; directories include descendants. For find, use paths without path, scope or within_symbol.',
         },
         symbol: {
           type: 'string',
-          description: 'Required with read format=symbol; exact indexed symbol name.',
+          description:
+            'For read format=symbol: exact indexed symbol name. Pass symbol or symbol_uid, not both; ambiguous names are reported.',
+        },
+        symbol_uid: {
+          type: 'string',
+          description:
+            'For read format=symbol: exact indexed UID from context or outline; the resolved file must match path.',
+        },
+        targets: {
+          type: 'array',
+          minItems: 1,
+          maxItems: 20,
+          items: {
+            type: 'object',
+            properties: {
+              path: { type: 'string' },
+              symbol: { type: 'string' },
+              symbol_uid: { type: 'string' },
+              start_line: { type: 'integer', minimum: 1 },
+              end_line: { type: 'integer', minimum: 1 },
+              format: { type: 'string', enum: ['auto', 'full', 'slice', 'symbol'] },
+            },
+            required: ['path'],
+          },
+          description:
+            'Up to 20 independent source reads: each target has a path and optionally one symbol, symbol_uid, or inclusive start_line and end_line. A path alone reads the full file. A target format must match its selector. Omit top-level format for mixed targets; full and slice also work with matching targets. Results share one budget and continue with action=read and the returned cursor. Anchors and read receipts require a standalone read.',
         },
         format: {
           type: 'string',
-          enum: ['outline', 'symbol', 'full'],
-          default: 'outline',
+          enum: [
+            'auto',
+            'outline',
+            'symbol',
+            'full',
+            'slice',
+            'signatures',
+            'focus',
+            'diff',
+            'related',
+          ],
           description:
-            'Read format: indexed outline, one indexed symbol, or source lines from the selected read_mode. All formats stream the selected source into a private snapshot with bounded memory. Outline previews cap each long source line at two UTF-8 parts and mark omitted parts; use symbol or full to continue. Symbol ranges and full files use the disk-backed cursor for pages; binary files use base64 chunks.',
+            'Read format: auto, outline, symbol, full, slice, focus, signatures, related, or diff. Auto chooses a format based on selectors and file size. api_version=1 without format preserves outline. Signatures extracts supported bounded callable headers. Related reads directly related indexed symbols. Focus returns the first matching line and context. Diff requires snapshot_id and continues with action=changes.',
+        },
+        start_line: {
+          type: 'integer',
+          minimum: 1,
+          description: 'First line of a slice, inclusive.',
+        },
+        end_line: { type: 'integer', minimum: 1, description: 'Last line of a slice, inclusive.' },
+        literal: {
+          type: 'string',
+          description:
+            'Single-line literal to locate in focus mode; returns the first matching line. For find, an alias for pattern.',
+        },
+        context_lines: {
+          type: 'integer',
+          minimum: 0,
+          maximum: 100,
+          description: 'Lines before and after the first focus match (default 2).',
+        },
+        force_read: {
+          type: 'boolean',
+          description:
+            'Recover previously delivered source or expand a compact context query within the requested response limits.',
         },
         base_ref: {
           type: 'string',
@@ -102,32 +280,38 @@ export const ONTOINDEX_SUPER_TOOLS: ToolDefinition[] = [
           description:
             'Required for snapshot changes; returned by a prior read action in this MCP process.',
         },
+        track_reads: {
+          type: 'boolean',
+          description:
+            'Opt in when reading a full file or symbol. A readReceipt is returned only on the last page after the complete selected source has been emitted; retain all pages before using it.',
+        },
+        known_read_receipt: {
+          type: 'string',
+          description:
+            'Explicitly acknowledge that this client retained all pages of the prior full/symbol read. If repo, path, read_mode, source hash and exact scope still match, returns status=unchanged without source. Otherwise returns current source. Omit to force the original; tokens are bearer capabilities and expire with the source snapshot or server restart.',
+        },
         cursor: {
           type: 'string',
           description:
-            'Continue a budget-truncated context, read, or changes package using its continuationCursor. Pass the same repo and action as the request that returned the cursor, plus cursor and optionally budget_bytes and token_budget. Repeating repo keeps the continuation scoped to the selected project on multi-repository servers; do not resend source selectors or filters. Using a valid cursor extends its 30-minute idle lifetime; active reads are protected. Restarting the server invalidates cursors.',
+            'Continue a context, read, changes, or output package using continuationCursor. Pass the same repo and action and optionally budgets; do not resend selectors. Output continuation fails if the original file changed and expires on restart.',
         },
         read_mode: {
           type: 'string',
           enum: ['committed', 'workspace'],
           description:
-            'Graph and source view for action=context or action=read. Workspace reads require verified prepared coverage; committed source reads require exact commit provenance.',
+            'Graph and source view for context, read, find or symbol, or session memory scope for resume/reset/handoff. Workspace graph reads require verified prepared coverage; committed source reads require exact commit provenance.',
         },
         budget_bytes: {
           type: 'integer',
           minimum: 1024,
-          maximum: 40000,
-          default: 16000,
           description:
-            'Shared serialized-byte budget for the complete package, including metadata and warnings.',
+            'Optional serialized-byte limit including metadata. Omit for the default; valid values above 40000 are capped and reported (api_version=1 rejects them).',
         },
         token_budget: {
           type: 'integer',
           minimum: 256,
-          maximum: 10000,
-          default: 4000,
           description:
-            'Estimated-token ceiling using ceil(serialized UTF-8 response bytes / 4). This is separate from the hard budget_bytes ceiling; the effective byte limit is the smaller of budget_bytes and token_budget × 4.',
+            'Optional estimated-token ceiling (serialized UTF-8 bytes / 4). Omit for a purpose-sized default. Values above 10000 are capped and reported (api_version=1 rejects them). The effective byte limit is the smaller of byte and token limits.',
         },
       },
       required: ['action'],

@@ -12,6 +12,21 @@ const FIXTURE_DIR = path.resolve(__dirname, '../../fixtures/mcp-tool-contract');
 const SNAPSHOT_PATH = path.join(FIXTURE_DIR, 'stable-tools.snapshot.json');
 
 describe('tool-contract-schema — snapshot (Phase 3)', () => {
+  it('advertises task-scoped context tracking and explicit source recovery on inspect', () => {
+    const schema = serializeToolContract(getPublicToolRegistry({ includeFacades: true }), {
+      includeExperimental: false,
+    });
+    const properties = schema.tools.find((tool) => tool.name === 'inspect')!.inputSchema
+      .properties as Record<string, { type: string; description: string }>;
+    expect(properties.task_id).toMatchObject({
+      type: 'string',
+      description: expect.stringContaining('For context:'),
+    });
+    expect(properties.force_read).toMatchObject({
+      type: 'boolean',
+      description: expect.stringContaining('For context:'),
+    });
+  });
   it('advertises established refactor arguments with distinct action-specific defaults', () => {
     const schema = serializeToolContract(getPublicToolRegistry({ includeFacades: true }), {
       includeExperimental: false,

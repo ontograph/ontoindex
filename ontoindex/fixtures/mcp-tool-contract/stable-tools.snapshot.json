@@ -3536,6 +3536,23 @@
             },
             "description": "Repomap focus file paths or symbol names."
           },
+          "focus_only": {
+            "type": "boolean",
+            "description": "For outline format, return ranges from the focus files without graph traversal. At most 200 indexed rows are considered per file."
+          },
+          "focus_offset": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "For focus_only outline, continue from next_focus_offset returned by the previous page."
+          },
+          "task_id": {
+            "type": "string",
+            "description": "Task identifier for session-scoped usage accounting."
+          },
+          "force_read": {
+            "type": "boolean",
+            "description": "Return source content even when already delivered in this task."
+          },
           "token_budget": {
             "type": "number",
             "description": "Repomap token budget.",
@@ -3667,6 +3684,14 @@
           "kind": {
             "type": "string",
             "description": "Context symbol kind disambiguator."
+          },
+          "task_id": {
+            "type": "string",
+            "description": "For context: task identifier for session-scoped read tracking."
+          },
+          "force_read": {
+            "type": "boolean",
+            "description": "For context: return source even when already delivered in this task."
           },
           "source": {
             "type": "string",

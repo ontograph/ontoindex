@@ -912,22 +912,16 @@ function readBoundedIntEnv(name: string, fallback: number, min: number, max: num
   return Math.max(min, Math.min(max, parsed));
 }
 
-/** Working-tree graphs hold the whole repository and run the heaviest read queries. */
-const OVERLAY_BUFFER_BYTES = 256 * 1048576;
-
-/** True for `<storage>/overlay/<generation>/lbug`, where workspace graphs are published. */
-function isOverlayGenerationPath(dbPath: string): boolean {
-  return path.basename(path.dirname(path.dirname(dbPath))) === 'overlay';
-}
+/** Graph reads can span many node tables even on a committed index. */
+export const DEFAULT_READ_BUFFER_MB = 256;
 
 /**
- * Buffer for a read-only open. An explicit `ONTOINDEX_LBUG_BUFFER_MB` applies to every database;
- * otherwise workspace generations get 256 MiB and the committed index keeps 64 MiB.
+ * Buffer for a read-only open. An explicit `ONTOINDEX_LBUG_BUFFER_MB` applies to every database.
  */
-export function readBufferManagerSize(dbPath?: string): number {
+export function readBufferManagerSize(_dbPath?: string): number {
   const raw = process.env.ONTOINDEX_LBUG_BUFFER_MB;
   if (raw === undefined || raw === '' || raw === '0') {
-    return dbPath && isOverlayGenerationPath(dbPath) ? OVERLAY_BUFFER_BYTES : 64 * 1048576;
+    return DEFAULT_READ_BUFFER_MB * 1048576;
   }
   if (
     !/^\d+$/.test(raw) ||
@@ -936,9 +930,9 @@ export function readBufferManagerSize(dbPath?: string): number {
     Number(raw) > 16384
   ) {
     console.error(
-      '[ontoindex] Invalid ONTOINDEX_LBUG_BUFFER_MB; expected an integer from 1 to 16384; using default 64 MB.',
+      `[ontoindex] Invalid ONTOINDEX_LBUG_BUFFER_MB; expected an integer from 1 to 16384; using default ${DEFAULT_READ_BUFFER_MB} MB.`,
     );
-    return 64 * 1048576;
+    return DEFAULT_READ_BUFFER_MB * 1048576;
   }
   return Number(raw) * 1048576;
 }

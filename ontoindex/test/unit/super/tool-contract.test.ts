@@ -137,10 +137,10 @@ describe('gnToolContract — ADR27 startup-profile metadata', () => {
       compatibilityMode: true,
     });
     expect(report.startupProfile.advertised).toEqual(advertised);
-    expect(advertised).toHaveLength(8);
-    expect(advertised.some((name) => name.startsWith('gn_'))).toBe(false);
+    expect(advertised).toHaveLength(9);
+    expect(advertised.filter((name) => name.startsWith('gn_'))).toEqual(['gn_context']);
     expect(report.startupProfile.hiddenButCallableCount).toBe(54);
-    expect(report.callable).toHaveLength(62);
+    expect(report.callable).toHaveLength(63);
     expect(report.callable).toEqual(expect.arrayContaining(['gn_help', 'gn_tool_contract']));
     expect(report.startupProfile.hiddenButCallable).toEqual(hiddenButCallable);
     expect(hiddenButCallable.length).toBeGreaterThan(0);
@@ -233,7 +233,10 @@ describe('gnToolContract — visible frontier', () => {
         );
         expect(report.visibleFrontier.clientOnly).toEqual([]);
       }
-      if (startupProfile === 'core') expect(advertised).toHaveLength(8);
+      if (startupProfile === 'core') {
+        expect(advertised).toHaveLength(9);
+        expect(advertised).toContain('gn_context');
+      }
     },
   );
 
@@ -262,7 +265,7 @@ describe('gnToolContract — visible frontier', () => {
     );
     expect(report.visibleFrontier.clientVisible).toEqual(report.visibleFrontier.hostVisible);
     expect(report.visibleFrontier.hostVisible).toEqual(report.startupProfile.advertised);
-    expect(report.visibleFrontier.compatibilityTools).toEqual([]);
+    expect(report.visibleFrontier.compatibilityTools).toEqual(['gn_context']);
     process.env.ONTOINDEX_MCP_STARTUP_PROFILE = 'public-full';
     expect(gnToolContract({ includeFacades: true }).visibleFrontier.compatibilityTools).toEqual(
       expect.arrayContaining(['gn_help', 'gn_tool_contract']),

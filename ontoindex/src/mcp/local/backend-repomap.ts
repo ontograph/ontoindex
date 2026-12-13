@@ -49,6 +49,8 @@ type RepomapParams = {
   focus: string[];
   token_budget?: number;
   format?: RepomapFormat;
+  focus_only?: boolean;
+  focus_offset?: number;
 };
 
 type RepomapSymbol = {
@@ -71,6 +73,7 @@ type RepomapSuccessResult = {
   symbol_count: number;
   symbols: RepomapSymbol[];
   message?: string;
+  next_focus_offset?: number;
 };
 
 type RepomapFilesResult = {
@@ -162,7 +165,11 @@ function dedupeIds(ids: string[]): string[] {
   return out;
 }
 
-async function resolveRepomapFocusRows(repo: RepoHandle, item: string): Promise<RepomapNodeRow[]> {
+async function resolveRepomapFocusRows(
+  repo: RepoHandle,
+  item: string,
+  fileOnly = false,
+): Promise<RepomapNodeRow[]> {
   const fileRowsRaw = await executeParameterized(
     workspaceGraphPoolId(repo.id),
     `
@@ -179,6 +186,7 @@ async function resolveRepomapFocusRows(repo: RepoHandle, item: string): Promise<
     const symbolRows = fileRows.filter((row) => row.type !== 'File' && row.type !== 'Folder');
     return (symbolRows.length > 0 ? symbolRows : fileRows).sort(sortRepomapRows);
   }
+  if (fileOnly) return [];
 
   const symbolRowsRaw = await executeParameterized(
     workspaceGraphPoolId(repo.id),
@@ -256,8 +264,41 @@ export async function runRepomap(repo: RepoHandle, params: RepomapParams): Promi
 
   // Step 1: Resolve focus seeds
   const seedRows: RepomapNodeRow[] = [];
+  const fileOnly = params.focus_only === true && format === 'outline';
   for (const item of focus) {
-    seedRows.push(...(await resolveRepomapFocusRows(repo, item)));
+    seedRows.push(...(await resolveRepomapFocusRows(repo, item, fileOnly)));
+  }
+  if (fileOnly) {
+    const allSymbols = seedRows.map((row) => ({
+      uid: row.id,
+      name: row.name,
+      type: row.type,
+      filePath: row.filePath,
+      startLine: row.startLine,
+      endLine: row.endLine,
+      content: '',
+      isFocus: true,
+      score: 1,
+    }));
+    const offset = params.focus_offset ?? 0;
+    const symbols: RepomapSymbol[] = [];
+    for (const symbol of allSymbols.slice(offset)) {
+      if (estimateTokens(JSON.stringify([...symbols, symbol])) > token_budget) break;
+      symbols.push(symbol);
+    }
+    if (symbols.length === 0 && offset < allSymbols.length) {
+      return { error: 'The next focused symbol cannot fit in token_budget; increase the budget.' };
+    }
+    const nextOffset = offset + symbols.length;
+    return {
+      status: 'success',
+      format: 'outline',
+      token_budget,
+      tokens_used: estimateTokens(JSON.stringify(symbols)),
+      symbol_count: symbols.length,
+      symbols,
+      ...(nextOffset < allSymbols.length ? { next_focus_offset: nextOffset } : {}),
+    };
   }
   const seedArray = dedupeIds(seedRows.map((row) => row.id));
   const seedIds = new Set<string>(seedArray);

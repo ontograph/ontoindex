@@ -232,6 +232,54 @@ describe('impact kernel traversal', () => {
     },
   );
 
+  it('retries transient buffer exhaustion without losing class seeds or impact rows', async () => {
+    let fileAttempts = 0;
+    let traversalAttempts = 0;
+    executeParameterized.mockImplementation(async (_repoId, query) => {
+      if (query.includes(':Constructor)')) return [{ id: 'ctor' }];
+      if (query.includes('(f:File)')) {
+        if (++fileAttempts === 1)
+          throw new Error('The buffer pool is full and no memory could be freed!');
+        return [{ id: 'file' }];
+      }
+      if (++traversalAttempts === 1)
+        throw new Error('The buffer pool is full and no memory could be freed!');
+      return [impactedRow('caller')];
+    });
+    const result = await runImpactKernel(
+      repo,
+      { id: 'class', type: 'Class' },
+      {
+        ...traversalOptions,
+        classSeedExpansion: true,
+      },
+    );
+    expect(result.rawCounts.seedUids).toEqual(['class', 'ctor', 'file']);
+    expect(result.impacted).toMatchObject([{ id: 'caller' }]);
+    expect(result.partial).toBe(false);
+    expect(fileAttempts).toBe(2);
+    expect(traversalAttempts).toBe(2);
+  });
+
+  it('does not retry a buffer failure after traversal cancellation', async () => {
+    const controller = new AbortController();
+    executeParameterized.mockImplementation(async () => {
+      controller.abort();
+      throw new Error('The buffer pool is full and no memory could be freed!');
+    });
+    await expect(
+      runImpactKernel(
+        repo,
+        { id: 'target', type: 'Function' },
+        {
+          ...traversalOptions,
+          signal: controller.signal,
+        },
+      ),
+    ).rejects.toThrow('buffer pool is full');
+    expect(executeParameterized).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['Function:src/delete.ts:remove', "Function:src/file's.ts:lookup"])(
     'binds keyword-like or quoted frontier id %s outside query text and traverses it',
     async (frontierId) => {

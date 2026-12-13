@@ -166,6 +166,14 @@ export const ONTOINDEX_FACADE_TOOLS: ToolDefinition[] = [
         },
         repo: repoProperty,
         service: serviceProperty,
+        task_id: {
+          type: 'string',
+          description: 'Task identifier for session-scoped usage accounting.',
+        },
+        force_read: {
+          type: 'boolean',
+          description: 'Return source content even when already delivered in this task.',
+        },
         query: {
           type: 'string',
           description:
@@ -247,6 +255,17 @@ export const ONTOINDEX_FACADE_TOOLS: ToolDefinition[] = [
           items: { type: 'string' },
           description: 'Repomap focus file paths or symbol names.',
         },
+        focus_only: {
+          type: 'boolean',
+          description:
+            'For outline format, return ranges from the focus files without graph traversal. At most 200 indexed rows are considered per file.',
+        },
+        focus_offset: {
+          type: 'integer',
+          minimum: 0,
+          description:
+            'For focus_only outline, continue from next_focus_offset returned by the previous page.',
+        },
         token_budget: {
           type: 'number',
           description: 'Repomap token budget.',
@@ -313,6 +332,14 @@ export const ONTOINDEX_FACADE_TOOLS: ToolDefinition[] = [
         uid: { type: 'string', description: 'Context symbol UID.' },
         file_path: { type: 'string', description: 'Context file path disambiguator.' },
         kind: { type: 'string', description: 'Context symbol kind disambiguator.' },
+        task_id: {
+          type: 'string',
+          description: 'For context: task identifier for session-scoped read tracking.',
+        },
+        force_read: {
+          type: 'boolean',
+          description: 'For context: return source even when already delivered in this task.',
+        },
         source: {
           type: 'string',
           enum: ['committed', 'workspace-overlay'],

@@ -7,10 +7,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   gnContext,
+  adaptiveContextTokenBudget,
   validateContextParams,
   type ContextRuntime,
 } from '../../../src/mcp/super/context.js';
 import { withPreparedSuperRead } from '../../../src/mcp/super/names.js';
+import { saveBatchRead } from '../../../src/mcp/super/batch-read-cursors.js';
 
 const { exploreMock } = vi.hoisted(() => ({ exploreMock: vi.fn() }));
 vi.mock('../../../src/mcp/super/explore.js', () => ({ gnExplore: exploreMock }));
@@ -49,11 +51,609 @@ afterEach(async () => {
 });
 
 describe('gn_context', () => {
+  it('chooses a discovery target from the scope of the request', () => {
+    expect(adaptiveContextTokenBudget({ action: 'context', query: 'method calculateTotal' })).toBe(
+      400,
+    );
+    expect(
+      adaptiveContextTokenBudget({ action: 'context', query: 'изменить src/core/service.ts' }),
+    ).toBe(500);
+    expect(
+      adaptiveContextTokenBudget({ action: 'context', query: 'implement payment retries' }),
+    ).toBe(750);
+    expect(
+      adaptiveContextTokenBudget({ action: 'context', query: 'ошибка обработки данных' }),
+    ).toBe(1000);
+    expect(adaptiveContextTokenBudget({ action: 'context', query: 'архитектура системы' })).toBe(
+      1250,
+    );
+    expect(
+      adaptiveContextTokenBudget({ action: 'context', query: 'цепочка зависимостей сервисов' }),
+    ).toBe(3000);
+    expect(() =>
+      validateContextParams({ action: 'context', query: 'service', force_read: true }),
+    ).not.toThrow();
+    expect(() =>
+      validateContextParams({ action: 'context', query: 'service', force_read: 'yes' as never }),
+    ).toThrow();
+  });
+  it('retains evidence while compacting generated explanations and restores them on force_read', async () => {
+    const root = await createRoot();
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    await fs.writeFile(
+      path.join(root, 'service.ts'),
+      'export function service() { return true; }\n',
+    );
+    exploreMock.mockResolvedValue({
+      topProcesses: [],
+      topSymbols: [{ nodeId: 'Function:service', name: 'service', filePath: 'service.ts' }],
+      warnings: ['diagnostic'],
+      retrievalDiagnostics: { warnings: [] },
+    });
+    const testRuntime = runtime(root, async () => ({
+      status: 'found',
+      symbol: {
+        uid: 'Function:service',
+        name: 'service',
+        kind: 'Function',
+        filePath: 'service.ts',
+        startLine: 0,
+        endLine: 0,
+      },
+      incoming: {},
+      outgoing: {},
+      contextCompleteness: { truncated: false },
+    }));
+    const compact = await gnContext(
+      'fixture',
+      { action: 'context', query: 'service', token_budget: 10000 },
+      testRuntime,
+      { repackContext: true },
+    );
+    const full = await gnContext(
+      'fixture',
+      { action: 'context', query: 'service', token_budget: 10000, force_read: true },
+      testRuntime,
+      { repackContext: true },
+    );
+    expect((compact.symbols as Record<string, unknown>[])[0]).not.toHaveProperty('reason');
+    expect((full.symbols as Record<string, unknown>[])[0]).toHaveProperty('reason');
+    expect(compact.graph).toEqual(full.graph);
+    expect(compact.warnings).toEqual(full.warnings);
+    expect((compact.excerpts as Record<string, unknown>[])[0]).toMatchObject({
+      path: 'service.ts',
+      source: 'working-tree',
+    });
+  });
+  it('only suppresses a repeated full read after a completed explicit receipt', async () => {
+    const root = await createRoot();
+    const source = Array.from({ length: 60 }, (_, i) => `const item${i} = ${i};`).join('\n') + '\n';
+    await fs.writeFile(path.join(root, 'sample.ts'), source);
+    const repo = runtime(root);
+    const first = await gnContext(
+      'fixture',
+      { action: 'read', path: 'sample.ts', format: 'full', track_reads: true, budget_bytes: 1024 },
+      repo,
+    );
+    expect(first.continuationCursor).toBeTruthy();
+    expect(first.readReceipt).toBeUndefined();
+    const partial = await gnContext(
+      'fixture',
+      {
+        action: 'read',
+        path: 'sample.ts',
+        format: 'full',
+        known_read_receipt: first.snapshotId as string,
+        budget_bytes: 1024,
+      },
+      repo,
+    );
+    expect(partial.status).not.toBe('unchanged');
+    expect(partial.lines).not.toEqual([]);
+    let page = first;
+    const lines = [...(page.lines as Array<{ text: string }>)];
+    while (page.continuationCursor) {
+      page = await gnContext(
+        'fixture',
+        { action: 'read', cursor: page.continuationCursor as string, budget_bytes: 1024 },
+        repo,
+      );
+      lines.push(...(page.lines as Array<{ text: string }>));
+      if (page.continuationCursor) expect(page.readReceipt).toBeUndefined();
+    }
+    expect(lines.map((line) => line.text).join('\n') + '\n').toBe(source);
+    expect(page.readReceipt).toEqual(expect.stringMatching(/^ctx-read-receipt-v1-/));
+    const known = page.readReceipt as string;
+    const repeat = await gnContext(
+      'fixture',
+      { action: 'read', path: 'sample.ts', format: 'full', known_read_receipt: known },
+      repo,
+    );
+    expect(repeat).toMatchObject({
+      status: 'unchanged',
+      lines: [],
+      repeatRead: { reused: true, originalAvailable: true },
+    });
+    const independent = await gnContext(
+      'fixture',
+      { action: 'read', path: 'sample.ts', format: 'full' },
+      repo,
+    );
+    expect(independent.status).not.toBe('unchanged');
+    expect(independent.lines).not.toEqual([]);
+    await fs.writeFile(path.join(root, 'sample.ts'), `${source}const changed = true;\n`);
+    const changed = await gnContext(
+      'fixture',
+      { action: 'read', path: 'sample.ts', format: 'full', known_read_receipt: known },
+      repo,
+    );
+    expect(changed.status).not.toBe('unchanged');
+    expect(changed.warnings).toEqual(
+      expect.arrayContaining([expect.stringContaining('could not be reused')]),
+    );
+    expect(changed.lines).not.toEqual([]);
+  });
+
+  it('isolates receipts by repository, path, source mode and symbol scope', async () => {
+    const root = await createRoot();
+    const other = await createRoot();
+    const source = 'class One {\n  run() { return 1; }\n}\nclass Two {\n  run() { return 2; }\n}\n';
+    await fs.writeFile(path.join(root, 'sample.ts'), source);
+    await fs.writeFile(path.join(root, 'other.ts'), source);
+    await fs.writeFile(path.join(other, 'sample.ts'), source);
+    const read = await gnContext(
+      'fixture',
+      { action: 'read', path: 'sample.ts', format: 'full', track_reads: true },
+      runtime(root),
+    );
+    const receipt = read.readReceipt as string;
+    expect(receipt).toBeTruthy();
+    const wrongPath = await gnContext(
+      'fixture',
+      { action: 'read', path: 'other.ts', format: 'full', known_read_receipt: receipt },
+      runtime(root),
+    );
+    const wrongRepo = await gnContext(
+      'fixture',
+      { action: 'read', path: 'sample.ts', format: 'full', known_read_receipt: receipt },
+      runtime(other),
+    );
+    expect(wrongPath.status).not.toBe('unchanged');
+    expect(wrongRepo.status).not.toBe('unchanged');
+    const symbolRuntime = runtime(root, async (_method, params: any) => {
+      if (params.name === 'run') return { status: 'ambiguous', candidates: ['one', 'two'] };
+      return {
+        status: 'found',
+        symbol: {
+          uid: params.uid,
+          name: 'run',
+          kind: 'Method',
+          filePath: params.uid === 'elsewhere' ? 'other.ts' : 'sample.ts',
+          startLine: params.uid === 'one' ? 1 : 4,
+          endLine: params.uid === 'one' ? 1 : 4,
+        },
+      };
+    });
+    const ambiguous = await gnContext(
+      'fixture',
+      { action: 'read', path: 'sample.ts', format: 'symbol', symbol: 'run', track_reads: true },
+      symbolRuntime,
+    );
+    expect(ambiguous).toMatchObject({ status: 'ambiguous', lines: [] });
+    expect(ambiguous.readReceipt).toBeUndefined();
+    const symbol = await gnContext(
+      'fixture',
+      {
+        action: 'read',
+        path: 'sample.ts',
+        format: 'symbol',
+        symbol_uid: 'one',
+        track_reads: true,
+        known_read_receipt: receipt,
+      },
+      symbolRuntime,
+    );
+    expect(symbol).toMatchObject({
+      status: 'found',
+      lines: [{ line: 2, text: '  run() { return 1; }' }],
+    });
+    const symbolReceipt = symbol.readReceipt as string;
+    expect(symbolReceipt).toBeTruthy();
+    const same = await gnContext(
+      'fixture',
+      {
+        action: 'read',
+        path: 'sample.ts',
+        format: 'symbol',
+        symbol_uid: 'one',
+        known_read_receipt: symbolReceipt,
+      },
+      symbolRuntime,
+    );
+    expect(same.status).toBe('unchanged');
+    const otherSymbol = await gnContext(
+      'fixture',
+      {
+        action: 'read',
+        path: 'sample.ts',
+        format: 'symbol',
+        symbol_uid: 'two',
+        known_read_receipt: symbolReceipt,
+      },
+      symbolRuntime,
+    );
+    expect(otherSymbol).toMatchObject({
+      status: 'found',
+      lines: [{ line: 5, text: '  run() { return 2; }' }],
+    });
+    const fullAfterSymbol = await gnContext(
+      'fixture',
+      { action: 'read', path: 'sample.ts', format: 'full', known_read_receipt: symbolReceipt },
+      symbolRuntime,
+    );
+    expect(fullAfterSymbol.status).not.toBe('unchanged');
+    expect(fullAfterSymbol.lines).toContainEqual({ line: 1, text: 'class One {' });
+    const wrongSymbolPath = await gnContext(
+      'fixture',
+      { action: 'read', path: 'sample.ts', format: 'symbol', symbol_uid: 'elsewhere' },
+      symbolRuntime,
+    );
+    expect(wrongSymbolPath).toMatchObject({
+      status: 'unavailable',
+      lines: [],
+      warnings: [expect.stringContaining('does not match')],
+    });
+  });
+
+  it('extends an actively used receipt and falls back to full reading after idle expiry', async () => {
+    const root = await createRoot();
+    await fs.writeFile(path.join(root, 'sample.ts'), 'export const value = true;\n');
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] });
+    try {
+      const repo = runtime(root);
+      const first = await gnContext(
+        'fixture',
+        { action: 'read', path: 'sample.ts', format: 'full', track_reads: true },
+        repo,
+      );
+      const receipt = first.readReceipt as string;
+      await vi.advanceTimersByTimeAsync(29 * 60 * 1000);
+      const active = await gnContext(
+        'fixture',
+        { action: 'read', path: 'sample.ts', format: 'full', known_read_receipt: receipt },
+        repo,
+      );
+      expect(active.status).toBe('unchanged');
+      await vi.advanceTimersByTimeAsync(29 * 60 * 1000);
+      const renewed = await gnContext(
+        'fixture',
+        { action: 'read', path: 'sample.ts', format: 'full', known_read_receipt: receipt },
+        repo,
+      );
+      expect(renewed.status).toBe('unchanged');
+      await vi.advanceTimersByTimeAsync(30 * 60 * 1000 + 1);
+      const expired = await gnContext(
+        'fixture',
+        { action: 'read', path: 'sample.ts', format: 'full', known_read_receipt: receipt },
+        repo,
+      );
+      expect(expired.status).not.toBe('unchanged');
+      expect(expired.lines).toEqual([{ line: 1, text: 'export const value = true;' }]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('tracks complete empty and binary reads without inventing text', async () => {
+    const root = await createRoot();
+    await fs.writeFile(path.join(root, 'empty.ts'), '');
+    await fs.writeFile(path.join(root, 'data.bin'), Buffer.from([0, 255, 1, 2]));
+    const repo = runtime(root);
+    for (const [file, binary] of [
+      ['empty.ts', false],
+      ['data.bin', true],
+    ] as const) {
+      const first = await gnContext(
+        'fixture',
+        { action: 'read', path: file, format: 'full', track_reads: true },
+        repo,
+      );
+      expect(first.readReceipt).toBeTruthy();
+      expect(first.continuationCursor).toBeUndefined();
+      const again = await gnContext(
+        'fixture',
+        {
+          action: 'read',
+          path: file,
+          format: 'full',
+          known_read_receipt: first.readReceipt as string,
+        },
+        repo,
+      );
+      expect(again).toMatchObject({
+        status: 'unchanged',
+        binary,
+        ...(binary ? { binaryChunks: [] } : { lines: [] }),
+      });
+      const forced = await gnContext(
+        'fixture',
+        { action: 'read', path: file, format: 'full' },
+        repo,
+      );
+      if (binary)
+        expect(forced).toMatchObject({
+          status: 'binary',
+          binaryChunks: [{ base64: Buffer.from([0, 255, 1, 2]).toString('base64') }],
+        });
+      else expect(forced).toMatchObject({ binary: false, lines: [] });
+    }
+  });
+
+  it('only issues a receipt after all UTF-8 parts of a long line have been emitted', async () => {
+    const root = await createRoot();
+    const source = 'α'.repeat(500);
+    await fs.writeFile(path.join(root, 'long.ts'), source);
+    const repo = runtime(root);
+    let page = await gnContext(
+      'fixture',
+      { action: 'read', path: 'long.ts', format: 'full', track_reads: true, budget_bytes: 1024 },
+      repo,
+    );
+    let output = '';
+    while (true) {
+      output += (page.lines as Array<{ text: string }>).map(({ text }) => text).join('');
+      if (!page.continuationCursor) break;
+      expect(page.readReceipt).toBeUndefined();
+      page = await gnContext(
+        'fixture',
+        { action: 'read', cursor: page.continuationCursor as string, budget_bytes: 1024 },
+        repo,
+      );
+    }
+    expect(output).toBe(source);
+    expect(page.readReceipt).toBeTruthy();
+    const again = await gnContext(
+      'fixture',
+      {
+        action: 'read',
+        path: 'long.ts',
+        format: 'full',
+        known_read_receipt: page.readReceipt as string,
+      },
+      repo,
+    );
+    expect(again.status).toBe('unchanged');
+  });
+
+  it('uses a compact default only for context and keeps explicit full-read budgets', async () => {
+    const root = await createRoot();
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    await fs.writeFile(
+      path.join(root, 'service.ts'),
+      'export function service() { return true; }\n',
+    );
+    exploreMock.mockResolvedValue({
+      query: { original: 'service', classified: { intent: 'nl-conceptual', confidence: 1 } },
+      topProcesses: [],
+      topSymbols: [],
+      warnings: [],
+      retrievalDiagnostics: { warnings: [] },
+    });
+    const context = await gnContext(
+      'fixture',
+      { action: 'context', query: 'service' },
+      runtime(root),
+    );
+    expect(context.budget).toMatchObject({ requestedTokens: 2000, effectiveBytes: 8000 });
+    const full = await gnContext(
+      'fixture',
+      { action: 'read', path: 'service.ts', format: 'full' },
+      runtime(root),
+    );
+    expect(full.budget).toMatchObject({ requestedTokens: 4000, effectiveBytes: 16000 });
+    const explicit = await gnContext(
+      'fixture',
+      { action: 'context', query: 'service', token_budget: 4000 },
+      runtime(root),
+    );
+    expect(explicit.budget).toMatchObject({ requestedTokens: 4000, effectiveBytes: 16000 });
+  });
+
+  it('keeps the first evidence from each category and reconstructs the compact context through cursors', async () => {
+    const root = await createRoot();
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    await fs.mkdir(path.join(root, 'src'));
+    const topSymbols = Array.from({ length: 18 }, (_, i) => ({
+      nodeId: `Function:fn${i}`,
+      name: `fn${i}`,
+      filePath: `src/file${i}.ts`,
+    }));
+    for (let i = 0; i < topSymbols.length; i++)
+      await fs.writeFile(
+        path.join(root, 'src', `file${i}.ts`),
+        `export function fn${i}() { return ${i}; }\n`,
+      );
+    exploreMock.mockResolvedValue({
+      query: { original: 'fixture task', classified: { intent: 'nl-conceptual', confidence: 1 } },
+      topProcesses: [],
+      topSymbols,
+      warnings: ['fixture diagnostic'],
+      retrievalDiagnostics: { warnings: [] },
+    });
+    const testRuntime = runtime(root, async (_method, params: any) => {
+      const index = Number(String(params.uid).split('fn')[1]);
+      return {
+        status: 'found',
+        symbol: {
+          uid: params.uid,
+          name: `fn${index}`,
+          kind: 'Function',
+          filePath: `src/file${index}.ts`,
+          startLine: 0,
+          endLine: 0,
+        },
+        incoming: {
+          CALLS: [
+            {
+              uid: `File:tests/file${index}.test.ts`,
+              name: `file${index}.test.ts`,
+              filePath: `tests/file${index}.test.ts`,
+            },
+          ],
+        },
+        outgoing: {},
+        contextCompleteness: { truncated: false },
+      };
+    });
+    const categories = ['files', 'symbols', 'relationships', 'tests', 'excerpts'] as const;
+    const compact = await gnContext(
+      'fixture',
+      { action: 'context', query: 'fixture task' },
+      testRuntime,
+    );
+    expect(compact.continuationCursor).toBeTruthy();
+    expect((compact.warnings as string[]).join(' ')).toContain('fixture diagnostic');
+    for (const key of categories)
+      expect((compact[key] as unknown[]).length, key).toBeGreaterThan(0);
+    expect(Buffer.byteLength(JSON.stringify(compact))).toBeLessThanOrEqual(8000);
+    const collected = Object.fromEntries(
+      categories.map((key) => [key, [...(compact[key] as unknown[])]]),
+    ) as Record<(typeof categories)[number], unknown[]>;
+    let cursor = compact.continuationCursor as string | undefined;
+    while (cursor) {
+      const page = await gnContext('fixture', { action: 'context', cursor }, testRuntime);
+      expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(8000);
+      expect((page.warnings as string[]).join(' ')).toContain('fixture diagnostic');
+      for (const key of categories)
+        collected[key].push(...(Array.isArray(page[key]) ? (page[key] as unknown[]) : []));
+      cursor = page.continuationCursor as string | undefined;
+    }
+    const large = await gnContext(
+      'fixture',
+      { action: 'context', query: 'fixture task', token_budget: 10000, budget_bytes: 40000 },
+      testRuntime,
+    );
+    for (const key of categories) expect(collected[key]).toEqual(large[key]);
+  });
+
+  it('does not reuse committed source receipts for a workspace read, even at identical content', async () => {
+    const root = await createRoot();
+    const storage = await createRoot();
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    execFileSync('git', ['config', 'user.email', 'ontoindex-test@example.invalid'], { cwd: root });
+    execFileSync('git', ['config', 'user.name', 'OntoIndex Test'], { cwd: root });
+    await fs.writeFile(path.join(root, 'same.ts'), 'export const value = true;\n');
+    execFileSync('git', ['add', 'same.ts'], { cwd: root });
+    execFileSync('git', ['commit', '-qm', 'base'], { cwd: root });
+    const commit = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: root,
+      encoding: 'utf8',
+    }).trim();
+    await fs.writeFile(
+      path.join(storage, 'meta.json'),
+      JSON.stringify({
+        repoPath: root,
+        lastCommit: commit,
+        indexedAt: new Date().toISOString(),
+        sourceProvenance: { kind: 'commit', head: commit, changedPathCount: 0 },
+      }),
+    );
+    const repo = runtime(root, undefined, { storagePath: storage, lastCommit: commit });
+    const committed = await gnContext(
+      'fixture',
+      {
+        action: 'read',
+        path: 'same.ts',
+        format: 'full',
+        read_mode: 'committed',
+        track_reads: true,
+      },
+      repo,
+    );
+    const workspace = await gnContext(
+      'fixture',
+      {
+        action: 'read',
+        path: 'same.ts',
+        format: 'full',
+        read_mode: 'workspace',
+        known_read_receipt: committed.readReceipt as string,
+      },
+      repo,
+    );
+    expect(workspace.status).not.toBe('unchanged');
+    expect(workspace.lines).toEqual([{ line: 1, text: 'export const value = true;' }]);
+  });
+
+  it('uses independent file and test matches when graph retrieval fails', async () => {
+    const root = await createRoot();
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    await fs.mkdir(path.join(root, 'src'));
+    await fs.mkdir(path.join(root, 'tests'));
+    await fs.writeFile(path.join(root, 'src', 'billing.ts'), 'export const billing = "invoice";\n');
+    await fs.writeFile(
+      path.join(root, 'tests', 'billing.spec.ts'),
+      'test("invoice billing", () => {});\n',
+    );
+    exploreMock.mockRejectedValueOnce(new Error('graph unavailable'));
+    const result = await gnContext(
+      'fixture',
+      { action: 'context', query: 'billing invoice', budget_bytes: 16000 },
+      runtime(root),
+    );
+    expect(result.files).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ path: 'src/billing.ts', source: 'task-lexical-search' }),
+      ]),
+    );
+    expect(result.tests).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          path: 'tests/billing.spec.ts',
+          source: 'task-lexical-search',
+          reason: expect.stringContaining('not verified'),
+        }),
+      ]),
+    );
+    expect(result.graph).toMatchObject({ status: 'unavailable' });
+    expect(result.warnings).toEqual(
+      expect.arrayContaining([expect.stringContaining('Graph retrieval failed')]),
+    );
+  });
+
   it('validates action-specific inputs and supported contract version', () => {
     expect(() => validateContextParams({ action: 'context' })).toThrow('requires query');
     expect(() =>
       validateContextParams({ action: 'read', path: 'src/a.ts', format: 'symbol' }),
     ).toThrow('requires symbol');
+    expect(() =>
+      validateContextParams({
+        action: 'read',
+        path: 'src/a.ts',
+        format: 'symbol',
+        symbol_uid: 'Method:src/a.ts:A.run#0',
+      }),
+    ).not.toThrow();
+    expect(() =>
+      validateContextParams({
+        action: 'read',
+        path: 'src/a.ts',
+        format: 'symbol',
+        symbol: 'run',
+        symbol_uid: 'uid',
+      }),
+    ).toThrow('not both');
+    expect(() =>
+      validateContextParams({
+        action: 'read',
+        path: 'src/a.ts',
+        format: 'outline',
+        track_reads: true,
+      }),
+    ).toThrow('require read format');
+    expect(() =>
+      validateContextParams({ action: 'context', query: 'x', known_read_receipt: 'receipt' }),
+    ).toThrow('only supported');
     expect(() => validateContextParams({ action: 'changes' })).toThrow('exactly one');
     expect(() =>
       validateContextParams({ action: 'changes', snapshot_id: 'a', base_ref: 'main' }),
@@ -134,6 +734,76 @@ describe('gn_context', () => {
       run,
     );
     expect(prepared).not.toHaveBeenCalled();
+    const root = await fs.realpath(await createRoot());
+    const scopedRepo = { id: 'fixture', name: 'fixture', repoPath: root } as never;
+    const cursor = (
+      targets: Array<{ path: string; symbol?: string }>,
+      readMode: 'workspace' | 'committed' = 'workspace',
+    ) =>
+      saveBatchRead({
+        repoPath: root,
+        targets,
+        index: 0,
+        readMode,
+        memo: new Map(),
+        cursors: new Map(),
+      });
+    await withPreparedSuperRead(
+      'gn_context',
+      { action: 'read', cursor: cursor([{ path: 'a' }, { path: 'b' }]) },
+      scopedRepo,
+      backend as never,
+      { automaticWorkspace: true, committedRead: false },
+      run,
+    );
+    expect(prepared).not.toHaveBeenCalled();
+    await withPreparedSuperRead(
+      'gn_context',
+      { action: 'read', cursor: cursor([{ path: 'a', symbol: 'f' }]) },
+      scopedRepo,
+      backend as never,
+      { automaticWorkspace: true, committedRead: false },
+      run,
+    );
+    expect(prepared).toHaveBeenLastCalledWith(
+      scopedRepo,
+      { needsRelationships: true, readMode: 'workspace' },
+      expect.any(Function),
+    );
+    await withPreparedSuperRead(
+      'gn_context',
+      { action: 'read', cursor: cursor([{ path: 'a' }], 'committed') },
+      scopedRepo,
+      backend as never,
+      { automaticWorkspace: true, committedRead: false },
+      run,
+    );
+    expect(prepared).toHaveBeenLastCalledWith(
+      scopedRepo,
+      { needsRelationships: true, readMode: 'committed' },
+      expect.any(Function),
+    );
+    await expect(
+      withPreparedSuperRead(
+        'gn_context',
+        { action: 'read', cursor: cursor([{ path: 'a' }], 'committed'), read_mode: 'workspace' },
+        scopedRepo,
+        backend as never,
+        { automaticWorkspace: true, committedRead: false },
+        run,
+      ),
+    ).rejects.toThrow('different read mode');
+    const otherRoot = await fs.realpath(await createRoot());
+    await expect(
+      withPreparedSuperRead(
+        'gn_context',
+        { action: 'read', cursor: cursor([{ path: 'a' }]) },
+        { id: 'other', repoPath: otherRoot } as never,
+        backend as never,
+        { automaticWorkspace: true, committedRead: false },
+        run,
+      ),
+    ).rejects.toThrow('different repository');
   });
 
   it('reads source with line numbers, returns a versioned snapshot, and compares later edits', async () => {
@@ -644,21 +1314,65 @@ describe('gn_context', () => {
     }
   }, 240_000);
 
+  it('collects each budgeted page of focused outline ranges', async () => {
+    const root = await createRoot();
+    await fs.writeFile(path.join(root, 'sample.ts'), 'function one() {}\nfunction two() {}\n');
+    const fetch = vi.fn(async (_method, params: any) =>
+      params.focus_offset === 0
+        ? {
+            symbols: [
+              {
+                uid: 'Function:sample.ts:one',
+                name: 'one',
+                type: 'Function',
+                startLine: 0,
+                endLine: 0,
+              },
+            ],
+            next_focus_offset: 1,
+          }
+        : { symbols: [{ name: 'two', type: 'Function', startLine: 1, endLine: 1 }] },
+    );
+    const testRuntime = runtime(root, fetch);
+    const result = await gnContext(
+      'fixture',
+      { action: 'read', path: 'sample.ts', format: 'outline', token_budget: 256 },
+      testRuntime,
+    );
+    const symbols = [...(result.symbols as unknown[])];
+    let cursor = result.continuationCursor as string | undefined;
+    while (cursor) {
+      const page = await gnContext(
+        'fixture',
+        { action: 'read', cursor, token_budget: 256 },
+        testRuntime,
+      );
+      symbols.push(...(page.symbols as unknown[]));
+      cursor = page.continuationCursor as string | undefined;
+    }
+    expect(symbols).toEqual([
+      expect.objectContaining({ uid: 'Function:sample.ts:one', name: 'one' }),
+      expect.objectContaining({ name: 'two' }),
+    ]);
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch.mock.calls[1][1]).toMatchObject({ focus_offset: 1, token_budget: 256 });
+  });
+
   it('streams outline and paginates large symbol reads above 4 MiB', async () => {
     const root = await createRoot();
     const file = path.join(root, 'large.ts');
     const source = 'é'.repeat(2_100_000);
     await fs.writeFile(file, source);
-    const largeRuntime = runtime(root, async (method) =>
-      method === 'repomap'
-        ? {
-            symbols: [{ name: 'value', type: 'const', startLine: 0, endLine: 0 }],
-          }
-        : {
-            status: 'found',
-            symbol: { name: 'value', kind: 'const', startLine: 0, endLine: 0 },
-          },
-    );
+    const largeRuntime = runtime(root, async (method, params) => {
+      if (method === 'repomap') {
+        expect(params).toMatchObject({ focus: ['large.ts'], focus_only: true });
+        return { symbols: [{ name: 'value', type: 'const', startLine: 0, endLine: 0 }] };
+      }
+      return {
+        status: 'found',
+        symbol: { name: 'value', kind: 'const', startLine: 0, endLine: 0 },
+      };
+    });
 
     const outline = await gnContext(
       'fixture',
@@ -1421,15 +2135,18 @@ describe('gn_context', () => {
       { action: 'context', query: 'call evidence' },
       runtime(root, contextReader as ContextRuntime['callTool']),
     );
-    const calls = (result.symbols as Array<{ name: string; calls: { status: string } }>).map(
-      (symbol) => [symbol.name, symbol.calls.status],
+    const calls = (result.symbols as Array<{ uid: string; calls: { status: string } }>).map(
+      (symbol) => [symbol.uid, symbol.calls.status],
     );
-    expect(calls).toEqual([
-      ['none', 'none_found'],
-      ['found', 'found'],
-      ['unknown', 'unknown'],
-      ['truncated', 'truncated'],
-    ]);
+    expect(calls).toHaveLength(4);
+    expect(calls).toEqual(
+      expect.arrayContaining([
+        ['Function:none', 'none_found'],
+        ['Function:found', 'found'],
+        ['Function:unknown', 'unknown'],
+        ['Function:truncated', 'truncated'],
+      ]),
+    );
     expect((result.warnings as string[]).join(' ')).toContain(
       'Symbol context unavailable for unknown',
     );

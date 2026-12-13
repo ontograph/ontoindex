@@ -228,6 +228,33 @@ describe('backend context bounds', () => {
     });
   });
 
+  it('retries a class expansion after transient buffer exhaustion', async () => {
+    resolveMocks.resolveSymbolCandidates.mockResolvedValue({
+      kind: 'ok',
+      resolvedLabel: 'Class',
+      symbol: { id: 'class-1', name: 'User', type: 'Class', filePath: 'src/user.ts' },
+    });
+    let attempts = 0;
+    lbugMocks.executeParameterized.mockImplementation(async (_repo: string, query: string) => {
+      if (query.includes('MATCH (n)-[hm:CodeRelation]->(ctor:Constructor)')) {
+        if (++attempts === 1)
+          throw new Error('The buffer pool is full and no memory could be freed!');
+        return [{ relType: 'CALLS', uid: 'constructor-caller' }];
+      }
+      if (query.includes('MATCH (f:File)-[rel:CodeRelation]->(n)'))
+        return [{ relType: 'IMPORTS', uid: 'file-caller' }];
+      return [];
+    });
+    const { context } = await import('../../src/mcp/local/backend-context.js');
+    const result = (await context({ id: 'repo' }, { name: 'User' })) as any;
+    expect(attempts).toBe(2);
+    expect(result.incoming.calls).toHaveLength(1);
+    expect(result.incoming.imports).toHaveLength(1);
+    expect(result.contextCompleteness.missingReasons).not.toContain(
+      'class-incoming-constructor-query-failed',
+    );
+  });
+
   it('reports optional evidence query failures without marking results truncated', async () => {
     resolveMocks.resolveSymbolCandidates.mockResolvedValue({
       kind: 'ok',

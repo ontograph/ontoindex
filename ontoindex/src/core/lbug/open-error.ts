@@ -24,6 +24,42 @@ export function classifyLbugOpenDiagnostic(message: string): 'lock' | 'wal' | 'o
 
 const NATIVE_READ_FAILURE = /reading past the end of the file|cannot read from file/i;
 
+/** Retry only the native buffer-pool contention error, never other resource failures. */
+export function isLbugBufferPoolExhausted(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error);
+  return /buffer pool is full and no memory could be freed/i.test(message);
+}
+
+export async function retryLbugBufferPoolRead<T>(
+  operation: () => Promise<T>,
+  signal?: AbortSignal,
+): Promise<T> {
+  try {
+    return await operation();
+  } catch (error) {
+    if (!isLbugBufferPoolExhausted(error)) throw error;
+    if (signal?.aborted) throw error;
+    return operation();
+  }
+}
+
+/** Wait for siblings to release their buffers before retrying failed reads one at a time. */
+export async function settleLbugReads<T>(
+  operations: Array<() => Promise<T>>,
+  signal?: AbortSignal,
+): Promise<PromiseSettledResult<T>[]> {
+  const results = await Promise.allSettled(operations.map((operation) => operation()));
+  for (let index = 0; index < results.length; index++) {
+    const result = results[index];
+    if (result.status === 'rejected' && isLbugBufferPoolExhausted(result.reason)) {
+      if (signal?.aborted) continue;
+      const [retry] = await Promise.allSettled([operations[index]()]);
+      results[index] = retry;
+    }
+  }
+  return results;
+}
+
 export function classifyLbugOpenError(error: unknown): LbugOpenErrorKind {
   const message = error instanceof Error ? error.message : String(error);
   const code =

@@ -28,7 +28,8 @@
   ],
   "type": "module",
   "bin": {
-    "ontoindex": "dist/cli/index.js"
+    "ontoindex": "dist/cli/index.js",
+    "ontoindex-capture": "scripts/context-capture.mjs"
   },
   "files": [
     "LICENSE",
