@@ -32,6 +32,17 @@ afterEach(async () => {
 });
 
 describe('task context lexical retrieval', () => {
+  it('prefers a matching file name over the same match in a directory name', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'task-search-basename-'));
+    roots.push(root);
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    await fs.mkdir(path.join(root, 'invoice'));
+    await fs.mkdir(path.join(root, 'src'));
+    await fs.writeFile(path.join(root, 'invoice', 'other.ts'), 'export const value = 1;\n');
+    await fs.writeFile(path.join(root, 'src', 'invoice.ts'), 'export const value = 1;\n');
+    const result = await searchTaskFiles(root, 'invoice');
+    expect(result.files[0]?.path).toBe('src/invoice.ts');
+  });
   it('ranks an exact identifier above incidental stem matches', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'task-search-ident-'));
     roots.push(root);
@@ -55,6 +66,39 @@ describe('task context lexical retrieval', () => {
     ]);
     expect(taskSearchTerms('Git QA configuration')).toEqual(['git', 'qa', 'configuration']);
     expect(taskSearchTerms('HTTPRequestHandler')).toEqual(['http', 'request', 'handler']);
+  });
+
+  it('reserves terms for identifiers later in a long description', () => {
+    const terms = taskSearchTerms(
+      'alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform vector NewSettlementEngine',
+    );
+    expect(terms).toHaveLength(20);
+    expect(terms).toEqual(expect.arrayContaining(['new', 'settlement', 'engine']));
+  });
+
+  it('covers the tail of a long description without identifiers', () => {
+    const terms = taskSearchTerms(
+      'alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform vector zirconium thermostat',
+    );
+    expect(terms).toHaveLength(20);
+    expect(terms).toEqual(expect.arrayContaining(['zirconium', 'thermostat']));
+  });
+
+  it('ranks a specific tail match ahead of a generic match in a long description', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'task-search-tail-'));
+    roots.push(root);
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    await fs.mkdir(path.join(root, 'src'));
+    await fs.writeFile(path.join(root, 'src', 'generic.ts'), 'export const alpha = 1;\n');
+    await fs.writeFile(
+      path.join(root, 'src', 'zirconium-thermostat.ts'),
+      'export const zirconium = thermostat;\n',
+    );
+    const result = await searchTaskFiles(
+      root,
+      'alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima mike november oscar papa quebec romeo sierra tango uniform vector zirconium thermostat',
+    );
+    expect(result.files[0]?.path).toBe('src/zirconium-thermostat.ts');
   });
 
   it('finds English programming identifiers from Russian concepts without embeddings', async () => {
@@ -164,7 +208,8 @@ describe('task context lexical retrieval', () => {
       ).toHaveLength(1);
       expect(
         calls.args.filter(
-          (args) => args[0] === 'grep' && args[args.indexOf('-e') + 1] === 'paymen',
+          (args) =>
+            args[0] === 'grep' && args.includes('-l') && args[args.indexOf('-e') + 1] === 'paymen',
         ),
       ).toHaveLength(1);
       await fs.writeFile(path.join(root, 'src', 'paymen.ts'), 'changed\n');
@@ -176,11 +221,41 @@ describe('task context lexical retrieval', () => {
       );
       expect(
         calls.args.filter(
-          (args) => args[0] === 'grep' && args[args.indexOf('-e') + 1] === 'paymen',
+          (args) =>
+            args[0] === 'grep' && args.includes('-l') && args[args.indexOf('-e') + 1] === 'paymen',
         ),
       ).toHaveLength(2);
     } finally {
       calls.delay = false;
     }
+  });
+  it('attributes overlapping needles in one Git search and falls back for binary matches', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'task-search-batch-'));
+    roots.push(root);
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    await fs.writeFile(path.join(root, 'one.ts'), 'PAYMENT handler\n');
+    await fs.writeFile(path.join(root, 'two.ts'), 'handler alone\n');
+    calls.args = [];
+    const result = await searchTaskFiles(root, 'payment handler');
+    expect(result.files.find((f) => f.path === 'one.ts')?.contentTerms).toEqual([
+      'payment',
+      'handler',
+    ]);
+    expect(result.files.find((f) => f.path === 'two.ts')?.contentTerms).toEqual(['handler']);
+    expect(calls.args.filter((args) => args[0] === 'grep' && args.includes('-n'))).toHaveLength(1);
+    expect(
+      calls.args.filter(
+        (args) =>
+          args[0] === 'grep' &&
+          args.includes('-l') &&
+          ['paymen', 'handle'].includes(args[args.indexOf('-e') + 1]),
+      ),
+    ).toHaveLength(0);
+    await fs.writeFile(path.join(root, 'binary.bin'), Buffer.from('payment\0handler'));
+    const binary = await searchTaskFiles(root, 'payment handler');
+    expect(binary.files.find((f) => f.path === 'binary.bin')?.contentTerms).toEqual([
+      'payment',
+      'handler',
+    ]);
   });
 });

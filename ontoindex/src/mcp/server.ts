@@ -53,9 +53,11 @@ import {
 } from './shared/context-wire.js';
 import { TaskMemory } from './super/task-memory.js';
 import { normalizeContextAuto } from './super/context-auto.js';
+import { profileContext } from './super/context-perf.js';
 import type { ContextParams } from './super/context.js';
 import {
   SUPER_NAMES,
+  canProbeNamedTargets,
   isContextSourceOnlyRead,
   withPreparedSuperRead,
   type SuperTool,
@@ -1151,8 +1153,10 @@ export function createMCPServer(
                 return result;
               };
               const workspaceSourceOnlyRead =
-                name === 'gn_context' && isContextSourceOnlyRead(typedArgs) && workspaceRead;
-              const run = async (): Promise<unknown> => {
+                name === 'gn_context' &&
+                workspaceRead &&
+                (isContextSourceOnlyRead(typedArgs) || canProbeNamedTargets(typedArgs));
+              const executeRead = async (): Promise<unknown> => {
                 if (
                   !memoryAction &&
                   !taskAction &&
@@ -1173,6 +1177,9 @@ export function createMCPServer(
                 return execute();
               };
               const isContext = name === 'gn_context' && !options.full;
+              const run = isContext
+                ? () => profileContext(String(typedArgs.action), executeRead)
+                : executeRead;
               const baselineStore = isContext
                 ? await (automaticBaselines ??= import('./super/context.js').then(
                     ({ AutomaticReadBaselines }) => new AutomaticReadBaselines(),

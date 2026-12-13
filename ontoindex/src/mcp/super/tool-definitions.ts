@@ -231,7 +231,7 @@ export const ONTOINDEX_SUPER_TOOLS: ToolDefinition[] = [
             required: ['path'],
           },
           description:
-            'Up to 20 independent source reads: each target has a path and optionally one symbol, symbol_uid, or inclusive start_line and end_line. A path alone reads the full file. A target format must match its selector. Omit top-level format for mixed targets; full and slice also work with matching targets. Results share one budget and continue with action=read and the returned cursor. Anchors and read receipts require a standalone read.',
+            'Up to 20 independent source reads: each target has a path and optionally one symbol, symbol_uid, or inclusive start_line and optional end_line. Without end_line, the range ends at snapshot EOF. A path alone reads the full file. A target format must match its selector. Omit top-level format for mixed targets; full and slice also work with matching targets. Results share one budget and continue with action=read and the returned cursor. Anchors and read receipts require a standalone read.',
         },
         format: {
           type: 'string',
@@ -254,7 +254,11 @@ export const ONTOINDEX_SUPER_TOOLS: ToolDefinition[] = [
           minimum: 1,
           description: 'First line of a slice, inclusive.',
         },
-        end_line: { type: 'integer', minimum: 1, description: 'Last line of a slice, inclusive.' },
+        end_line: {
+          type: 'integer',
+          minimum: 1,
+          description: 'Last line of a slice, inclusive; omit to read through snapshot EOF.',
+        },
         literal: {
           type: 'string',
           description:
@@ -269,7 +273,7 @@ export const ONTOINDEX_SUPER_TOOLS: ToolDefinition[] = [
         force_read: {
           type: 'boolean',
           description:
-            'Recover previously delivered source or expand a compact context query within the requested response limits.',
+            'Recover previously delivered source, including all read targets, or expand a compact context query within the requested limits. Continue with the cursor alone.',
         },
         base_ref: {
           type: 'string',

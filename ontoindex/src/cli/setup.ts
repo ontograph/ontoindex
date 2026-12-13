@@ -18,6 +18,7 @@ import { getGitRoot } from '../storage/git.js';
 import { getGlobalDir } from '../storage/repo-manager.js';
 import {
   MCP_FRESHNESS_GATE_GUIDANCE,
+  MCP_CONTEXT_GUIDANCE,
   MCP_REPO_ROOT_PLACEHOLDER,
 } from '../mcp/freshness-guidance.js';
 
@@ -82,7 +83,7 @@ const ONTOINDEX_AGENT_GUIDANCE = `# OntoIndex
 When the user asks to use OntoIndex, or when code work depends on architecture,
 impact, review, routing, or graph context, use available OntoIndex MCP tools
 before claiming graph-backed analysis. Useful tools include \`search\`, \`inspect\`,
-\`impact\`, \`audit\`, and \`gn_diagnose\`. For diff review, use
+\`impact\`, \`audit\`, and \`gn_context\` when advertised. For diff review, use
 \`audit({action: "review_diff"})\`.
 
 Never claim OntoIndex was used unless an OntoIndex MCP call or \`ontoindex://\`
@@ -101,14 +102,13 @@ ${MCP_FRESHNESS_GATE_GUIDANCE}
 Run installed \`ontoindex analyze\` only for an explicitly requested index setup,
 rebuild, or maintenance task; never use it as the freshness gate.
 
-For graph-dependent code research or edits, pass the exact current worktree root
-as \`repo\` and use this order only after the freshness gate passes. If it blocks,
-report the missing graph evidence and inspect source directly:
+## Code context
 
-1. Explore/search -> \`inspect({action: "explore", repo: "${MCP_REPO_ROOT_PLACEHOLDER}", query: "concept"})\` or \`search\`
-2. Inspect/context -> \`inspect({action: "context", repo: "${MCP_REPO_ROOT_PLACEHOLDER}", target: "<symbol>"})\` for callers, callees, and execution flows
-3. Impact before edits -> \`impact({repo: "${MCP_REPO_ROOT_PLACEHOLDER}", action: "symbol", target: "symbol"})\`
-4. Verify diff before commit -> \`audit({action: "verify_diff", repo: "${MCP_REPO_ROOT_PLACEHOLDER}", scope: "branch"})\` to confirm scope
+${MCP_CONTEXT_GUIDANCE}
+
+- For missing caller or callee evidence use \`inspect({action: "context", repo: "${MCP_REPO_ROOT_PLACEHOLDER}", target: "<symbol>"})\`.
+- Before edits run \`impact({repo: "${MCP_REPO_ROOT_PLACEHOLDER}", action: "symbol", target: "symbol", direction: "upstream"})\`. Warn on HIGH/CRITICAL risk.
+- Before commit run \`audit({action: "verify_diff", repo: "${MCP_REPO_ROOT_PLACEHOLDER}", scope: "branch"})\` and check its result.
 
 The graph is never evidence while stale, blocked, degraded, or untrusted. Verify
 uncommitted and changed source directly.

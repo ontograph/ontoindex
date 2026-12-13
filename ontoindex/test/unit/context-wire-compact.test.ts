@@ -7,6 +7,155 @@ import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { createMCPServer } from '../../src/mcp/server.js';
 import { compactContextChecks, DeliveredSourceLines } from '../../src/mcp/shared/context-wire.js';
 
+it('reuses only delivered complete batch lines in the same scope and preserves recovery metadata', () => {
+  const tracker = new DeliveredSourceLines();
+  const scope = JSON.stringify(['/repo', 'task-a', 'workspace']);
+  const longLine = 'first ' + 'x'.repeat(250);
+  const batch = {
+    action: 'read',
+    continuationCursor: 'next',
+    warnings: ['more pages'],
+    results: [
+      {
+        action: 'read',
+        status: 'found',
+        format: 'slice',
+        path: 'a.ts',
+        targetIndex: 0,
+        lines: [
+          { line: 1, text: longLine },
+          { line: 2, text: 'partial', part: 1 },
+        ],
+      },
+      { status: 'error', path: 'bad.ts', error: 'unavailable' },
+    ],
+  };
+  tracker.delivered(scope, 'gn_context', batch);
+  const next = {
+    action: 'read',
+    continuationCursor: 'later',
+    warnings: ['warning'],
+    results: [
+      {
+        action: 'read',
+        status: 'found',
+        format: 'slice',
+        path: 'a.ts',
+        targetIndex: 0,
+        lines: [
+          { line: 1, text: longLine },
+          { line: 2, text: 'partial' },
+          { line: 3, text: 'new' },
+        ],
+      },
+      { status: 'error', path: 'bad.ts', error: 'unavailable' },
+    ],
+  };
+  const reused = tracker.suppress(scope, 'gn_context', next) as any;
+  expect(reused).toMatchObject({ continuationCursor: 'later', warnings: ['warning'] });
+  expect(reused.results[0]).toMatchObject({
+    targetIndex: 0,
+    lines: [
+      { line: 2, text: 'partial' },
+      { line: 3, text: 'new' },
+    ],
+    repeatedSource: { ranges: [{ startLine: 1, endLine: 1 }] },
+  });
+  expect(reused.results[0].repeatedSource.instruction).toContain('force_read');
+  expect(reused.results[1]).toEqual(next.results[1]);
+  expect(
+    tracker.suppress(JSON.stringify(['/repo', 'other-task', 'workspace']), 'gn_context', next),
+  ).toEqual(next);
+  expect(
+    tracker.suppress(JSON.stringify(['/repo', null, 'workspace']), 'gn_context', next),
+  ).toEqual(next);
+  expect(tracker.suppress(JSON.stringify(['/repo', '', 'workspace']), 'gn_context', next)).toEqual(
+    next,
+  );
+  const short = { ...next, results: [{ ...next.results[0], lines: [{ line: 3, text: 'new' }] }] };
+  tracker.delivered(scope, 'gn_context', short);
+  expect(tracker.suppress(scope, 'gn_context', short)).toEqual(short);
+  const compact = { ...next, results: [{ ...next.results[0], lines: [], linesText: '3|new' }] };
+  expect(tracker.suppress(scope, 'gn_context', compact)).toEqual(compact);
+  expect(
+    tracker.suppress(scope, 'gn_context', {
+      ...next,
+      results: [{ ...next.results[0], format: 'full' }],
+    }),
+  ).toMatchObject({ results: [{ lines: next.results[0].lines }] });
+  expect(
+    tracker.suppress(scope, 'gn_context', {
+      ...next,
+      results: [{ ...next.results[0], lines: [{ line: 1, text: 'changed' }] }],
+    }),
+  ).toMatchObject({ results: [{ lines: [{ line: 1, text: 'changed' }] }] });
+});
+
+it('reuses overlapping batch slices on the MCP wire and honors forced reads', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'wire-batch-reuse-'));
+  const registrations = vi.spyOn(Server.prototype, 'setRequestHandler');
+  try {
+    const longLine = 'two ' + 'x'.repeat(100);
+    const anotherLine = 'three ' + 'y'.repeat(100);
+    await fs.writeFile(path.join(root, 'a.ts'), `one\n${longLine}\n${anotherLine}\nfour\nfive\n`);
+    const backend = {
+      resolveRepo: async () => ({ id: 'fixture', name: 'fixture', repoPath: root }),
+      ensureRepoInitialized: async () => {},
+      callTool: async () => ({}),
+    };
+    const server = createMCPServer(backend as never);
+    const handler = registrations.mock.calls.find(
+      ([schema]) => schema === CallToolRequestSchema,
+    )![1] as any;
+    const call = async (
+      start: number,
+      end: number,
+      force_read = false,
+      task_id?: string | null,
+    ) => {
+      const response = await handler({
+        params: {
+          name: 'gn_context',
+          arguments: {
+            repo: 'fixture',
+            ...(task_id === null ? {} : { task_id: task_id ?? 'batch' }),
+            action: 'read',
+            force_read,
+            targets: [{ path: 'a.ts', start_line: start, end_line: end }],
+          },
+        },
+      });
+      expect(response.isError, JSON.stringify(response)).toBeFalsy();
+      return JSON.parse(response.content[0].text);
+    };
+    const first = await call(1, 3);
+    expect(JSON.stringify(first.results)).toContain('one');
+    const overlap = await call(2, 4);
+    expect(overlap.results[0], JSON.stringify({ first, overlap })).toMatchObject({
+      repeatedSource: { ranges: [{ startLine: 2, endLine: 3 }] },
+    });
+    expect(Buffer.byteLength(JSON.stringify(overlap.results[0]))).toBeLessThan(
+      Buffer.byteLength(JSON.stringify(first.results[0])),
+    );
+    expect(JSON.stringify(overlap.results)).toContain('four');
+    const forced = await call(2, 4, true);
+    expect(JSON.stringify(forced.results)).toContain(longLine);
+    expect(forced.results[0].repeatedSource).toBeUndefined();
+    await call(1, 3, false, null);
+    const anonymous = await call(2, 4, false, null);
+    expect(JSON.stringify(anonymous.results)).toContain(longLine);
+    expect(anonymous.results[0].repeatedSource).toBeUndefined();
+    await call(4, 5);
+    const short = await call(4, 5);
+    expect(JSON.stringify(short.results)).toContain('four');
+    expect(short.results[0].repeatedSource).toBeUndefined();
+    await server.close();
+  } finally {
+    registrations.mockRestore();
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
 it('shares recovery instructions and avoids repeating complete find context on the same page', () => {
   const tracker = new DeliveredSourceLines();
   const shared = 'const sharedImplementation = ' + 'x'.repeat(120);
@@ -39,6 +188,88 @@ it('shares recovery instructions and avoids repeating complete find context on t
   expect(Buffer.byteLength(JSON.stringify(compact))).toBeLessThan(
     Buffer.byteLength(JSON.stringify(result)) * 0.8,
   );
+});
+
+it('compacts delivered find lines only within the same scope and preserves changes', () => {
+  const tracker = new DeliveredSourceLines();
+  const scope = JSON.stringify(['/repo', 'task', 'committed']);
+  const match = (line: number, text: string) => ({
+    path: 'a.ts',
+    line,
+    text,
+    textComplete: true,
+    context: [],
+    read: { action: 'read', path: 'a.ts', start_line: line, end_line: line },
+  });
+  const original = {
+    action: 'find',
+    source: 'committed-index',
+    warnings: ['incomplete'],
+    continuationCursor: 'next',
+    matches: Array.from({ length: 10 }, (_, i) => match(i + 1, 'long source '.repeat(12))),
+  };
+  tracker.delivered(scope, 'gn_context', original);
+  const changed = { ...original, matches: [...original.matches, match(11, 'new source')] };
+  changed.matches[0] = match(1, 'changed source');
+  const compact = tracker.suppress(scope, 'gn_context', changed) as typeof changed & {
+    repeatedSource: { instruction: string };
+  };
+  expect(compact.matches[0].text).toBe('changed source');
+  expect(compact.matches[1]).toMatchObject({
+    path: 'a.ts',
+    line: 2,
+    repeatedSource: { reused: true },
+    read: original.matches[1].read,
+  });
+  expect(compact.matches[10].text).toBe('new source');
+  expect(compact.warnings).toEqual(['incomplete']);
+  expect(compact.continuationCursor).toBe('next');
+  expect(compact.repeatedSource.instruction).toContain('force_read');
+  expect(
+    tracker.suppress(JSON.stringify(['/repo', 'other', 'committed']), 'gn_context', changed),
+  ).toEqual(changed);
+  expect(
+    tracker.suppress(JSON.stringify(['/repo', 'task', 'workspace']), 'gn_context', changed),
+  ).toEqual(changed);
+  const short = { ...original, matches: [match(1, 'x')] };
+  tracker.delivered(scope, 'gn_context', short);
+  expect(tracker.suppress(scope, 'gn_context', short)).toEqual(short);
+});
+
+it('omits only recoverable discovery metadata and retains ambiguous or unmatched endpoints', () => {
+  const first = { uid: 'lead', name: 'service', path: 'src/entry/service.ts', line: 15 };
+  const second = { uid: 'other', path: 'src/entry/other.ts' };
+  const page = {
+    action: 'context',
+    query: 'service other',
+    searchTerms: ['service', 'other'],
+    symbols: [first],
+    relationships: [second],
+    excerpts: [{ content: '15: body' }],
+    navigation: { checks: [], paths: [[{ from: first, to: second, type: 'CALLS' }]] },
+    continuationCursor: 'next',
+    warnings: ['coverage incomplete'],
+  };
+  const compact = compactContextChecks(page);
+  expect(compact).toMatchObject({
+    navigation: {
+      paths: [[{ from: { uid: 'lead', line: 15 }, to: { uid: 'other' }, type: 'CALLS' }]],
+    },
+    symbols: page.symbols,
+    relationships: page.relationships,
+    excerpts: page.excerpts,
+    continuationCursor: 'next',
+    warnings: page.warnings,
+  });
+  expect(compact).not.toHaveProperty('searchTerms');
+  expect(JSON.stringify(compact).length).toBeLessThan(JSON.stringify(page).length);
+  const partial = {
+    ...page,
+    searchTerms: ['expanded'],
+    symbols: [],
+    relationships: [{ ...second, path: 'different' }],
+  };
+  expect(compactContextChecks(partial)).toEqual(partial);
 });
 
 it('retains the first source excerpt and edge while avoiding repeated check text', () => {

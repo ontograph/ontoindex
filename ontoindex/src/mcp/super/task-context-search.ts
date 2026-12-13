@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import path from 'node:path';
 import fs from 'node:fs/promises';
+import { countContext } from './context-perf.js';
 
 const exec = promisify(execFile);
 const STOP = new Set(
@@ -12,19 +13,40 @@ const STOP = new Set(
 
 /** Break prose and identifiers into searchable pieces, retaining distinctive words. */
 export function taskSearchTerms(query: string): string[] {
-  const pieces: string[] =
-    query
+  const split = (value: string): string[] =>
+    value
       .replace(/([A-Z]+)([A-Z][a-z])/g, '$1 $2')
       .replace(/([a-z\d])([A-Z])/g, '$1 $2')
       .match(/[\p{L}\p{N}]+/gu) ?? [];
-  return [
+  const normalize = (pieces: string[]) => [
     ...new Set(
       pieces
         .filter((word) => word.length >= 3 || /^[A-Z]{2}$/.test(word))
         .map((word) => word.toLowerCase())
         .filter((word) => !STOP.has(word)),
     ),
-  ].slice(0, 20);
+  ];
+  const terms = normalize(split(query));
+  if (terms.length <= 20) return terms;
+  const identifiers = query.match(/[\p{L}_][\p{L}\p{N}_]*/gu) ?? [];
+  const distinctive = normalize(
+    identifiers.filter((word) => /[a-z\d][A-Z]|_/.test(word)).flatMap(split),
+  );
+  // Keep the search bounded while sampling the whole description. Within each
+  // quarter prefer longer terms; IDF from actual repository matches is applied
+  // later. Identifier components get a small reservation, not the entire tail.
+  const selected = new Set(distinctive.slice(0, 4));
+  for (let quarter = 0; quarter < 4; quarter++) {
+    const start = Math.floor((terms.length * quarter) / 4);
+    const end = Math.floor((terms.length * (quarter + 1)) / 4);
+    const candidates = terms.slice(start, end).sort((a, b) => b.length - a.length);
+    for (const term of candidates.slice(0, 4)) selected.add(term);
+  }
+  for (const term of terms) {
+    if (selected.size >= 20) break;
+    selected.add(term);
+  }
+  return terms.filter((term) => selected.has(term)).slice(0, 20);
 }
 
 // Small, domain-independent programming vocabulary. Keep original words too:
@@ -69,6 +91,7 @@ function runGit(root: string, args: string[]): Promise<string> {
   const key = JSON.stringify([root, args]);
   const current = inFlight.get(key);
   if (current) return current;
+  countContext('git');
   const pending = exec('git', args, {
     cwd: root,
     encoding: 'utf8',
@@ -112,6 +135,7 @@ export async function searchTaskFiles(
   safePath: (value: string) => boolean = () => true,
 ): Promise<TaskSearchResult> {
   const terms = expandedTaskSearchTerms(query);
+  const longQuery = taskSearchTerms(query).length === 20;
   const warnings: string[] = [];
   const run = (args: string[]) => runGit(root, args);
   // Within this search, identical needles have identical results even when they
@@ -178,12 +202,67 @@ export async function searchTaskFiles(
       ],
     };
   }
+  // Attribute complete matching lines to every needle. Binary output, unusual
+  // encodings and large result sets are left to the original Git lookups.
+  const prefetch = async (needles: string[]) => {
+    // Only batch needles whose attribution we can reproduce with ASCII folding.
+    const unique = [...new Set(needles)].filter(
+      (n) => !lookups.has(n) && /^[a-zA-Z0-9_]+$/.test(n),
+    );
+    if (unique.length < 2) return;
+    const folded = unique.map((needle) => [needle, needle.toLowerCase()] as const);
+    try {
+      const raw = await run([
+        'grep',
+        '--no-color',
+        '--no-heading',
+        '--no-column',
+        '-n',
+        '-z',
+        '-i',
+        '-F',
+        ...(commit ? [] : ['--untracked', '--exclude-standard']),
+        ...unique.flatMap((n) => ['-e', n]),
+        ...(commit ? [commit] : []),
+        '--',
+      ]);
+      const found = new Map(unique.map((n) => [n, new Set<string>()]));
+      // Stream records from the bounded stdout string. A binary diagnostic or
+      // an ambiguous encoding must never be treated as an empty match set.
+      let start = 0;
+      while (start < raw.length) {
+        const end = raw.indexOf('\n', start);
+        if (end < 0) return;
+        const match = /^([^\0]+)\0(\d+)\0([^\0]*)$/.exec(raw.slice(start, end));
+        start = end + 1;
+        if (!match || /[\u0130\u0131\u017f\u212a\ufffd]/u.test(match[3])) return;
+        const file =
+          commit && match[1].startsWith(commit + ':')
+            ? match[1].slice(commit.length + 1)
+            : match[1];
+        const line = match[3].toLowerCase();
+        let attributed = false;
+        for (const [needle, term] of folded) {
+          if (!line.includes(term)) continue;
+          found.get(needle)!.add(file);
+          attributed = true;
+        }
+        if (!attributed) return;
+      }
+      for (const [needle, files] of found) lookups.set(needle, Promise.resolve(files));
+    } catch (error) {
+      if ((error as { code?: number }).code === 1)
+        for (const needle of unique) lookups.set(needle, Promise.resolve(new Set()));
+      // Other failures retain the per-needle warnings and timeout behavior.
+    }
+  };
   // Search distinctive word stems. Stems allow common inflections without claiming semantic equivalence.
   const matches = new Map<string, Set<string>>();
   const words: string[] = query.match(/[\p{L}_][\p{L}\p{N}_]*/gu) ?? [];
   const identifiers = [
     ...new Set(words.filter((word) => /[a-z\d][A-Z]|_/.test(word) && word.length >= 4)),
   ].slice(0, 8);
+  await prefetch([...terms.map(stem), ...identifiers]);
   for (let offset = 0; offset < terms.length; offset += 4) {
     await Promise.all(
       terms.slice(offset, offset + 4).map(async (term) => {
@@ -220,9 +299,13 @@ export async function searchTaskFiles(
       .replace(/([a-z\d])([A-Z])/g, '$1 $2')
       .toLowerCase();
     const pathTerms = terms.filter((term) => name.includes(stem(term)));
+    const basename = path.posix.basename(name);
+    const basenameTerms = pathTerms.filter((term) => basename.includes(stem(term)));
     const contentTerms = terms.filter((term) => matches.get(term)?.has(file));
     if (!pathTerms.length && !contentTerms.length) continue;
-    const weight = (term: string) => Math.log(1 + total / (1 + (matches.get(term)?.size ?? 0)));
+    const weight = (term: string) =>
+      Math.log(1 + total / (1 + (matches.get(term)?.size ?? 0))) *
+      (longQuery ? Math.min(1, term.length / 6) : 1);
     const exactIdentifiers = identifiers.filter(
       (identifier) =>
         exactMatches.get(identifier)?.has(file) ||
@@ -237,6 +320,7 @@ export async function searchTaskFiles(
     );
     const score =
       (pathTerms.reduce((sum, term) => sum + 2.5 * weight(term), 0) +
+        basenameTerms.reduce((sum, term) => sum + weight(term), 0) +
         contentTerms.reduce((sum, term) => sum + weight(term), 0) +
         exactScore) *
       (/\.(?:md|json|jsonl|html|css|map)$/i.test(file) ? 0.65 : 1);
@@ -263,6 +347,7 @@ export async function searchTaskFiles(
   const testMatches = new Map(
     scored.filter((item) => isTest(item.path)).map((item) => [item.path, item]),
   );
+  await prefetch(sourceNames);
   for (const sourceName of sourceNames) {
     let references = new Set<string>();
     try {

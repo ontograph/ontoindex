@@ -107,15 +107,14 @@ describe('generateAIContextFiles', () => {
 
     const content = await fs.readFile(path.join(tmpDir, 'CLAUDE.md'), 'utf-8');
 
-    // Concise ordered ladder: explore/search -> inspect -> impact -> verify-diff.
-    const explore = content.indexOf('1. **Explore/search**');
-    const inspect = content.indexOf('2. **Inspect context**');
-    const impact = content.indexOf('3. **Impact before edits**');
-    const verify = content.indexOf('4. **Verify scope before commit**');
-    expect(explore).toBeGreaterThan(-1);
-    expect(inspect).toBeGreaterThan(explore);
-    expect(impact).toBeGreaterThan(inspect);
-    expect(verify).toBeGreaterThan(impact);
+    expect(content).toContain('If `gn_context` is available');
+    expect(content).toContain('one `task_id` per task');
+    expect(content).toContain('`read` for known locations');
+    expect(content).toContain('Use `search` or `inspect` for gaps or as fallbacks');
+    expect(content).not.toContain('After the gate, in order');
+    expect(content).toContain('direction: "upstream"');
+    expect(content).toContain('Warn on HIGH/CRITICAL');
+    expect(content).toContain('action: "verify_diff"');
     const root = '<absolute exact current worktree root>';
     expect(content).toContain(
       `manage({action: "ensure_fresh", repo: "${root}", autoAnalyze: true})`,
@@ -134,7 +133,9 @@ describe('generateAIContextFiles', () => {
     expect(content).toContain('needsAnalysis: true');
     expect(content).toContain('Stale graph output is never evidence');
     expect(content).toContain('Check uncommitted changes against source and diff.');
-    expect(content).toContain('Do not use local wrappers or `ontoindex analyze` as a freshness gate');
+    expect(content).toContain(
+      'Do not use local wrappers or `ontoindex analyze` as a freshness gate',
+    );
     expect(content).toContain('Explicit maintenance only');
     expect(content).toContain('ontoindex analyze');
     expect(content).not.toContain('Use stale/refreshing results with freshness labels');
@@ -145,16 +146,10 @@ describe('generateAIContextFiles', () => {
   it('only names gn_* tools available in the core startup profile', async () => {
     await generateAIContextFiles(tmpDir, storagePath, 'TestProject', { nodes: 50 });
 
-    const coreTools = new Set([
-      'gn_help',
-      'gn_tool_contract',
-      'gn_diagnose',
-      'gn_ensure_fresh',
-      'gn_analyze_job',
-      'gn_quality_mode',
-    ]);
+    const coreTools = new Set(['gn_context']);
     for (const filename of ['AGENTS.md', 'CLAUDE.md']) {
       const content = await fs.readFile(path.join(tmpDir, filename), 'utf-8');
+      expect(content).toContain('`gn_context`');
       const hiddenTools = (content.match(/\bgn_[a-z_]+\b/g) || []).filter(
         (tool) => !coreTools.has(tool),
       );
@@ -388,7 +383,9 @@ This project is indexed by OntoIndex as **OldRealProject** (4 symbols, 5 relatio
     await fs.mkdir(storagePath, { recursive: true });
     const readFileSpy = vi
       .spyOn(fs, 'readFile')
-      .mockRejectedValueOnce(Object.assign(new Error('missing packaged skill'), { code: 'ENOENT' }));
+      .mockRejectedValueOnce(
+        Object.assign(new Error('missing packaged skill'), { code: 'ENOENT' }),
+      );
 
     try {
       await generateAIContextFiles(repoPath, storagePath, 'FallbackProject', { nodes: 1 });
@@ -408,7 +405,9 @@ This project is indexed by OntoIndex as **OldRealProject** (4 symbols, 5 relatio
     expect(fallback).toContain(
       'Do not use local wrappers or `ontoindex analyze` as a freshness gate',
     );
-    expect(fallback).toContain('Run installed `ontoindex analyze` only for an explicitly requested');
+    expect(fallback).toContain(
+      'Run installed `ontoindex analyze` only for an explicitly requested',
+    );
     expect(fallback).not.toContain('repo: "FallbackProject"');
   });
 

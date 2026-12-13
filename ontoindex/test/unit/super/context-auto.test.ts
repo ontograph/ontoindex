@@ -206,7 +206,8 @@ it('chooses bounded reads and preserves explicit v1 and cursors', async () => {
   ).toThrow();
   expect(() =>
     validateContextParams({ action: 'read', path: 'sample.ts', start_line: 1 }),
-  ).toThrow();
+  ).not.toThrow();
+  expect(() => validateContextParams({ action: 'read', path: 'sample.ts', end_line: 1 })).toThrow();
   expect(() =>
     validateContextParams({ action: 'read', cursor: 'cursor', task_id: 'task' }),
   ).not.toThrow();

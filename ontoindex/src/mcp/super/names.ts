@@ -92,6 +92,23 @@ const WORKSPACE_READ_SUPER_TOOLS = new Set<SuperTool>([
   'gn_docs',
 ]);
 
+/** A named target can use its own source. UIDs always require graph identity. */
+export function canProbeNamedTargets(args: Record<string, unknown>): boolean {
+  return (
+    args.action === 'read' &&
+    args.api_version !== 1 &&
+    args.read_mode !== 'committed' &&
+    ((Array.isArray(args.targets) &&
+      args.targets.some((t) => t?.symbol) &&
+      args.targets.every((t) => !t?.symbol_uid)) ||
+      (typeof args.symbol === 'string' &&
+        !args.symbol_uid &&
+        (args.format === 'symbol' ||
+          ((args.format === 'auto' || args.format === undefined) &&
+            !!(args.anchored || args.track_reads || args.known_read_receipt || args.force_read)))))
+  );
+}
+
 /** Identify source-only reads before any graph is prepared. */
 export function isContextSourceOnlyRead(args: Record<string, unknown>): boolean {
   if (args.action === 'find') return !args.within_symbol || !!args.cursor;
@@ -172,9 +189,9 @@ export async function withPreparedSuperRead<T>(
         (batchNeedsGraph || !isContextSourceOnlyRead(args) || args.read_mode === 'committed')));
   if (
     name === 'gn_context' &&
-    !args.cursor &&
     args.read_mode !== 'committed' &&
-    isUnresolvedAutoRead(args)
+    ((!args.cursor && (isUnresolvedAutoRead(args) || canProbeNamedTargets(args))) ||
+      (batch?.localSymbols && batchNeedsGraph && batchMode === 'workspace'))
   ) {
     try {
       return await withContextSourceOnlyProbe(operation);

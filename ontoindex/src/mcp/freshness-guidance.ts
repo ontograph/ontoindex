@@ -1,9 +1,10 @@
 export const MCP_REPO_ROOT_PLACEHOLDER = '<absolute exact current worktree root>';
 
-const ENSURE_FRESH_CALL =
-  `manage({action: "ensure_fresh", repo: "${MCP_REPO_ROOT_PLACEHOLDER}", autoAnalyze: true})`;
-const ANALYZE_JOB_CALL =
-  `manage({action: "analyze_job", repo: "${MCP_REPO_ROOT_PLACEHOLDER}", jobId: "<returned jobId>"})`;
+const ENSURE_FRESH_CALL = `manage({action: "ensure_fresh", repo: "${MCP_REPO_ROOT_PLACEHOLDER}", autoAnalyze: true})`;
+const ANALYZE_JOB_CALL = `manage({action: "analyze_job", repo: "${MCP_REPO_ROOT_PLACEHOLDER}", jobId: "<returned jobId>"})`;
+
+export const MCP_CONTEXT_GUIDANCE =
+  'If `gn_context` is available, reuse one `task_id` per task. Choose `context` for discovery, `find` for exact text, `symbol` for relationships or `read` for known locations. Group reads with `targets`. Expand only missing evidence. Use `search` or `inspect` for gaps or as fallbacks. Avoid duplicate lookups.';
 
 export const MCP_FRESHNESS_GATE_GUIDANCE = [
   '## Freshness gate',
@@ -21,5 +22,4 @@ export const MCP_FRESHNESS_GATE_GUIDANCE = [
   'Do not use local wrappers or `ontoindex analyze` as a freshness gate.',
 ].join('\n');
 
-export const MCP_FRESHNESS_GATE_HINT =
-  `Resolve the exact absolute current Git worktree root and call ${ENSURE_FRESH_CALL} before graph-dependent work. If submission is queued/reused, poll ${ANALYZE_JOB_CALL} until complete with exitCode 0, then recheck the same root. Require an existing index, available matching indexed/current HEADs, isStale=false, and trusted runtime. Block graph use when final status is blocked/failed/pending, stale/reindexing/refreshing, or needsAnalysis is true; a fresh index with no job is acceptable. Local CLI analyze is not the freshness gate.`;
+export const MCP_FRESHNESS_GATE_HINT = `Resolve the exact absolute current Git worktree root and call ${ENSURE_FRESH_CALL} before graph-dependent work. If submission is queued/reused, poll ${ANALYZE_JOB_CALL} until complete with exitCode 0, then recheck the same root. Require an existing index, available matching indexed/current HEADs, isStale=false, and trusted runtime. Block graph use when final status is blocked/failed/pending, stale/reindexing/refreshing, or needsAnalysis is true; a fresh index with no job is acceptable. Local CLI analyze is not the freshness gate.`;

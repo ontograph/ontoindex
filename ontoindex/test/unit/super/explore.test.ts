@@ -131,6 +131,30 @@ beforeEach(() => {
 // ---------------------------------------------------------------------------
 
 describe('gn_explore', () => {
+  it('keeps ranked identities without discarded graph enrichment for context', async () => {
+    const report = await gnExplore(
+      'test-repo',
+      {
+        query: 'read source',
+        includeSkeletons: false,
+        includeCitations: false,
+        profile: 'retrieval-diagnostics',
+      },
+      'context',
+    );
+    expect(report.topSymbols).toHaveLength(5);
+    expect(mockBackendQuery).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        include_skeleton: false,
+        include_citations: false,
+        retrieval_diagnostics: true,
+      }),
+    );
+    expect(mockExecuteParameterized).not.toHaveBeenCalled();
+    expect(mockGetFileSkeleton).not.toHaveBeenCalled();
+    expect(mockComputeGraphPath).not.toHaveBeenCalled();
+  });
   it.each([
     { format: 'json' as const },
     { format: 'files' as const },

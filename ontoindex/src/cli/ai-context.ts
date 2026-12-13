@@ -12,6 +12,7 @@ import { fileURLToPath } from 'url';
 import { type GeneratedSkillInfo } from './skill-gen.js';
 import {
   MCP_FRESHNESS_GATE_GUIDANCE,
+  MCP_CONTEXT_GUIDANCE,
   MCP_REPO_ROOT_PLACEHOLDER,
 } from '../mcp/freshness-guidance.js';
 
@@ -50,9 +51,7 @@ const ONTOINDEX_BLOCK_PATTERN =
  * - Exact tool commands with parameters — vague directives get ignored
  * - Self-review checklist — forces model to verify its own work
  */
-function generateOntoIndexContent(
-  generatedSkills?: GeneratedSkillInfo[],
-): string {
+function generateOntoIndexContent(generatedSkills?: GeneratedSkillInfo[]): string {
   const generatedRows =
     generatedSkills && generatedSkills.length > 0
       ? generatedSkills
@@ -76,17 +75,15 @@ Explicit maintenance only: \`ontoindex analyze\`.
 
 ## Always Do
 
-After the gate, in order (warn on HIGH/CRITICAL impact):
+${MCP_CONTEXT_GUIDANCE}
 
-1. **Explore/search** — \`search({action: "semantic", repo: "${MCP_REPO_ROOT_PLACEHOLDER}", query: "concept"})\`.
-2. **Inspect context** — \`inspect({action: "context", repo: "${MCP_REPO_ROOT_PLACEHOLDER}", target: "symbolName"})\`.
-3. **Impact before edits** — \`impact({action: "symbol", repo: "${MCP_REPO_ROOT_PLACEHOLDER}", target: "symbolName", direction: "upstream"})\`.
-4. **Verify scope before commit** — \`audit({action: "verify_diff", repo: "${MCP_REPO_ROOT_PLACEHOLDER}", scope: "all"})\`.
+- Before edits run \`impact({action: "symbol", repo: "${MCP_REPO_ROOT_PLACEHOLDER}", target: "symbolName", direction: "upstream"})\`. Warn on HIGH/CRITICAL risk.
+- Before commit run \`audit({action: "verify_diff", repo: "${MCP_REPO_ROOT_PLACEHOLDER}", scope: "all"})\` and check its result.
 
 ## Never Do
 
-- Never use \`impact\` before the gate or report blocked graph evidence as success.
-- Rename with MCP \`refactor\`, not find-and-replace. Claim \`verify_diff\` passed only if step 4 ran.
+- Never use \`impact\` before the gate or rely on stale graph evidence.
+- Use MCP \`refactor\` for renames. Never rename by find-and-replace.
 
 ## Resources
 

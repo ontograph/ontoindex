@@ -65,6 +65,48 @@ it('rejects invalid slice selectors', () => {
   expect(() =>
     validateContextParams({ action: 'read', path: 'a', format: 'full', start_line: 1 }),
   ).toThrow();
+  for (const selector of [{ end_line: 2 }, { start_line: 0 }, { start_line: 2, end_line: 0 }]) {
+    expect(() => validateContextParams({ action: 'read', path: 'a', ...selector })).toThrow();
+    expect(() =>
+      validateContextParams({ action: 'read', targets: [{ path: 'a', ...selector }] }),
+    ).toThrow();
+  }
+});
+
+it.each([
+  { action: 'read' as const },
+  { action: 'auto' as const },
+  { action: 'read' as const, format: 'slice' as const },
+  { action: 'auto' as const, format: 'slice' as const, force_read: true },
+])('continues an open slice through immutable snapshot EOF: %o', async (selector) => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ontoindex-open-slice-'));
+  roots.push(root);
+  const source = Array.from({ length: 60 }, (_, i) => `${i + 1} ${'ёлка'.repeat(12)}`);
+  const file = path.join(root, 'sample.ts');
+  await fs.writeFile(file, source.join('\n'));
+  const runtime: ContextRuntime = {
+    resolveRepo: async (id) => ({ id, repoPath: root }),
+    callTool: async () => ({}),
+  };
+  let page = await gnContext(
+    'fixture',
+    { ...selector, path: 'sample.ts', start_line: 3, budget_bytes: 1024 },
+    runtime,
+  );
+  const lines: Array<{ line: number; text: string }> = [];
+  await fs.writeFile(file, 'changed\n');
+  for (;;) {
+    expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(1024);
+    lines.push(...(page.lines as typeof lines));
+    if (!page.continuationCursor) break;
+    page = await gnContext(
+      'fixture',
+      { action: 'read', cursor: page.continuationCursor as string, budget_bytes: 1024 },
+      runtime,
+    );
+  }
+  expect(lines.map((line) => line.line)).toEqual(source.slice(2).map((_, i) => i + 3));
+  expect(lines.map((line) => line.text)).toEqual(source.slice(2));
 });
 
 it('finds a literal across UTF-8 source parts and reports the first-match limitation', async () => {
@@ -253,10 +295,12 @@ it('reads the exact seed and directly related symbol, and reports unsafe graph p
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'ontoindex-related-'));
   roots.push(root);
   await fs.writeFile(path.join(root, 'sample.ts'), 'function seed() {}\nfunction caller() {}\n');
+  const calls: string[] = [];
   const runtime: ContextRuntime = {
     resolveRepo: async (id) => ({ id, repoPath: root }),
     callTool: async (_tool, raw) => {
       const { uid } = raw as { uid: string };
+      calls.push(uid);
       return {
         status: 'found',
         symbol: {
@@ -286,6 +330,7 @@ it('reads the exact seed and directly related symbol, and reports unsafe graph p
     runtime,
   );
   expect(result.format).toBe('related');
+  expect(calls).toEqual(['seed', 'caller']);
   expect(result.warnings).toContainEqual(expect.stringContaining('1 related symbols were omitted'));
   expect(result.results).toEqual(
     expect.arrayContaining([

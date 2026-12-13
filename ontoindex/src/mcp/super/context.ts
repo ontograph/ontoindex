@@ -8,12 +8,21 @@ import path from 'node:path';
 import { finished } from 'node:stream/promises';
 import { promisify } from 'node:util';
 import { gnExplore, type ExploreReport } from './explore.js';
+import { mapLimited } from './map-limited.js';
+import { countContext, profileContext, timeContext } from './context-perf.js';
 import { searchTaskFiles } from './task-context-search.js';
+import {
+  prioritizeMatchingTest,
+  promoteContextExcerpt,
+  selectAdditionalLexicalPath,
+  selectContextExcerptAnchor,
+} from './context-excerpt-selection.js';
 import { normalizeContextAuto } from './context-auto.js';
 import { findContext, isSafeFindScope } from './context-find.js';
 import { compactOutput } from './context-output.js';
 import { declarationHeader } from './declaration-header.js';
-import { requireContextGraphIfProbing } from './context-admission.js';
+import { ContextGraphRequired, probingContextSource } from './context-admission.js';
+import type { DefinitionIndex, LocalDefinition } from './workspace-symbols.js';
 import {
   getBatchRead,
   saveBatchRead,
@@ -206,6 +215,21 @@ export function adaptiveContextTokenBudget(params: ContextParams): number {
 
 /** Remove only mechanically generated explanations, preserving source and evidence. */
 function compactContextReasons(result: Record<string, unknown>): void {
+  for (const items of [result.files, result.tests]) {
+    if (!Array.isArray(items)) continue;
+    for (const item of items) {
+      if (item?.reason === 'Related graph node is in a conventional test/spec path.')
+        item.reason = 'Graph test candidate.';
+    }
+  }
+  if (Array.isArray(result.symbols))
+    for (const item of result.symbols) {
+      if (
+        item?.calls?.scope ===
+        'direct CALLS edges in this symbol-context response; no transitive call graph claim'
+      )
+        item.calls.scope = 'Direct CALLS in this response only.';
+    }
   if (Array.isArray(result.tests))
     for (const test of result.tests) {
       if (
@@ -241,6 +265,7 @@ interface ReadSnapshot {
   binary: boolean;
   byteLength: number;
   totalLines: number;
+  lineCheckpoints: Array<{ line: number; offset: number }>;
   sha256: string;
   source: 'working-tree' | 'committed-index';
   indexedCommit?: string;
@@ -760,8 +785,7 @@ export function validateContextParams(params: ContextParams): void {
         params.end_line !== undefined ||
         params.context_lines !== undefined ||
         params.track_reads ||
-        params.known_read_receipt ||
-        params.force_read
+        params.known_read_receipt
       )
         throw new Error(
           'targets require 1 to 20 independent reads without conflicting selectors or receipts. Example: {action:"read",targets:[{path:"a.ts",start_line:1,end_line:2}]}.',
@@ -798,12 +822,12 @@ export function validateContextParams(params: ContextParams): void {
         if (
           hasRange &&
           (!Number.isSafeInteger(target.start_line) ||
-            !Number.isSafeInteger(target.end_line) ||
             target.start_line! < 1 ||
-            target.end_line! < target.start_line!)
+            (target.end_line !== undefined &&
+              (!Number.isSafeInteger(target.end_line) || target.end_line < target.start_line!)))
         )
           throw new Error(
-            'Each target line range requires positive start_line and end_line, with end_line >= start_line.',
+            'Each target line range requires a positive start_line and, if supplied, end_line >= start_line.',
           );
       }
     }
@@ -876,12 +900,12 @@ export function validateContextParams(params: ContextParams): void {
       (params.format === 'slice' ||
         (automatic && (params.start_line !== undefined || params.end_line !== undefined))) &&
       (!Number.isSafeInteger(params.start_line) ||
-        !Number.isSafeInteger(params.end_line) ||
         params.start_line! < 1 ||
-        params.end_line! < params.start_line!)
+        (params.end_line !== undefined &&
+          (!Number.isSafeInteger(params.end_line) || params.end_line < params.start_line!)))
     )
       throw new Error(
-        'format=slice requires positive integer start_line and end_line, with end_line >= start_line.',
+        'format=slice requires a positive integer start_line and, if supplied, end_line >= start_line.',
       );
     if (
       params.format !== 'slice' &&
@@ -1017,6 +1041,25 @@ export async function gnContext(
   runtime: ContextRuntime,
   options?: ContextDispatchOptions,
 ): Promise<Record<string, unknown>> {
+  return profileContext(params.action, () => {
+    const measured: ContextRuntime = {
+      resolveRepo: (id) => runtime.resolveRepo(id),
+      getPinnedCommittedGeneration: runtime.getPinnedCommittedGeneration?.bind(runtime),
+      callTool: (method, args) => {
+        countContext('graphCalls');
+        return timeContext('graph.' + method, () => runtime.callTool(method, args));
+      },
+    };
+    return timeContext('dispatch', () => executeContext(repoId, params, measured, options));
+  });
+}
+
+async function executeContext(
+  repoId: string,
+  params: ContextParams,
+  runtime: ContextRuntime,
+  options?: ContextDispatchOptions,
+): Promise<Record<string, unknown>> {
   params = normalizeContextAuto(params);
   validateContextParams(params);
   const releaseCursorProtection = protectActiveContextCursor(params);
@@ -1121,7 +1164,9 @@ export async function gnContext(
           repoPath,
           targets: params.targets,
           index: 0,
+          localSymbols: probingContextSource(),
           readMode: params.read_mode,
+          forceRead: params.force_read === true,
           format: params.format === 'auto' ? 'auto' : 'symbol',
           memo: new Map(),
           cursors: new Map(),
@@ -1177,6 +1222,7 @@ export async function gnContext(
       }
     }
     let autoRelated = false;
+    let automaticSnapshot: ReadSnapshot | undefined;
     if (
       params.action === 'read' &&
       (params.format === 'auto' || (params.format === undefined && params.api_version !== 1))
@@ -1218,8 +1264,7 @@ export async function gnContext(
             requestedTokens,
             snapshot,
           );
-        await removeReadSnapshot(snapshot);
-        requireContextGraphIfProbing();
+        automaticSnapshot = snapshot;
         format = 'signatures';
       }
       params = { ...params, format };
@@ -1273,6 +1318,7 @@ export async function gnContext(
         budget,
         requestedBytes,
         requestedTokens,
+        probingContextSource() ? new Map<string, DefinitionIndex>() : undefined,
       );
     if (params.action === 'read' && (params.format === 'slice' || params.format === 'focus'))
       return buildSliceRead(
@@ -1288,7 +1334,7 @@ export async function gnContext(
       params.action === 'context'
         ? await buildContext(repo, repoPath, params, runtime)
         : params.action === 'read'
-          ? await buildRead(repo, repoPath, params, runtime)
+          ? await buildRead(repo, repoPath, params, runtime, automaticSnapshot)
           : await buildChanges(repo, repoPath, params);
     const complete = structuredClone(result);
     const compact =
@@ -1533,14 +1579,21 @@ async function buildContext(
   let report: ExploreReport;
   let graphFailed = false;
   try {
-    report = (await gnExplore(repo.id, {
-      query: params.query as string,
-      depth: 'balanced',
-      includeSkeletons: false,
-      includeCitations: false,
-      profile: 'retrieval-diagnostics',
-      ...(params.read_mode ? { read_mode: params.read_mode as 'committed' } : {}),
-    })) as ExploreReport;
+    countContext('graphCalls');
+    report = await timeContext('explore', () =>
+      gnExplore(
+        repo.id,
+        {
+          query: params.query as string,
+          depth: 'balanced',
+          includeSkeletons: false,
+          includeCitations: false,
+          profile: 'retrieval-diagnostics',
+          ...(params.read_mode ? { read_mode: params.read_mode as 'committed' } : {}),
+        },
+        'context',
+      ),
+    );
     warnings.push(...report.warnings);
   } catch (error) {
     graphFailed = true;
@@ -1569,22 +1622,46 @@ async function buildContext(
     rankedSymbols.map((symbol) => normalizeSafePath(symbol.filePath)).filter(Boolean),
   );
   const sourceSnapshots = new Map<string, ReadSnapshot>();
-  const lexical =
-    params.read_mode === 'committed' && !committedSource
-      ? {
-          files: [],
-          tests: [],
-          terms: [],
-          warnings: [
-            'Independent committed search skipped because the indexed commit could not be verified.',
-          ],
+  const [lexical, details] = await Promise.all([
+    timeContext('lexical', async () =>
+      params.read_mode === 'committed' && !committedSource
+        ? {
+            files: [],
+            tests: [],
+            terms: [],
+            warnings: [
+              'Independent committed search skipped because the indexed commit could not be verified.',
+            ],
+          }
+        : searchTaskFiles(
+            repoPath,
+            params.query as string,
+            committedSource?.commit,
+            (value) => normalizeSafePath(value) !== null,
+          ),
+    ),
+    timeContext('rankedSymbols', () =>
+      mapLimited(rankedSymbols, 2, async (ranked) => {
+        if (!normalizeSafePath(ranked.filePath)) return {};
+        try {
+          return {
+            detail: asRecord(
+              await runtime.callTool('context', {
+                repo: repoPath,
+                uid: ranked.nodeId,
+                include_content: false,
+                ...(params.read_mode === 'committed' ? { read_mode: 'committed' } : {}),
+              }),
+            ),
+          };
+        } catch (error) {
+          return {
+            warning: `Symbol context unavailable for ${ranked.name || ranked.nodeId}: ${errorText(error)}.`,
+          };
         }
-      : await searchTaskFiles(
-          repoPath,
-          params.query as string,
-          committedSource?.commit,
-          (value) => normalizeSafePath(value) !== null,
-        );
+      }),
+    ),
+  ]);
   warnings.push(...lexical.warnings);
 
   try {
@@ -1612,21 +1689,8 @@ async function buildContext(
         source: 'graph-index',
       };
 
-      let detail: Record<string, unknown> | undefined;
-      try {
-        detail = asRecord(
-          await runtime.callTool('context', {
-            repo: repoPath,
-            uid: ranked.nodeId,
-            include_content: false,
-            ...(params.read_mode === 'committed' ? { read_mode: 'committed' } : {}),
-          }),
-        );
-      } catch (error) {
-        warnings.push(
-          `Symbol context unavailable for ${ranked.name || ranked.nodeId}: ${errorText(error)}.`,
-        );
-      }
+      const { detail, warning } = details[rankIndex];
+      if (warning) warnings.push(warning);
       const resolved = asRecord(detail?.symbol);
       const startLine = graphSourceLine(
         resolved?.startLine,
@@ -1962,7 +2026,12 @@ async function buildContext(
       relationships,
       tests,
     });
-    const lead = leadingFiles[0]?.path;
+    const rankedLead = leadingFiles[0]?.path;
+    const lead =
+      excerpts.some((item) => item.path === rankedLead) && rankedSymbols.length
+        ? (selectAdditionalLexicalPath(lexical.files, excerpts, params.query as string) ??
+          rankedLead)
+        : rankedLead;
     if (
       typeof lead === 'string' &&
       !excerpts.some((item) => item.path === lead) &&
@@ -1980,19 +2049,8 @@ async function buildContext(
         }
         if (!source.binary && source.totalLines) {
           const sample = await readSnapshotLines(source, 1, Math.min(source.totalLines, 200), 1);
-          const needles = lexical.terms.map((term) => term.slice(0, 6));
-          const score = (line: Record<string, unknown>) => {
-            const text = String(line.text ?? '').toLowerCase();
-            return (
-              needles.filter((term) => text.includes(term)).length * 2 +
-              (/\b(?:function|class|def|func|fn|public|private|export)\b/.test(text) ? 1 : 0)
-            );
-          };
-          const best = sample.lines.reduce<Record<string, unknown> | undefined>(
-            (a, b) => (!a || score(b) > score(a) ? b : a),
-            undefined,
-          );
-          if (best && score(best) > 0) {
+          const best = selectContextExcerptAnchor(sample.lines, lexical.terms);
+          if (best) {
             const start = Math.max(1, Number(best.line) - 1);
             const end = Math.min(source.totalLines, start + 7);
             const window = await readSnapshotLines(source, start, end, 1);
@@ -2089,6 +2147,7 @@ async function buildContext(
     (a, b) => (fileRanks.get(a.path) ?? Infinity) - (fileRanks.get(b.path) ?? Infinity),
   );
   excerpts.push(...additionalExcerpts);
+  promoteContextExcerpt(excerpts, rankedFiles, params.query as string, lexical.terms);
   return {
     version: 1,
     action: 'context',
@@ -2123,7 +2182,11 @@ async function buildContext(
     files: rankedFiles,
     symbols: orderedSymbols,
     relationships: orderedRelationships,
-    tests: dedupeRecords(tests, (row) => `${row.path}`),
+    tests: prioritizeMatchingTest(
+      dedupeRecords(tests, (row) => `${row.path}`),
+      lexical.tests,
+      rankedFiles[0]?.path,
+    ),
     excerpts,
     warnings: uniqueStrings(warnings),
     truncation: {
@@ -2653,10 +2716,11 @@ interface SnapshotLineRange {
 
 async function findSnapshotLineRange(
   input: FileHandle,
-  byteLength: number,
+  snapshot: ReadSnapshot,
   firstLine: number,
   lastLine: number,
 ): Promise<{ startByte: number; endByte: number } | undefined> {
+  const { byteLength } = snapshot;
   if (
     firstLine < 1 ||
     lastLine < firstLine ||
@@ -2664,10 +2728,18 @@ async function findSnapshotLineRange(
     byteLength === 0
   )
     return undefined;
-  let line = 1;
-  let startByte = firstLine === 1 ? 0 : undefined;
+  let low = 0;
+  let high = snapshot.lineCheckpoints.length;
+  while (low < high) {
+    const mid = Math.floor((low + high) / 2);
+    if (snapshot.lineCheckpoints[mid].line <= firstLine) low = mid + 1;
+    else high = mid;
+  }
+  const checkpoint = snapshot.lineCheckpoints[Math.max(0, low - 1)] ?? { line: 1, offset: 0 };
+  let line = checkpoint.line;
+  let startByte = firstLine === line ? checkpoint.offset : undefined;
   const buffer = Buffer.alloc(64 * 1024);
-  let position = 0;
+  let position = checkpoint.offset;
   while (position < byteLength) {
     const { bytesRead } = await input.read(
       buffer,
@@ -2676,6 +2748,7 @@ async function findSnapshotLineRange(
       position,
     );
     if (bytesRead === 0) break;
+    countContext('rangeBytes', bytesRead);
     for (let index = 0; index < bytesRead; index += 1) {
       if (buffer[index] !== 0x0a) continue;
       const afterNewline = position + index + 1;
@@ -2698,7 +2771,7 @@ async function readSnapshotLines(
   if (lastLine < firstLine || firstLine < 1) return { lines: [], truncated: false };
   const input = await fs.open(snapshot.contentPath, 'r');
   try {
-    const range = await findSnapshotLineRange(input, snapshot.byteLength, firstLine, lastLine);
+    const range = await findSnapshotLineRange(input, snapshot, firstLine, lastLine);
     if (!range) return { lines: [], truncated: false };
     let state: ReadPageCursorState = {
       snapshotId: snapshot.id,
@@ -3510,12 +3583,15 @@ async function buildRead(
   repoPath: string,
   params: ContextParams,
   runtime: ContextRuntime,
+  capturedSnapshot?: ReadSnapshot,
 ): Promise<Record<string, unknown>> {
   const readMode = params.read_mode ?? 'workspace';
+  let discard = false;
   const snapshot =
-    readMode === 'committed'
+    capturedSnapshot ??
+    (readMode === 'committed'
       ? await createCommittedReadSnapshot(repo, repoPath, params.path as string, runtime)
-      : await createWorkspaceReadSnapshot(repoPath, params.path as string);
+      : await createWorkspaceReadSnapshot(repoPath, params.path as string));
   snapshot.activeReaders += 1;
   touchReadSnapshot(snapshot);
   try {
@@ -3536,28 +3612,67 @@ async function buildRead(
 
     let outline: Record<string, unknown> = {};
     const ranked: unknown[] = [];
-    try {
-      let offset = 0;
-      for (;;) {
-        outline =
-          asRecord(
-            await runtime.callTool('repomap', {
-              repo: repoPath,
-              focus: [snapshot.filePath],
-              format: 'outline',
-              focus_only: true,
-              focus_offset: offset,
-              token_budget: params.token_budget ?? DEFAULT_TOKEN_BUDGET,
-            }),
-          ) ?? {};
-        if (outline.error) throw new Error(String(outline.error));
-        if (Array.isArray(outline.symbols)) ranked.push(...outline.symbols);
-        if (outline.next_focus_offset === undefined) break;
-        const nextOffset = outline.next_focus_offset;
-        if (!Number.isSafeInteger(nextOffset) || (nextOffset as number) <= offset) {
-          throw new Error('Invalid focused outline continuation.');
+    let localOutline = false;
+    if (capturedSnapshot && probingContextSource()) {
+      try {
+        if (snapshot.byteLength <= 1024 * 1024) {
+          const { workspaceDefinitions } = await import('./workspace-symbols.js');
+          const definitions = await workspaceDefinitions(snapshot.filePath, snapshot.contentPath);
+          if (
+            definitions.size &&
+            [...definitions.values()].every(
+              (d) =>
+                d &&
+                d.startLine > 0 &&
+                d.endLine >= d.startLine &&
+                d.endLine <= snapshot.totalLines,
+            )
+          ) {
+            for (const [name, definition] of definitions)
+              ranked.push({
+                name,
+                type: definition!.kind,
+                startLine: definition!.startLine,
+                endLine: definition!.endLine,
+              });
+            localOutline = true;
+          }
         }
-        offset = nextOffset as number;
+      } catch {
+        // Unsupported or malformed syntax must use the prepared graph.
+      }
+      if (!localOutline) {
+        discard = true;
+        throw new ContextGraphRequired();
+      }
+    }
+    try {
+      if (!localOutline) {
+        const { withRepomapFocusCache } = await import('../local/backend-repomap.js');
+        await withRepomapFocusCache(async () => {
+          let offset = 0;
+          for (;;) {
+            outline =
+              asRecord(
+                await runtime.callTool('repomap', {
+                  repo: repoPath,
+                  focus: [snapshot.filePath],
+                  format: 'outline',
+                  focus_only: true,
+                  focus_offset: offset,
+                  token_budget: params.token_budget ?? DEFAULT_TOKEN_BUDGET,
+                }),
+              ) ?? {};
+            if (outline.error) throw new Error(String(outline.error));
+            if (Array.isArray(outline.symbols)) ranked.push(...outline.symbols);
+            if (outline.next_focus_offset === undefined) break;
+            const nextOffset = outline.next_focus_offset;
+            if (!Number.isSafeInteger(nextOffset) || (nextOffset as number) <= offset) {
+              throw new Error('Invalid focused outline continuation.');
+            }
+            offset = nextOffset as number;
+          }
+        });
       }
     } catch (error) {
       return {
@@ -3572,16 +3687,12 @@ async function buildRead(
     for (const item of ranked) {
       const indexed = asRecord(item);
       if (!indexed) continue;
-      const startLine = graphSourceLine(
-        indexed.startLine,
-        snapshot.filePath,
-        indexed.type ?? indexed.kind,
-      );
-      const endLine = graphSourceLine(
-        indexed.endLine,
-        snapshot.filePath,
-        indexed.type ?? indexed.kind,
-      );
+      const startLine = localOutline
+        ? (indexed.startLine as number)
+        : graphSourceLine(indexed.startLine, snapshot.filePath, indexed.type ?? indexed.kind);
+      const endLine = localOutline
+        ? (indexed.endLine as number)
+        : graphSourceLine(indexed.endLine, snapshot.filePath, indexed.type ?? indexed.kind);
       if (!startLine || !endLine) continue;
       const lastLine = Math.min(
         snapshot.totalLines,
@@ -3626,7 +3737,7 @@ async function buildRead(
     return {
       ...common,
       status: symbols.length > 0 ? 'found' : 'unavailable',
-      outlineSource: `indexed-ranges-over-${readMode}-source`,
+      outlineSource: localOutline ? 'workspace-syntax' : `indexed-ranges-over-${readMode}-source`,
       symbols,
       warnings: uniqueStrings(warnings),
       truncation: {
@@ -3636,7 +3747,8 @@ async function buildRead(
     };
   } finally {
     snapshot.activeReaders = Math.max(0, snapshot.activeReaders - 1);
-    touchReadSnapshot(snapshot);
+    if (discard) await removeReadSnapshot(snapshot);
+    else touchReadSnapshot(snapshot);
   }
 }
 
@@ -3686,6 +3798,7 @@ async function buildRelatedRead(
     },
   ];
   const warnings: string[] = [];
+  let seedDetail: Record<string, unknown> | undefined;
   try {
     const detail =
       asRecord(
@@ -3706,6 +3819,7 @@ async function buildRelatedRead(
         'Related symbols unavailable because the requested symbol did not resolve exactly in this file.',
       );
     } else {
+      seedDetail = detail;
       const seen = new Set([String(symbol?.uid ?? '')]);
       let omitted = 0;
       for (const direction of ['incoming', 'outgoing'] as const) {
@@ -3754,6 +3868,7 @@ async function buildRelatedRead(
       warnings,
       memo: new Map(),
       cursors: new Map(),
+      seedDetail,
     },
     runtime,
     budget,
@@ -3782,6 +3897,12 @@ async function buildBatchRead(
   const results = result.results as Array<Record<string, unknown>>;
   let index = state.index;
   let childCursor = state.childCursor;
+  const definitions =
+    state.localSymbols && probingContextSource() ? new Map<string, DefinitionIndex>() : undefined;
+  const sources: WorkspaceSnapshotCache = new Map();
+  // Only an initial probe loses its memo on graph fallback. Continuations
+  // share theirs with earlier cursors and must retain those snapshots.
+  const provisional = definitions && !state.cursors.size ? new Set<ReadSnapshot>() : undefined;
   batch: while (index < state.targets.length) {
     let remaining = budget - Buffer.byteLength(JSON.stringify(result), 'utf8') - 80;
     if (remaining < 700 && results.length) break;
@@ -3815,6 +3936,15 @@ async function buildBatchRead(
                 ...target,
                 read_mode: state.readMode,
               };
+              const shared =
+                state.readMode !== 'committed'
+                  ? await createWorkspaceReadSnapshot(
+                      repoPath,
+                      target.path,
+                      sources,
+                      !state.forceRead,
+                    )
+                  : undefined;
               const first =
                 format === 'symbol'
                   ? await buildSymbolRead(
@@ -3825,6 +3955,9 @@ async function buildBatchRead(
                       4096,
                       requestedBytes,
                       requestedTokens,
+                      definitions,
+                      shared,
+                      index === 0 ? state.seedDetail : undefined,
                     )
                   : format === 'slice'
                     ? await buildSliceRead(
@@ -3835,6 +3968,7 @@ async function buildBatchRead(
                         4096,
                         requestedBytes,
                         requestedTokens,
+                        shared,
                       )
                     : await buildFullRead(
                         repo,
@@ -3844,11 +3978,13 @@ async function buildBatchRead(
                         4096,
                         requestedBytes,
                         requestedTokens,
+                        shared,
                       );
               const snapshot =
                 typeof first.snapshotId === 'string'
                   ? readSnapshots.get(first.snapshotId)
                   : undefined;
+              if (snapshot) provisional?.add(snapshot);
               const plan = snapshot?.readPlan;
               const startCursor =
                 snapshot && (plan || format === 'full')
@@ -3895,6 +4031,7 @@ async function buildBatchRead(
         }
       } catch (error) {
         if (results.length && /budget_bytes|cannot fit/.test(errorText(error))) break batch;
+        if (provisional) await Promise.all([...provisional].map(removeReadSnapshot));
         throw error;
       }
       const next =
@@ -3947,12 +4084,14 @@ async function buildSliceRead(
   budget: number,
   requestedBytes: number,
   requestedTokens: number,
+  existingSnapshot?: ReadSnapshot,
 ): Promise<Record<string, unknown>> {
   const mode = params.read_mode ?? 'workspace';
   const snapshot =
-    mode === 'committed'
+    existingSnapshot ??
+    (mode === 'committed'
       ? await createCommittedReadSnapshot(repo, repoPath, params.path as string, runtime)
-      : await createWorkspaceReadSnapshot(repoPath, params.path as string);
+      : await createWorkspaceReadSnapshot(repoPath, params.path as string));
   await prepareAnchors(snapshot, params);
   snapshot.activeReaders += 1;
   touchReadSnapshot(snapshot);
@@ -3972,7 +4111,7 @@ async function buildSliceRead(
         requestedTokens,
       );
     let startLine = params.start_line as number;
-    let requestedEnd = params.end_line as number;
+    let requestedEnd = params.end_line ?? snapshot.totalLines;
     if (format === 'focus') {
       const input = await fs.open(snapshot.contentPath, 'r');
       let state: ReadPageCursorState = {
@@ -4021,7 +4160,7 @@ async function buildSliceRead(
     const input = await fs.open(snapshot.contentPath, 'r');
     let range: { startByte: number; endByte: number } | undefined;
     try {
-      range = await findSnapshotLineRange(input, snapshot.byteLength, startLine, endLine);
+      range = await findSnapshotLineRange(input, snapshot, startLine, endLine);
     } finally {
       await input.close();
     }
@@ -4079,12 +4218,16 @@ async function buildSymbolRead(
   budget: number,
   requestedBytes: number,
   requestedTokens: number,
+  definitions?: Map<string, DefinitionIndex>,
+  existingSnapshot?: ReadSnapshot,
+  seedDetail?: Record<string, unknown>,
 ): Promise<Record<string, unknown>> {
   const readMode = params.read_mode ?? 'workspace';
   const snapshot =
-    readMode === 'committed'
+    existingSnapshot ??
+    (readMode === 'committed'
       ? await createCommittedReadSnapshot(repo, repoPath, params.path as string, runtime)
-      : await createWorkspaceReadSnapshot(repoPath, params.path as string);
+      : await createWorkspaceReadSnapshot(repoPath, params.path as string));
   await prepareAnchors(snapshot, params);
   snapshot.activeReaders += 1;
   touchReadSnapshot(snapshot);
@@ -4101,17 +4244,42 @@ async function buildSymbolRead(
       return fitPackageBudget(result, budget, requestedBytes, requestedTokens);
     }
 
+    let local: LocalDefinition | null | undefined;
+    if (definitions && readMode === 'workspace' && params.symbol && !params.symbol_uid) {
+      const key = JSON.stringify([snapshot.filePath, snapshot.sha256]);
+      let index = definitions.get(key);
+      if (!index && snapshot.byteLength <= 1024 * 1024) {
+        try {
+          const { workspaceDefinitions } = await import('./workspace-symbols.js');
+          index = await workspaceDefinitions(snapshot.filePath, snapshot.contentPath);
+          definitions.set(key, index);
+        } catch {
+          // A missing parser or unsupported language takes the prepared graph path.
+        }
+      }
+      local = index?.get(params.symbol);
+      if (!local) {
+        redundant = true;
+        throw new ContextGraphRequired();
+      }
+    }
     let detail: Record<string, unknown>;
     try {
-      detail =
-        asRecord(
-          await runtime.callTool('context', {
-            repo: repoPath,
-            ...(params.symbol_uid ? { uid: params.symbol_uid } : { name: params.symbol }),
-            file_path: snapshot.filePath,
-            include_content: false,
-          }),
-        ) ?? {};
+      detail = local
+        ? {
+            status: 'found',
+            symbol: { name: params.symbol, kind: local.kind, filePath: snapshot.filePath },
+          }
+        : (seedDetail ??
+          asRecord(
+            await runtime.callTool('context', {
+              repo: repoPath,
+              ...(params.symbol_uid ? { uid: params.symbol_uid } : { name: params.symbol }),
+              file_path: snapshot.filePath,
+              include_content: false,
+            }),
+          ) ??
+          {});
     } catch (error) {
       return fitPackageBudget(
         {
@@ -4157,16 +4325,12 @@ async function buildSymbolRead(
         requestedTokens,
       );
     }
-    const startLine = graphSourceLine(
-      symbol?.startLine,
-      snapshot.filePath,
-      symbol?.type ?? symbol?.kind,
-    );
-    const endLine = graphSourceLine(
-      symbol?.endLine,
-      snapshot.filePath,
-      symbol?.type ?? symbol?.kind,
-    );
+    const startLine =
+      local?.startLine ??
+      graphSourceLine(symbol?.startLine, snapshot.filePath, symbol?.type ?? symbol?.kind);
+    const endLine =
+      local?.endLine ??
+      graphSourceLine(symbol?.endLine, snapshot.filePath, symbol?.type ?? symbol?.kind);
     if (!startLine || !endLine || detail.status !== 'found') {
       return fitPackageBudget(
         {
@@ -4190,7 +4354,7 @@ async function buildSymbolRead(
     const input = await fs.open(snapshot.contentPath, 'r');
     let lineRange: { startByte: number; endByte: number } | undefined;
     try {
-      lineRange = await findSnapshotLineRange(input, snapshot.byteLength, startLine, lastLine);
+      lineRange = await findSnapshotLineRange(input, snapshot, startLine, lastLine);
     } finally {
       await input.close();
     }
@@ -4217,6 +4381,7 @@ async function buildSymbolRead(
         name: symbol?.name,
         kind: symbol?.kind,
         path: snapshot.filePath,
+        ...(local ? { source: 'workspace-syntax' } : {}),
         ...(typeof symbol?.uid === 'string' ? { uid: symbol.uid } : {}),
       },
       selector: params.symbol_uid ? `uid:${params.symbol_uid}` : `name:${params.symbol}`,
@@ -4530,9 +4695,29 @@ function normalizeSafePath(value: unknown): string | null {
   return normalized;
 }
 
+type WorkspaceSnapshotCache = Map<string, { snapshot: ReadSnapshot; identity: string }>;
+// Metadata only: weak references do not extend snapshot lifetime.
+const recentWorkspaceSnapshots = new Map<
+  string,
+  { snapshot: WeakRef<ReadSnapshot>; identity: string }
+>();
+const MAX_RECENT_WORKSPACE_SNAPSHOTS = 128;
+
+function workspaceIdentity(stat: {
+  dev: bigint;
+  ino: bigint;
+  size: bigint;
+  mtimeNs: bigint;
+  ctimeNs: bigint;
+}): string {
+  return [stat.dev, stat.ino, stat.size, stat.mtimeNs, stat.ctimeNs].join(':');
+}
+
 async function createWorkspaceReadSnapshot(
   repoPath: string,
   rawPath: string,
+  cache?: WorkspaceSnapshotCache,
+  reuseRecent = false,
 ): Promise<ReadSnapshot> {
   const relativePath = normalizeSafePath(rawPath);
   if (!relativePath) throw new Error(`Unsafe or sensitive repository path: ${rawPath}`);
@@ -4548,10 +4733,73 @@ async function createWorkspaceReadSnapshot(
     if (!before.isFile()) throw new Error(`Path is not a regular file: ${relativePath}`);
     if (before.size > BigInt(Number.MAX_SAFE_INTEGER))
       throw new Error(`Source size for ${relativePath} exceeds the safe integer range.`);
+    const filePath = normalizeRepoRelativePath(repoPath, absolutePath);
+    const identity = workspaceIdentity(before);
+    // Stat cannot identify remote or FUSE mounts; this assumes a trusted local filesystem.
+    // Coarse timestamps or absent file identifiers cannot safely identify a rewrite.
+    const precise =
+      before.dev !== 0n &&
+      before.ino !== 0n &&
+      before.mtimeNs % 1_000_000n !== 0n &&
+      before.ctimeNs % 1_000_000n !== 0n;
+    const recentKey = JSON.stringify([repoPath, filePath]);
+    const recent = reuseRecent && precise ? recentWorkspaceSnapshots.get(recentKey) : undefined;
+    const recentSnapshot = recent?.snapshot.deref();
+    const cached =
+      cache?.get(filePath) ??
+      (recentSnapshot && recent
+        ? { snapshot: recentSnapshot, identity: recent.identity }
+        : undefined);
+    if (
+      cached?.identity === identity &&
+      readSnapshots.get(cached.snapshot.id) === cached.snapshot &&
+      cached.snapshot.lastAccessAt + SNAPSHOT_TTL_MS > Date.now()
+    ) {
+      let directory: string | undefined;
+      try {
+        directory = await fs.mkdtemp(
+          path.join(os.tmpdir(), `${READ_SNAPSHOT_PREFIX}${process.pid}-${PROCESS_START_HASH}-`),
+        );
+        await fs.chmod(directory, 0o700);
+        const contentPath = path.join(directory, 'source.bin');
+        await fs.link(cached.snapshot.contentPath, contentPath);
+        const after = await inputHandle.stat({ bigint: true });
+        if (workspaceIdentity(after) !== identity)
+          throw new Error(
+            `Workspace source changed while taking a read snapshot: ${relativePath}; retry.`,
+          );
+        const snapshot: ReadSnapshot = {
+          id: `ctx-read-v1-${randomUUID()}`,
+          repoPath,
+          filePath,
+          directory,
+          contentPath,
+          binary: cached.snapshot.binary,
+          byteLength: cached.snapshot.byteLength,
+          totalLines: cached.snapshot.totalLines,
+          lineCheckpoints: cached.snapshot.lineCheckpoints,
+          sha256: cached.snapshot.sha256,
+          source: 'working-tree',
+          createdAt: Date.now(),
+          lastAccessAt: Date.now(),
+          activeReaders: 0,
+        };
+        readSnapshots.set(snapshot.id, snapshot);
+        scheduleReadSnapshotExpiry(snapshot);
+        cache?.set(filePath, { snapshot, identity });
+        if (reuseRecent && precise) rememberRecentWorkspaceSnapshot(recentKey, snapshot, identity);
+        countContext('snapshotReuses');
+        return snapshot;
+      } catch (error) {
+        if (directory) await fs.rm(directory, { recursive: true, force: true });
+        if (!(error as NodeJS.ErrnoException).code) throw error;
+        // Linking can be unavailable or the cached snapshot can expire; copy normally.
+      }
+    }
     inputStream = inputHandle.createReadStream({ autoClose: false, highWaterMark: 64 * 1024 });
-    return await createReadSnapshotFromStream(
+    const snapshot = await createReadSnapshotFromStream(
       repoPath,
-      normalizeRepoRelativePath(repoPath, absolutePath),
+      filePath,
       inputStream,
       'working-tree',
       Number(before.size),
@@ -4570,10 +4818,24 @@ async function createWorkspaceReadSnapshot(
         }
       },
     );
+    cache?.set(filePath, { snapshot, identity });
+    if (reuseRecent && precise) rememberRecentWorkspaceSnapshot(recentKey, snapshot, identity);
+    return snapshot;
   } finally {
     inputStream?.destroy();
     await inputHandle.close();
   }
+}
+
+function rememberRecentWorkspaceSnapshot(
+  key: string,
+  snapshot: ReadSnapshot,
+  identity: string,
+): void {
+  recentWorkspaceSnapshots.delete(key);
+  recentWorkspaceSnapshots.set(key, { snapshot: new WeakRef(snapshot), identity });
+  while (recentWorkspaceSnapshots.size > MAX_RECENT_WORKSPACE_SNAPSHOTS)
+    recentWorkspaceSnapshots.delete(recentWorkspaceSnapshots.keys().next().value!);
 }
 
 async function createCommittedReadSnapshot(
@@ -4641,15 +4903,29 @@ async function createReadSnapshotFromStream(
     let binary = false;
     let byteLength = 0;
     let newlineCount = 0;
+    let checkpointStride = 128;
+    let lineCheckpoints = [{ line: 1, offset: 0 }];
     let lastByte = -1;
     for await (const chunk of source) {
       const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      countContext('readBytes', bytes.byteLength);
+      const chunkStart = byteLength;
       byteLength += bytes.byteLength;
       if (byteLength > expectedByteLength)
         throw new Error('Source grew beyond its verified read snapshot size; retry the read.');
       hash.update(bytes);
-      for (let offset = 0; (offset = bytes.indexOf(0x0a, offset)) >= 0; offset += 1)
+      for (let offset = 0; (offset = bytes.indexOf(0x0a, offset)) >= 0; offset += 1) {
         newlineCount += 1;
+        if (newlineCount % checkpointStride === 0) {
+          lineCheckpoints.push({ line: newlineCount + 1, offset: chunkStart + offset + 1 });
+          if (lineCheckpoints.length > 4096) {
+            checkpointStride *= 2;
+            lineCheckpoints = lineCheckpoints.filter(
+              (checkpoint) => (checkpoint.line - 1) % checkpointStride === 0,
+            );
+          }
+        }
+      }
       if (bytes.byteLength > 0) lastByte = bytes[bytes.byteLength - 1];
       if (!binary) {
         if (bytes.includes(0)) {
@@ -4689,6 +4965,7 @@ async function createReadSnapshotFromStream(
       binary,
       byteLength,
       totalLines: binary ? 0 : newlineCount + (byteLength > 0 && lastByte !== 0x0a ? 1 : 0),
+      lineCheckpoints: binary ? [] : lineCheckpoints,
       sha256: hash.digest('hex'),
       source: sourceKind,
       ...(indexedCommit ? { indexedCommit } : {}),
@@ -4697,6 +4974,7 @@ async function createReadSnapshotFromStream(
       activeReaders: 0,
     };
     readSnapshots.set(id, snapshot);
+    countContext('snapshots');
     scheduleReadSnapshotExpiry(snapshot);
     return snapshot;
   } catch (error) {
@@ -4793,6 +5071,7 @@ function storageWriteError(error: unknown, purpose: string): Error {
 }
 
 async function* gitOutputChunks(repoPath: string, args: string[]): AsyncGenerator<Buffer> {
+  countContext('git');
   const child = spawn('git', args, { cwd: repoPath, stdio: ['ignore', 'pipe', 'pipe'] });
   if (!child.stdout || !child.stderr) throw new Error('git source streams were unavailable.');
   let stderr = '';
@@ -5565,6 +5844,7 @@ async function* gitNulRecords(
   args: string[],
   mode: 'path' | 'status-path',
 ): AsyncGenerator<string | { status: string; path: string }> {
+  countContext('git');
   const child = spawn('git', args, { cwd: repoPath, stdio: ['ignore', 'pipe', 'pipe'] });
   let stderr = '';
   child.stderr?.on('data', (chunk: Buffer | string) => {
@@ -5613,6 +5893,7 @@ async function appendGitPatch(
   output: fs.FileHandle,
   offset: number,
 ): Promise<number> {
+  countContext('git');
   const child = spawn('git', args, { cwd: repoPath, stdio: ['ignore', 'pipe', 'pipe'] });
   let stderr = '';
   child.stderr?.on('data', (chunk: Buffer | string) => {
@@ -6121,6 +6402,7 @@ function utf8CompletePrefixLength(value: Buffer): number {
 }
 
 async function git(repoPath: string, args: string[], maxBuffer = 2 * 1024 * 1024): Promise<string> {
+  countContext('git');
   const result = await execFileAsync('git', args, {
     cwd: repoPath,
     encoding: 'utf8',
@@ -6131,6 +6413,7 @@ async function git(repoPath: string, args: string[], maxBuffer = 2 * 1024 * 1024
 }
 
 async function gitBuffer(repoPath: string, args: string[]): Promise<Buffer> {
+  countContext('git');
   const child = spawn('git', args, { cwd: repoPath, stdio: ['ignore', 'pipe', 'pipe'] });
   let stderr = '';
   child.stderr?.on('data', (chunk: Buffer | string) => {

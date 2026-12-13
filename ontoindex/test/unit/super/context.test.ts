@@ -51,6 +51,81 @@ afterEach(async () => {
 });
 
 describe('gn_context', () => {
+  it('probes workspace signatures and named symbols and falls back for ambiguous syntax', async () => {
+    const root = await createRoot();
+    const prepared = vi.fn(async (_repo, _options, operation) => operation());
+    const backend = {
+      ensureRepoInitialized: vi.fn(),
+      withPreparedRepoRead: prepared,
+      withCommittedGraphNotice: vi.fn(async (result) => result),
+    };
+    const repo = { id: 'fixture', repoPath: root } as never;
+    const graph = vi.fn(async (method: string) =>
+      method === 'repomap'
+        ? { symbols: [{ name: 'duplicate', type: 'Function', startLine: 0, endLine: 0 }] }
+        : {
+            status: 'found',
+            symbol: {
+              name: 'duplicate',
+              filePath: 'sample.ts',
+              kind: 'Function',
+              startLine: 0,
+              endLine: 0,
+            },
+          },
+    );
+    const testRuntime = runtime(root, graph);
+    const run = (args: Parameters<typeof gnContext>[1]) =>
+      withPreparedSuperRead(
+        'gn_context',
+        { ...args },
+        repo,
+        backend as never,
+        { automaticWorkspace: true, committedRead: false },
+        () => gnContext('fixture', args, testRuntime),
+      );
+    await fs.writeFile(
+      path.join(root, 'sample.ts'),
+      `export function example() { return 1; }\n${'// padding\n'.repeat(800)}`,
+    );
+    const outline = await run({ action: 'read', path: 'sample.ts' });
+    expect(outline).toMatchObject({
+      format: 'signatures',
+      outlineSource: 'workspace-syntax',
+      symbols: [expect.objectContaining({ name: 'example', startLine: 1, endLine: 1 })],
+    });
+    const symbol = await run({
+      action: 'read',
+      path: 'sample.ts',
+      format: 'symbol',
+      symbol: 'example',
+    });
+    expect(symbol).toMatchObject({
+      status: 'found',
+      symbol: { name: 'example', source: 'workspace-syntax' },
+    });
+    const forced = await run({
+      action: 'read',
+      path: 'sample.ts',
+      symbol: 'example',
+      force_read: true,
+      anchored: true,
+    });
+    expect(forced).toMatchObject({
+      status: 'found',
+      symbol: { name: 'example', source: 'workspace-syntax' },
+    });
+    expect(prepared).not.toHaveBeenCalled();
+    expect(graph).not.toHaveBeenCalled();
+    await fs.writeFile(
+      path.join(root, 'sample.ts'),
+      `function duplicate() {}\nfunction duplicate() {}\n${'// padding\n'.repeat(800)}`,
+    );
+    const fallback = await run({ action: 'read', path: 'sample.ts' });
+    expect(fallback).toMatchObject({ outlineSource: 'indexed-ranges-over-workspace-source' });
+    expect(prepared).toHaveBeenCalledTimes(1);
+    expect(graph).toHaveBeenCalledTimes(1);
+  });
   it('chooses a discovery target from the scope of the request', () => {
     expect(adaptiveContextTokenBudget({ action: 'context', query: 'method calculateTotal' })).toBe(
       400,

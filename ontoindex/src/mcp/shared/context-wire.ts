@@ -62,6 +62,39 @@ export function compactReadLines(value: unknown, compactAutomatic = false): unkn
   return { ...result, lines: parts, linesText: blocks.join('\n') };
 }
 
+/** Keep UIDs and line numbers. Drop duplicate labels only when a matching
+ * symbol or relationship on the delivered page provides the same value. */
+function compactPaths(result: Row, paths: unknown): unknown {
+  if (!Array.isArray(paths)) return paths;
+  const nodes = new Map<string, Row>();
+  for (const list of [result.relationships, result.symbols]) {
+    if (!Array.isArray(list)) continue;
+    for (const item of list) {
+      const node = row(item);
+      if (typeof node?.uid === 'string' && node.uid) nodes.set(node.uid, node);
+    }
+  }
+  function endpoint(value: unknown): unknown {
+    const node = row(value);
+    if (!node || typeof node.uid !== 'string') return value;
+    const ref = nodes.get(node.uid);
+    if (!ref) return value;
+    const copy = { ...node };
+    for (const key of ['path', 'name']) {
+      if (typeof ref[key] === 'string' && ref[key] === node[key]) delete copy[key];
+    }
+    return copy;
+  }
+  return paths.map((path) =>
+    Array.isArray(path)
+      ? path.map((value) => {
+          const edge = row(value);
+          return edge ? { ...edge, from: endpoint(edge.from), to: endpoint(edge.to) } : value;
+        })
+      : path,
+  );
+}
+
 /** Keep check identities while avoiding source text already present on this page. */
 export function compactContextChecks(value: unknown): unknown {
   const result = row(value);
@@ -103,7 +136,19 @@ export function compactContextChecks(value: unknown): unknown {
     const { text: _text, ...rest } = check;
     return { ...rest, textFromExcerpt: true };
   });
-  return { ...result, navigation: { ...navigation, checks } };
+  const page = { ...result };
+  // Keep expanded search terms when the user cannot recover them from the query.
+  const query = typeof page.query === 'string' ? page.query.toLowerCase() : '';
+  if (
+    query &&
+    Array.isArray(page.searchTerms) &&
+    page.searchTerms.every((term) => typeof term === 'string' && query.includes(term.toLowerCase()))
+  )
+    delete page.searchTerms;
+  return {
+    ...page,
+    navigation: { ...navigation, checks, paths: compactPaths(result, navigation.paths) },
+  };
 }
 
 /** Per-server receipt state: only an uninterrupted chain of delivered pages is reusable. */
@@ -329,9 +374,16 @@ export class DeliveredSourceLines {
       });
     }
     if (tool !== 'gn_context') return [];
+    if (result.action === 'read' && Array.isArray(result.results)) {
+      return result.results.flatMap((item) => {
+        const entry = row(item);
+        if (!entry || entry.error || (entry.status && entry.status !== 'found')) return [];
+        return this.extract(tool, { ...entry, action: 'read' });
+      });
+    }
     if (
       result.action === 'find' &&
-      result.source === 'working-tree' &&
+      (result.source === 'working-tree' || result.source === 'committed-index') &&
       Array.isArray(result.matches)
     ) {
       return result.matches.flatMap((item) => {
@@ -406,6 +458,41 @@ export class DeliveredSourceLines {
       const prior = this.lines.get(this.key(scope, file, line));
       return !!prior && prior.expires > now && prior.digest === this.digest(text);
     };
+    if (tool === 'gn_context' && result.action === 'read' && Array.isArray(result.results)) {
+      let taskId: unknown;
+      try {
+        const parts = JSON.parse(scope);
+        taskId = Array.isArray(parts) && parts.length === 3 ? parts[1] : undefined;
+      } catch {
+        return value;
+      }
+      if (typeof taskId !== 'string' || !taskId.trim()) return value;
+      return {
+        ...result,
+        results: result.results.map((item) => {
+          const entry = row(item);
+          // Explicit full and symbol reads request disclosure. A slice is the
+          // only batch entry that can safely use the ordinary slice policy.
+          if (
+            !entry ||
+            entry.error ||
+            entry.status !== 'found' ||
+            (entry.format !== 'slice' &&
+              !(entry.format === undefined && row(entry.range)?.source === 'requested-line-range'))
+          )
+            return item;
+          const candidate = this.suppress(scope, tool, { ...entry, action: 'read' });
+          // Compare the actual compact wire form, not the larger intermediate
+          // structured lines. Tiny repeats cost less than recovery metadata.
+          const wireSize = (input: unknown) => {
+            const value = row(input);
+            const compact = typeof value?.linesText === 'string' ? input : compactReadLines(input);
+            return Buffer.byteLength(JSON.stringify(compact), 'utf8');
+          };
+          return wireSize(candidate) < wireSize(entry) ? candidate : item;
+        }),
+      };
+    }
     if (tool === 'inspect') {
       const lines = this.extract(tool, value);
       const symbol = row(result.symbol);
@@ -455,7 +542,7 @@ export class DeliveredSourceLines {
     if (
       tool === 'gn_context' &&
       result.action === 'find' &&
-      result.source === 'working-tree' &&
+      (result.source === 'working-tree' || result.source === 'committed-index') &&
       Array.isArray(result.matches)
     ) {
       // Repeated recovery instructions dominate dense find results. A single
@@ -476,10 +563,13 @@ export class DeliveredSourceLines {
           const previouslySeen = seen(match.path as string, entry.line as number, entry.text);
           const duplicate = previouslySeen || onPage.has(identity);
           onPage.add(identity);
-          // Short lines cost less than their marker and should remain visible.
-          if (!duplicate || (!previouslySeen && (isMatch || entry.text.length < 32))) return entry;
+          if (!duplicate || (!previouslySeen && isMatch)) return entry;
+          const { text: _text, textComplete: _complete, ...rest } = entry;
+          const candidate = { ...rest, text: '', repeatedSource: { reused: true } };
+          // Do not exchange a short source line for a larger marker.
+          if (JSON.stringify(candidate).length >= JSON.stringify(entry).length) return entry;
           reused = true;
-          return { ...entry, text: '', repeatedSource: { reused: true } };
+          return candidate;
         };
         return {
           ...suppressLine(match, true),
@@ -493,7 +583,7 @@ export class DeliveredSourceLines {
             : {}),
         };
       });
-      return {
+      const compact = {
         ...result,
         matches,
         ...(reused
@@ -505,6 +595,10 @@ export class DeliveredSourceLines {
             }
           : {}),
       };
+      return reused &&
+        Buffer.byteLength(JSON.stringify(compact)) < Buffer.byteLength(JSON.stringify(result))
+        ? compact
+        : value;
     }
     if (
       tool === 'gn_context' &&

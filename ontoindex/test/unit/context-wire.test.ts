@@ -46,10 +46,11 @@ describe('context wire reads', () => {
   });
   it('only reuses complete find lines and keeps their read pointers', () => {
     const tracker = new DeliveredSourceLines();
+    const completeLine = 'one '.repeat(60);
     const match = {
       path: 'a.ts',
       line: 1,
-      text: 'one',
+      text: completeLine,
       textComplete: true,
       read: { path: 'a.ts' },
       context: [{ line: 2, text: 'partial', textComplete: false }],
@@ -57,7 +58,7 @@ describe('context wire reads', () => {
     tracker.delivered('scope', 'gn_context', {
       action: 'read',
       path: 'a.ts',
-      linesText: '1|one\n2|partial',
+      linesText: `1|${completeLine}\n2|partial`,
     });
     const result = tracker.suppress('scope', 'gn_context', {
       action: 'find',

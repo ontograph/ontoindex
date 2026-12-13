@@ -7,8 +7,13 @@ import os from 'node:os';
 import { promisify } from 'node:util';
 import type { ContextParams, ContextRuntime } from './context.js';
 import { sourceLine } from '../shared/response-source-lines.js';
+import { countContext } from './context-perf.js';
 
-const exec = promisify(execFile);
+const execFileAsync = promisify(execFile);
+const exec: typeof execFileAsync = ((...args: Parameters<typeof execFileAsync>) => {
+  if (args[0] === 'git') countContext('git');
+  return execFileAsync(...args);
+}) as typeof execFileAsync;
 interface Snapshot {
   repo: string;
   matches: Record<string, unknown>[];
@@ -95,6 +100,7 @@ async function readSafe(root: string, file: string): Promise<string | null> {
     const stat = await handle.stat();
     if (!stat.isFile() || stat.size > 2_000_000) return null;
     const data = await handle.readFile();
+    countContext('readBytes', data.length);
     const after = await handle.stat();
     if (
       stat.size !== after.size ||
@@ -288,75 +294,125 @@ export async function findContext(
   let retainedBytes = 0;
   const warnings: string[] = [];
   const deadline = Date.now() + 30_000;
-  for (const file of files) {
-    if (Date.now() > deadline) throw new Error('Search exceeded 30 seconds; narrow scope.');
-    let content: string | null;
-    try {
-      if (committed) {
-        const object = `${committed.commit}:${file}`;
-        const size = Number(
-          (
-            await exec('git', ['cat-file', '-s', object], { cwd: root, timeout: 10000 })
-          ).stdout.trim(),
-        );
-        if (!Number.isSafeInteger(size) || size > 2_000_000) content = null;
-        else {
-          const data = (
-            await exec('git', ['show', object], {
-              cwd: root,
-              timeout: 10000,
-              maxBuffer: 2_100_000,
-              encoding: 'buffer',
-            })
-          ).stdout;
-          content = data.includes(0)
-            ? null
-            : new TextDecoder('utf-8', { fatal: true }).decode(data);
-        }
-      } else content = await readSafe(root, file);
-    } catch {
-      content = null;
-    }
-    if (content === null) {
-      skipped.push(file);
-      continue;
-    }
-    scannedBytes += Buffer.byteLength(content);
-    if (scannedBytes > 64_000_000) throw new Error('Search exceeds 64 MB; narrow scope.');
-    const lines = content.split('\n');
-    let regexLines: Set<number> | undefined;
-    if (params.regex) {
+  async function* readBatches(): AsyncGenerator<{
+    file: string;
+    content: string;
+    regexLines?: Set<number>;
+  }> {
+    let batch: { file: string; content: string; regexLines?: Set<number> }[] = [];
+    let batchBytes = 0;
+    const flush = async (items = batch): Promise<void> => {
+      if (!params.regex || !items.length) return;
       const directory = await fs.mkdtemp(path.join(os.tmpdir(), 'onto-find-'));
+      let split = false;
       try {
-        await fs.writeFile(path.join(directory, 'source'), content, { mode: 0o600 });
+        const writes = await Promise.allSettled(
+          items.map((item, index) =>
+            fs.writeFile(path.join(directory, String(index)), item.content, { mode: 0o600 }),
+          ),
+        );
+        const failure = writes.find((item) => item.status === 'rejected');
+        if (failure) throw failure.reason;
+        countContext('regexBatches');
         const out = await exec(
           'git',
           [
             'grep',
             '--no-index',
-            '-h',
+            '--no-color',
+            '--no-heading',
+            '--no-column',
             '-n',
             '-I',
             '-E',
             ...patterns.flatMap((p) => ['-e', p]),
             '--',
-            'source',
+            ...items.map((_, index) => String(index)),
           ],
           { cwd: directory, timeout: 3000, maxBuffer: 8_000_000 },
         );
-        regexLines = new Set(
-          out.stdout
-            .split('\n')
-            .map((l) => Number(l.match(/^(\d+):/)?.[1]))
-            .filter(Number.isSafeInteger),
-        );
+        for (const item of items) item.regexLines = new Set();
+        for (const record of out.stdout.split('\n')) {
+          if (!record) continue;
+          const match = /^(\d+):(\d+):/.exec(record);
+          if (!match || !items[Number(match[1])]) throw new Error('Invalid Git grep output.');
+          items[Number(match[1])].regexLines!.add(Number(match[2]));
+        }
       } catch (error) {
-        if ((error as { code?: number }).code === 1) regexLines = new Set();
+        if ((error as { code?: number }).code === 1)
+          for (const item of items) item.regexLines = new Set();
+        else if (
+          (error as { code?: string }).code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER' &&
+          items.length > 1
+        )
+          split = true;
         else throw new Error(`Regex search failed or timed out: ${String(error)}`);
       } finally {
         await fs.rm(directory, { recursive: true, force: true });
       }
+      if (split) {
+        const middle = Math.floor(items.length / 2);
+        await flush(items.slice(0, middle));
+        await flush(items.slice(middle));
+      }
+    };
+    for (const file of files) {
+      if (Date.now() > deadline) throw new Error('Search exceeded 30 seconds; narrow scope.');
+      let content: string | null;
+      try {
+        if (committed) {
+          const object = `${committed.commit}:${file}`;
+          const size = Number(
+            (
+              await exec('git', ['cat-file', '-s', object], { cwd: root, timeout: 10000 })
+            ).stdout.trim(),
+          );
+          if (!Number.isSafeInteger(size) || size > 2_000_000) content = null;
+          else {
+            const data = (
+              await exec('git', ['show', object], {
+                cwd: root,
+                timeout: 10000,
+                maxBuffer: 2_100_000,
+                encoding: 'buffer',
+              })
+            ).stdout;
+            countContext('readBytes', data.length);
+            content = data.includes(0)
+              ? null
+              : new TextDecoder('utf-8', { fatal: true }).decode(data);
+          }
+        } else content = await readSafe(root, file);
+      } catch {
+        content = null;
+      }
+      if (content === null) {
+        skipped.push(file);
+        continue;
+      }
+      scannedBytes += Buffer.byteLength(content);
+      if (scannedBytes > 64_000_000) throw new Error('Search exceeds 64 MB; narrow scope.');
+      const size = Buffer.byteLength(content);
+      if (batch.length && (batch.length >= 32 || batchBytes + size > 4_000_000)) {
+        await flush();
+        yield* batch;
+        batch = [];
+        batchBytes = 0;
+      }
+      batch.push({ file, content });
+      batchBytes += size;
+      if (!params.regex) {
+        yield* batch;
+        batch = [];
+        batchBytes = 0;
+      }
     }
+    await flush();
+    yield* batch;
+  }
+  for await (const { file, content, regexLines } of readBatches()) {
+    if (Date.now() > deadline) throw new Error('Search exceeded 30 seconds; narrow scope.');
+    const lines = content.split('\n');
     const firstMatch = matches.length;
     for (let i = 0; i < lines.length; i++) {
       const line = i + 1;

@@ -19,6 +19,96 @@ const { exploreMock } = vi.hoisted(() => ({ exploreMock: vi.fn() }));
 vi.mock('../../../src/mcp/super/explore.js', () => ({ gnExplore: exploreMock }));
 
 describe('context ranking and allocation', () => {
+  it('samples a strong lexical implementation when the leading graph file already has an excerpt', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'context-lexical-competitor-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: root });
+      await fs.mkdir(path.join(root, 'src'));
+      await fs.writeFile(
+        path.join(root, 'src/dispatcher.ts'),
+        'export function setup() { return true; }\n',
+      );
+      await fs.writeFile(
+        path.join(root, 'src/retry-policy.ts'),
+        'export function resolveRetryPolicy() {\n  return retryPolicy;\n}\n',
+      );
+      exploreMock.mockResolvedValue({
+        topSymbols: [{ nodeId: 'setup', name: 'setup', filePath: 'src/dispatcher.ts' }],
+        topProcesses: [],
+        warnings: [],
+        retrievalDiagnostics: { warnings: [] },
+      });
+      const runtime: ContextRuntime = {
+        resolveRepo: async (id) => ({ id, repoPath: root }),
+        callTool: async () => ({ symbol: { name: 'setup', startLine: 1, endLine: 1 } }),
+      };
+      const result = await gnContext(
+        'fixture',
+        {
+          action: 'context',
+          query:
+            'Trace setup in src/dispatcher.ts and explain how retry-policy.ts selects the retry policy for failures during service execution, including the implementation of resolveRetryPolicy',
+          budget_bytes: 6000,
+        },
+        runtime,
+      );
+      const excerpts = result.excerpts as Array<{ path: string; content: string }>;
+      expect((result.files as Array<{ path: string }>)[0].path).toBe('src/dispatcher.ts');
+      expect(excerpts[0].path).toBe('src/retry-policy.ts');
+      expect(excerpts[0].content).toContain('function resolveRetryPolicy');
+      expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(6000);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('returns a relevant later implementation first within the context page budget', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'context-long-task-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: root });
+      await fs.mkdir(path.join(root, 'src'));
+      const source = [
+        'export function setup() {',
+        '  return true;',
+        '}',
+        ...Array(20).fill(''),
+        'export function resolveRetryPolicy() {',
+        '  return retryPolicy;',
+        '}',
+      ].join('\n');
+      await fs.writeFile(path.join(root, 'src/policy.ts'), source);
+      exploreMock.mockResolvedValue({
+        topSymbols: [{ nodeId: 'setup', name: 'setup', filePath: 'src/policy.ts' }],
+        topProcesses: [],
+        warnings: [],
+        retrievalDiagnostics: { warnings: [] },
+      });
+      const runtime: ContextRuntime = {
+        resolveRepo: async (id) => ({ id, repoPath: root }),
+        callTool: async () => ({ symbol: { name: 'setup', startLine: 1, endLine: 26 } }),
+      };
+      const result = await gnContext(
+        'fixture',
+        {
+          action: 'context',
+          query:
+            'Please trace the retry configuration in the service and explain how the policy is selected during execution with resolveRetryPolicy as the relevant implementation',
+          budget_bytes: 6000,
+        },
+        runtime,
+      );
+      const first = (
+        result.excerpts as Array<{ path: string; content: string; startLine: number }>
+      )[0];
+      expect(first.path).toBe('src/policy.ts');
+      expect(first.content).toContain('function resolveRetryPolicy');
+      expect(first.startLine).toBeGreaterThan(1);
+      expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(6000);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
   it('fuses file evidence into unique ranks and promotes an exact actionable symbol', () => {
     const files = rankContextFiles(
       [{ path: 'src/other.ts' }, { path: 'src/engine.ts' }],
@@ -122,6 +212,24 @@ describe('context ranking and allocation', () => {
       'inspect src/handler.ts',
     );
     expect(files[0].path).toBe('src/handler.ts');
+  });
+
+  it('prefers multiple name matches with graph support over one word in a phrase', () => {
+    const graph = [{ path: 'src/ledger-settlement.ts' }, { path: 'src/ledger.ts' }];
+    const lexical = [
+      { path: 'src/ledger-settlement.ts', pathTerms: ['ledger', 'settlement'], contentTerms: [] },
+      { path: 'src/ledger.ts', pathTerms: ['ledger'], contentTerms: [] },
+    ];
+    expect(rankContextFiles(graph, lexical, 'trace ledger settlement processing')[0].path).toBe(
+      'src/ledger-settlement.ts',
+    );
+    expect(rankContextFiles(graph, lexical, 'ledger')[0].path).toBe('src/ledger.ts');
+    expect(rankContextFiles(graph, lexical, 'inspect ledger.ts processing')[0].path).toBe(
+      'src/ledger.ts',
+    );
+    expect(rankContextFiles(graph, lexical, 'inspect src/ledger.ts processing')[0].path).toBe(
+      'src/ledger.ts',
+    );
   });
 
   it('uses named graph evidence for definitions, callers, impact, tests and errors', () => {

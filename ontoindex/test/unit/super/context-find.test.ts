@@ -7,7 +7,40 @@ import { gnContext } from '../../../src/mcp/super/context.js';
 import { normalizeContextAuto } from '../../../src/mcp/super/context-auto.js';
 import { findContext } from '../../../src/mcp/super/context-find.js';
 
+const metrics = vi.hoisted(() => ({ calls: [] as Array<[string, number | undefined]> }));
+vi.mock('../../../src/mcp/super/context-perf.js', async (original) => ({
+  ...(await original<typeof import('../../../src/mcp/super/context-perf.js')>()),
+  countContext: (name: string, value?: number) => metrics.calls.push([name, value]),
+}));
+
 describe('context exact find', () => {
+  it('batches regex searches over safe content with stable paths and line numbers', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'onto-find-batch-'));
+    try {
+      execFileSync('git', ['init', '-q', root]);
+      for (let i = 0; i < 40; i++)
+        await writeFile(path.join(root, `file${String(i).padStart(2, '0')}.ts`), 'skip\nabc123\n');
+      await writeFile(path.join(root, '.env'), 'abc123\n');
+      metrics.calls = [];
+      const result = await findContext(
+        root,
+        { action: 'find', pattern: 'abc[0-9]+', regex: true, context_lines: 0 },
+        { resolveRepo: async () => ({ id: 'test', repoPath: root }), callTool: async () => ({}) },
+        100000,
+      );
+      const matches = result.matches as Array<{ path: string; line: number }>;
+      expect(matches).toHaveLength(40);
+      expect(matches.map((m) => m.path)).toEqual(
+        Array.from({ length: 40 }, (_, i) => `file${String(i).padStart(2, '0')}.ts`),
+      );
+      expect(matches.every((m) => m.line === 2)).toBe(true);
+      expect(metrics.calls.filter(([name]) => name === 'regexBatches')).toHaveLength(2);
+      expect(metrics.calls.filter(([name]) => name === 'git')).toHaveLength(4);
+      expect(metrics.calls.filter(([name]) => name === 'readBytes')).toHaveLength(40);
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  });
   it('searches the union of bounded paths without duplicates or widening and pins continuation', async () => {
     const root = await mkdtemp(path.join(os.tmpdir(), 'onto-find-paths-'));
     try {

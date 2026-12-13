@@ -169,6 +169,53 @@ describe('workspace mutations over the real MCP SDK', () => {
     }
   });
 
+  it('compacts repeated find results over MCP while exposing changed and forced lines', async () => {
+    type FindResponse = {
+      matches: Array<{
+        path: string;
+        line: number;
+        text: string;
+        repeatedSource?: { reused: boolean };
+      }>;
+    };
+    const file = 'src/repeated-find.ts';
+    const lines = Array.from({ length: 10 }, (_, i) => `// findneedle ${i} ${'x'.repeat(100)}`);
+    await write(file, lines.join('\n') + '\n');
+    try {
+      const args = {
+        action: 'find',
+        repo,
+        task_id: 'repeat-find',
+        pattern: 'findneedle',
+        scope: file,
+        context_lines: 0,
+      };
+      const first = await call<FindResponse>('gn_context', args);
+      const second = await call<FindResponse>('gn_context', args);
+      expect(second.matches).toHaveLength(10);
+      expect(second.matches[0]).toMatchObject({
+        path: file,
+        line: 1,
+        repeatedSource: { reused: true },
+      });
+      expect(JSON.stringify(second).length).toBeLessThan(JSON.stringify(first).length);
+      lines[0] += ' changed';
+      await write(file, lines.join('\n') + '\n');
+      const changed = await call<FindResponse>('gn_context', args);
+      expect(changed.matches[0].text).toContain('changed');
+      expect(changed.matches[1].repeatedSource).toEqual({ reused: true });
+      const forced = await call<FindResponse>('gn_context', { ...args, force_read: true });
+      expect(forced.matches[1].text).toBe(lines[1]);
+      const independent = await call<FindResponse>('gn_context', {
+        ...args,
+        task_id: 'another-task',
+      });
+      expect(independent.matches[1].text).toBe(lines[1]);
+    } finally {
+      await fs.rm(path.join(repo, file), { force: true });
+    }
+  });
+
   it('invalidates each edit, reuses unchanged generations, and matches an independent full analysis', async () => {
     const clean = await context('callee');
     expect(clean.status).toBe('found');

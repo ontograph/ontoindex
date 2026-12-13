@@ -126,6 +126,62 @@ beforeEach(async () => {
 });
 
 describe('gn_context MCP dispatch for Git changes', () => {
+  it('reads and continues open ranges through the MCP protocol', async () => {
+    const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
+    const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
+    const { createMCPServer } = await import('../../../src/mcp/server.js');
+    const root = await createGitRoot();
+    const source = Array.from({ length: 40 }, (_, i) => `line ${i + 1} ${'x'.repeat(30)}`);
+    await fs.writeFile(path.join(root, 'sample.ts'), source.join('\n'));
+    const backend = {
+      resolveRepo: async () => ({ id: 'fixture', name: 'fixture', repoPath: root }),
+      ensureRepoInitialized: async () => {},
+      callTool: async () => ({}),
+    };
+    const server = createMCPServer(backend as never);
+    const client = new Client({ name: 'open-range-test', version: '1' });
+    const [left, right] = InMemoryTransport.createLinkedPair();
+    try {
+      await server.connect(right);
+      await client.connect(left);
+      for (const selector of [
+        { action: 'auto', path: 'sample.ts', start_line: 3 },
+        { action: 'read', format: 'slice', targets: [{ path: 'sample.ts', start_line: 3 }] },
+      ]) {
+        let args: Record<string, unknown> = {
+          repo: 'fixture',
+          ...selector,
+          force_read: true,
+          budget_bytes: 1400,
+        };
+        const seen: number[] = [];
+        for (;;) {
+          const response = await client.callTool({ name: 'gn_context', arguments: args });
+          expect(response.isError).toBeFalsy();
+          const page = JSON.parse((response.content as Array<{ text: string }>)[0].text);
+          expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(1400);
+          const items = page.results ?? [page];
+          for (const item of items) {
+            for (const line of String(item.linesText ?? '')
+              .split('\n')
+              .filter(Boolean))
+              seen.push(Number(line.split('|')[0]));
+          }
+          if (!page.continuationCursor) break;
+          args = {
+            repo: 'fixture',
+            action: 'read',
+            cursor: page.continuationCursor,
+            budget_bytes: 1400,
+          };
+        }
+        expect(seen).toEqual(source.slice(2).map((_, i) => i + 3));
+      }
+    } finally {
+      await client.close();
+      await server.close();
+    }
+  });
   it('accepts safe selector aliases through MCP and rejects conflicts before backend access', async () => {
     const { getPublicToolDefinitions } = await import('../../../src/mcp/shared/tool-registry.js');
     const definition = getPublicToolDefinitions({ includeFacades: true }).find(
@@ -192,6 +248,34 @@ describe('gn_context MCP dispatch for Git changes', () => {
         expect.objectContaining({ targetIndex: 1, linesText: '2|two\n3|three' }),
       ]),
     );
+    for (const request of [
+      { action: 'auto', path: 'src/sample.ts', start_line: 2, force_read: true },
+      { action: 'read', path: 'src/sample.ts', format: 'slice', start_line: 2, force_read: true },
+    ]) {
+      const open = parseResponse(await callContext(request));
+      expect(open.linesText ?? open.lines).toEqual(expect.anything());
+      expect(JSON.stringify(open)).toContain('three');
+    }
+    for (const request of [
+      {
+        action: 'read',
+        force_read: true,
+        targets: [{ path: 'src/sample.ts', format: 'slice', start_line: 2 }],
+      },
+      {
+        action: 'auto',
+        format: 'slice',
+        force_read: true,
+        targets: [{ path: 'src/sample.ts', start_line: 2 }],
+      },
+    ]) {
+      const open = parseResponse(await callContext(request));
+      expect(open.results).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ targetIndex: 0, linesText: '2|two\n3|three' }),
+        ]),
+      );
+    }
     for (const invalid of [
       { action: 'auto', cursor: 'x' },
       { action: 'find', pattern: 'x', targets: [{ path: 'src/sample.ts' }] },
@@ -246,6 +330,111 @@ describe('gn_context MCP dispatch for Git changes', () => {
       expect(error.content[0].text).toMatch(/target|line range/i);
     }
   });
+  it('recovers all targets on a forced repeat without rebuilding the workspace graph', async () => {
+    const root = await createGitRoot();
+    const file = path.join(root, 'sample.ts');
+    await fs.writeFile(file, 'function selected() { return 1; }\n');
+    await fs.writeFile(
+      path.join(root, 'more.php'),
+      '<?php\nclass More {\n public function second() { return 7; }\n}\n',
+    );
+    const ensureRepoInitialized = vi.fn(async () => {
+      throw new Error('graph unavailable');
+    });
+    const call = await createContextCall(root, 'fixture', { ensureRepoInitialized });
+    const args = {
+      action: 'read',
+      task_id: 'mix',
+      read_mode: 'workspace',
+      targets: [
+        { path: 'sample.ts', start_line: 1, end_line: 1 },
+        { path: 'sample.ts', symbol: 'selected' },
+        { path: 'more.php', symbol: 'second' },
+      ],
+    };
+    for (const force_read of [false, true]) {
+      const page = parseResponse(await call({ ...args, force_read }));
+      expect(page.results).toMatchObject([
+        { targetIndex: 0, linesText: expect.stringContaining('return 1') },
+        {
+          targetIndex: 1,
+          linesText: expect.stringContaining('return 1'),
+          symbol: { name: 'selected', source: 'workspace-syntax' },
+        },
+        { targetIndex: 2, linesText: expect.stringContaining('return 7') },
+      ]);
+    }
+    await fs.writeFile(file, '// moved\nfunction selected() { return 2; }\n');
+    const changed = parseResponse(await call({ ...args, force_read: true }));
+    expect(JSON.stringify(changed.results)).toContain('2|function selected() { return 2; }');
+    expect(ensureRepoInitialized).not.toHaveBeenCalled();
+  });
+
+  it.each(['ts', 'js'])('resolves duplicate captures of one exported %s function', async (ext) => {
+    const root = await createGitRoot();
+    const file = 'sample.' + ext;
+    await fs.writeFile(path.join(root, file), 'export const selected = () => 1;\n');
+    const ensureRepoInitialized = vi.fn(async () => {
+      throw new Error('graph unavailable');
+    });
+    const call = await createContextCall(root, 'fixture', { ensureRepoInitialized });
+    const page = parseResponse(
+      await call({ action: 'read', targets: [{ path: file, symbol: 'selected' }] }),
+    );
+    expect(page.results).toMatchObject([
+      {
+        symbol: { name: 'selected', kind: 'Function', source: 'workspace-syntax' },
+        linesText: expect.stringContaining('export const selected'),
+      },
+    ]);
+    expect(ensureRepoInitialized).not.toHaveBeenCalled();
+  });
+
+  it('discards unpublished snapshots before retrying an ambiguous batch with the graph', async () => {
+    const root = await createGitRoot();
+    await fs.writeFile(path.join(root, 'sample.ts'), 'class A { run() {} }\nclass B { run() {} }');
+    const call = await createContextCall(root, 'fixture', {
+      ensureRepoInitialized: async () => {
+        throw new Error('graph unavailable');
+      },
+    });
+    const before = await listContextSpools();
+    const response = await call({
+      action: 'read',
+      targets: [
+        { path: 'sample.ts', start_line: 1, end_line: 1 },
+        { path: 'sample.ts', symbol: 'run' },
+      ],
+    });
+    expect(response.content[0].text).toContain('graph unavailable');
+    expect((await listContextSpools()).sort()).toEqual(before.sort());
+  });
+
+  it('retains graph admission for ambiguous, missing, UID, pinned and committed targets', async () => {
+    const root = await createGitRoot();
+    await fs.writeFile(path.join(root, 'sample.cs'), 'class User(string name) { }');
+    await fs.writeFile(
+      path.join(root, 'sample.ts'),
+      'class A { run() {} }\nclass B { run() {} }\nfunction unique() {}',
+    );
+    const ensureRepoInitialized = vi.fn(async () => {
+      throw new Error('graph unavailable');
+    });
+    const call = await createContextCall(root, 'fixture', { ensureRepoInitialized });
+    for (const args of [
+      { targets: [{ path: 'sample.cs', symbol: 'User' }] },
+      { targets: [{ path: 'sample.ts', symbol: 'run' }] },
+      { targets: [{ path: 'sample.ts', symbol: 'absent' }] },
+      { targets: [{ path: 'sample.ts', symbol_uid: 'id' }] },
+      { targets: [{ path: 'sample.ts', symbol: 'unique' }], api_version: 1, format: 'symbol' },
+      { targets: [{ path: 'sample.ts', symbol: 'unique' }], read_mode: 'committed' },
+    ]) {
+      const response = await call({ action: 'read', ...args });
+      expect(response.content[0].text).toContain('graph unavailable');
+    }
+    expect(ensureRepoInitialized).toHaveBeenCalledTimes(6);
+  });
+
   it('skips graph preparation for unambiguous automatic workspace reads only', async () => {
     const root = await createGitRoot();
     await fs.writeFile(path.join(root, 'sample.ts'), 'one\ntwo\nthree\n');
@@ -288,6 +477,18 @@ describe('gn_context MCP dispatch for Git changes', () => {
     expect(ensureRepoInitialized).not.toHaveBeenCalled();
     expect(withPreparedRepoRead).not.toHaveBeenCalled();
     await callContext({ action: 'reset' });
+    for (const selector of [{}, { format: 'auto', read_mode: 'workspace' }]) {
+      const result = parseResponse(
+        await callContext({ action: 'read', path: 'sample.ts', ...selector }),
+      );
+      expect(result.format).toBe('signatures');
+      expect(result.symbols).toEqual(
+        expect.arrayContaining([expect.objectContaining({ name: 'value0' })]),
+      );
+      expect(ensureRepoInitialized).not.toHaveBeenCalled();
+      expect(withPreparedRepoRead).not.toHaveBeenCalled();
+      await callContext({ action: 'reset' });
+    }
     for (const selector of [
       { literal: 'two', read_mode: 'committed' },
       { format: 'signatures' },
@@ -295,8 +496,6 @@ describe('gn_context MCP dispatch for Git changes', () => {
       { format: 'signatures', read_mode: 'workspace' },
       { symbol: 'two', read_mode: 'workspace' },
       { api_version: 1 },
-      {},
-      { format: 'auto', read_mode: 'workspace' },
     ]) {
       const previousCalls = ensureRepoInitialized.mock.calls.length;
       const result = await callContext({ action: 'read', path: 'sample.ts', ...selector });
@@ -306,11 +505,11 @@ describe('gn_context MCP dispatch for Git changes', () => {
     }
   });
 
-  it('prepares the graph before an automatic large-file outline', async () => {
+  it('prepares the graph for an automatic large-file outline with ambiguous methods', async () => {
     const root = await createGitRoot();
     await fs.writeFile(
       path.join(root, 'sample.ts'),
-      Array.from({ length: 200 }, (_, i) => `const value${i} = ${i};`).join('\n'),
+      Array.from({ length: 200 }, (_, i) => `class Item${i} { same() {} }`).join('\n'),
     );
     let prepared = false;
     const ensureRepoInitialized = vi.fn(async () => undefined);

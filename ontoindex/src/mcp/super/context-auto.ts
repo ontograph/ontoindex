@@ -115,10 +115,7 @@ export function normalizeContextAuto(params: ContextParams): ContextParams {
           !(
             format === 'auto' ||
             (format === 'full' && !hasSymbol && !hasRange) ||
-            (format === 'slice' &&
-              !hasSymbol &&
-              rest.start_line !== undefined &&
-              rest.end_line !== undefined) ||
+            (format === 'slice' && !hasSymbol && rest.start_line !== undefined) ||
             (format === 'symbol' && hasSymbol && !hasRange)
           )
         )
@@ -150,11 +147,7 @@ export function normalizeContextAuto(params: ContextParams): ContextParams {
       params.format === 'slice' &&
       targets.every(
         (t) =>
-          t &&
-          t.start_line !== undefined &&
-          t.end_line !== undefined &&
-          t.symbol === undefined &&
-          t.symbol_uid === undefined,
+          t && t.start_line !== undefined && t.symbol === undefined && t.symbol_uid === undefined,
       )
     )
       return { ...params, format: 'auto' };

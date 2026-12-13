@@ -630,10 +630,12 @@ describe('setupClaudeCode', () => {
         'After polling, block if final `analysisSubmission.status` is blocked/failed/queued/reused',
       );
       expect(guidance).toContain('Stale graph output is never evidence');
-      expect(guidance).toContain('Run installed `ontoindex analyze` only for an explicitly requested');
+      expect(guidance).toContain(
+        'Run installed `ontoindex analyze` only for an explicitly requested',
+      );
       expect(guidance).not.toContain('repo: "ontoindex"');
       expect(guidance).toContain(
-        'impact({repo: "<absolute exact current worktree root>", action: "symbol", target: "symbol"})',
+        'impact({repo: "<absolute exact current worktree root>", action: "symbol", target: "symbol", direction: "upstream"})',
       );
       expect(guidance).toContain('audit({action: "review_diff"})');
       expect(guidance).toContain(
@@ -643,31 +645,24 @@ describe('setupClaudeCode', () => {
         guidance.indexOf('## Freshness gate'),
         guidance.indexOf('## Explicit CLI maintenance'),
       );
-      expect(freshnessGate).toContain('Do not use local wrappers or `ontoindex analyze` as a freshness gate');
+      expect(freshnessGate).toContain(
+        'Do not use local wrappers or `ontoindex analyze` as a freshness gate',
+      );
       expect(freshnessGate).toContain('Check uncommitted changes against source and diff.');
       expect(freshnessGate).not.toContain('projectName');
-      const coreTools = new Set([
-        'gn_help',
-        'gn_tool_contract',
-        'gn_diagnose',
-        'gn_ensure_fresh',
-        'gn_analyze_job',
-        'gn_quality_mode',
-      ]);
+      const coreTools = new Set(['gn_context']);
       const hiddenTools = (guidance.match(/\bgn_[a-z_]+\b/g) ?? []).filter(
         (name) => !coreTools.has(name),
       );
       expect(hiddenTools).toEqual([]);
-      // Concise ordered ladder: explore/search -> inspect -> impact -> verify-diff.
-      const explore = guidance.indexOf('1. Explore/search');
-      const inspect = guidance.indexOf('2. Inspect/context');
-      const impact = guidance.indexOf('3. Impact before edits');
-      const verify = guidance.indexOf('4. Verify diff before commit');
-      expect(explore).toBeGreaterThan(-1);
-      expect(inspect).toBeGreaterThan(explore);
-      expect(impact).toBeGreaterThan(inspect);
-      expect(verify).toBeGreaterThan(impact);
-      expect(guidance).toContain('The graph is never evidence while stale, blocked, degraded, or untrusted.');
+      expect(guidance).toContain('If `gn_context` is available');
+      expect(guidance).toContain('one `task_id` per task');
+      expect(guidance).toContain('Avoid duplicate lookups');
+      expect(guidance).not.toContain('use this order');
+      expect(guidance).toContain('Warn on HIGH/CRITICAL');
+      expect(guidance).toContain(
+        'The graph is never evidence while stale, blocked, degraded, or untrusted.',
+      );
     }
 
     const claudeInstructions = await fs.readFile(

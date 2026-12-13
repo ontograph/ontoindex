@@ -11,6 +11,48 @@ import { createMCPServer } from '../../../src/mcp/server.js';
 const { explore } = vi.hoisted(() => ({ explore: vi.fn() }));
 vi.mock('../../../src/mcp/super/explore.js', () => ({ gnExplore: explore }));
 
+it('bounds concurrent lookups and preserves ranked warnings on partial failures', async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), 'context-parallel-'));
+  try {
+    execFileSync('git', ['init', '-q', root]);
+    const ordered = ['one', 'two', 'three', 'four', 'five'];
+    explore.mockResolvedValue({
+      topSymbols: ordered.map((id) => ({ nodeId: id, name: id, filePath: id + '.ts' })),
+      topProcesses: [],
+      warnings: [],
+    });
+    let active = 0,
+      peak = 0;
+    let release!: () => void;
+    const second = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const page = await gnContext(
+      'fixture',
+      { action: 'context', query: 'sample' },
+      {
+        resolveRepo: async (id) => ({ id, repoPath: root }),
+        callTool: async (_tool, args) => {
+          const id = (args as { uid: string }).uid;
+          peak = Math.max(peak, ++active);
+          if (id === 'two') release();
+          if (id === 'one') await second;
+          active--;
+          throw new Error('error ' + id);
+        },
+      },
+    );
+    expect(peak).toBe(2);
+    expect(
+      (page.warnings as string[])
+        .filter((w) => w.includes('Symbol context unavailable'))
+        .map((w) => w.split('error ')[1]?.split('.')[0]),
+    ).toEqual(ordered);
+  } finally {
+    await fs.rm(root, { recursive: true, force: true });
+  }
+});
+
 it('pages implementation, verified direct callers and callees without exceeding the budget', async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), 'context-navigation-integration-'));
   try {

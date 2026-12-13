@@ -13,7 +13,10 @@ export interface BatchReadState {
   targets: BatchTarget[];
   index: number;
   readMode?: 'workspace' | 'committed';
+  forceRead?: boolean;
   childCursor?: string;
+  localSymbols?: boolean;
+  seedDetail?: Record<string, unknown>;
   format?: 'auto' | 'symbol' | 'related';
   warnings?: string[];
   memo: Map<number, Promise<{ startCursor?: string; result?: Record<string, unknown> }>>;

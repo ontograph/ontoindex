@@ -1,4 +1,5 @@
 import { executeParameterized } from '../../core/lbug/pool-adapter.js';
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { workspaceGraphPoolId } from './backend-overlay.js';
 import { readNodeContent } from './backend-symbol-resolution.js';
 import { personalizedPageRank, buildFullAdjacency } from '../../core/graph/pagerank.js';
@@ -13,6 +14,12 @@ import {
 // Only the fields repomap actually reads. Keeping this local avoids a
 // circular type import from the flat local-backend.ts on main.
 type RepoHandle = { readonly id: string };
+
+const focusRowsCache = new AsyncLocalStorage<Map<string, Promise<RepomapNodeRow[]>>>();
+
+export function withRepomapFocusCache<T>(operation: () => Promise<T>): Promise<T> {
+  return focusRowsCache.run(new Map(), operation);
+}
 
 type RepomapNodeRow = {
   id: string;
@@ -266,7 +273,14 @@ export async function runRepomap(repo: RepoHandle, params: RepomapParams): Promi
   const seedRows: RepomapNodeRow[] = [];
   const fileOnly = params.focus_only === true && format === 'outline';
   for (const item of focus) {
-    seedRows.push(...(await resolveRepomapFocusRows(repo, item, fileOnly)));
+    const cache = fileOnly ? focusRowsCache.getStore() : undefined;
+    const key = JSON.stringify([repo.id, item]);
+    let rows = cache?.get(key);
+    if (!rows) {
+      rows = resolveRepomapFocusRows(repo, item, fileOnly);
+      cache?.set(key, rows);
+    }
+    seedRows.push(...(await rows));
   }
   if (fileOnly) {
     const allSymbols = seedRows.map((row) => ({

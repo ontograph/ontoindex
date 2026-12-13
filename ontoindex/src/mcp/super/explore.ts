@@ -16,6 +16,7 @@ import {
 } from '../../core/search/intent-classifier.js';
 import path from 'path';
 import { getFileSkeleton } from '../../core/search/skeleton.js';
+import { mapLimited } from './map-limited.js';
 import { computeGraphPath, type GraphPathEdge } from '../../core/search/graph-path.js';
 import { executeParameterized, initLbug } from '../../core/lbug/pool-adapter.js';
 import { query as backendQuery, type RetrievalDiagnostics } from '../local/backend-search.js';
@@ -232,23 +233,6 @@ function buildTaskPack(
   };
 }
 
-async function mapLimited<T, R>(
-  values: T[],
-  concurrency: number,
-  mapper: (value: T) => Promise<R>,
-): Promise<R[]> {
-  const results = new Array<R>(values.length);
-  let next = 0;
-  async function worker(): Promise<void> {
-    while (next < values.length) {
-      const index = next++;
-      results[index] = await mapper(values[index]);
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(concurrency, values.length) }, () => worker()));
-  return results;
-}
-
 // ---------------------------------------------------------------------------
 // Cypher helpers (best-effort — failures push a warning, do not throw).
 // ---------------------------------------------------------------------------
@@ -337,6 +321,7 @@ export async function gnExplore(
 export async function gnExplore(
   repoId: string,
   params: ExploreParams & { format?: 'json' },
+  projection?: 'context',
 ): Promise<ExploreReport>;
 export async function gnExplore(
   repoId: string,
@@ -345,6 +330,7 @@ export async function gnExplore(
 export async function gnExplore(
   repoId: string,
   params: ExploreParams,
+  projection?: 'context',
 ): Promise<ExploreReport | ExploreFilesReport> {
   const warnings: string[] = [];
   const allRepos = await listRegisteredRepos();
@@ -372,6 +358,9 @@ export async function gnExplore(
     queryResult = (await backendQuery(resolvedRepo as any, {
       query: params.query,
       include_citations: params.includeCitations !== false,
+      ...(projection === 'context' || params.includeSkeletons === false
+        ? { include_skeleton: false }
+        : {}),
       intent_ensemble: true,
       retrieval_diagnostics: params.profile === 'retrieval-diagnostics',
     })) as ExploreQueryResult;
@@ -424,54 +413,61 @@ export async function gnExplore(
   const includeSkeletons = params.includeSkeletons !== false;
   const includeCitations = params.includeCitations !== false;
 
-  const enrichedSymbols = await mapLimited(
-    candidateSymbols,
-    ENRICH_SYMBOL_CONCURRENCY,
-    async (sym) => {
-      const nodeId = (sym.nodeId ?? sym.id ?? '') as string;
-      const filePath = (sym.filePath ?? '') as string;
-      const name = (sym.name ?? '') as string;
+  // Context consumes ranked identities and process diagnostics only.
+  const clusterMap = new Map<string, { role: string }>();
+  const clusterByNode = new Map<string, { role: string }>();
+  const enrichedSymbols: ExploreReport['topSymbols'] =
+    projection === 'context'
+      ? topSymbolSummaries.map((symbol) => ({ ...symbol, cluster: '', coChangedFiles: [] }))
+      : await mapLimited(candidateSymbols, ENRICH_SYMBOL_CONCURRENCY, async (sym) => {
+          const nodeId = (sym.nodeId ?? sym.id ?? '') as string;
+          const filePath = (sym.filePath ?? '') as string;
+          const name = (sym.name ?? '') as string;
 
-      // Skeleton
-      let skeleton: string | undefined;
-      if (includeSkeletons && filePath) {
-        try {
-          const text = await getFileSkeleton(canonicalRepoId, filePath, skeletonDepth);
-          if (text) skeleton = text;
-        } catch {
-          // best-effort
-        }
-      }
+          // Skeleton
+          let skeleton: string | undefined;
+          if (includeSkeletons && filePath) {
+            try {
+              const text = await getFileSkeleton(canonicalRepoId, filePath, skeletonDepth);
+              if (text) skeleton = text;
+            } catch {
+              // best-effort
+            }
+          }
 
-      // Citations (graph-path BFS)
-      let citations: GraphPathEdge[] | undefined;
-      if (includeCitations && nodeId) {
-        try {
-          citations = await computeGraphPath(canonicalRepoId, nodeId);
-        } catch {
-          // best-effort
-        }
-      }
+          // Citations (graph-path BFS)
+          let citations: GraphPathEdge[] | undefined;
+          if (includeCitations && nodeId) {
+            try {
+              citations = await computeGraphPath(canonicalRepoId, nodeId);
+            } catch {
+              // best-effort
+            }
+          }
 
-      // Cluster
-      const clusterInfo = nodeId ? await fetchCluster(canonicalRepoId, nodeId) : null;
-      const cluster = clusterInfo?.name ?? '';
+          // Cluster
+          const clusterInfo = nodeId ? await fetchCluster(canonicalRepoId, nodeId) : null;
+          const cluster = clusterInfo?.name ?? '';
+          if (clusterInfo && cluster) clusterByNode.set(nodeId, clusterInfo);
 
-      // Co-changed files
-      const coChangedFiles = filePath ? await fetchCoChangedFiles(canonicalRepoId, filePath) : [];
+          // Co-changed files
+          const coChangedFiles = filePath
+            ? await fetchCoChangedFiles(canonicalRepoId, filePath)
+            : [];
 
-      return {
-        nodeId,
-        name,
-        ...(skeleton !== undefined ? { skeleton } : {}),
-        filePath,
-        cluster,
-        ...(citations !== undefined ? { citations } : {}),
-        coChangedFiles,
-        ...(nodeId ? { retryExamples: retryExamples(repoId, nodeId, name, params.read_mode) } : {}),
-      };
-    },
-  );
+          return {
+            nodeId,
+            name,
+            ...(skeleton !== undefined ? { skeleton } : {}),
+            filePath,
+            cluster,
+            ...(citations !== undefined ? { citations } : {}),
+            coChangedFiles,
+            ...(nodeId
+              ? { retryExamples: retryExamples(repoId, nodeId, name, params.read_mode) }
+              : {}),
+          };
+        });
 
   // --- 5. Top processes -------------------------------------------------
   const rawProcesses: QueryProcess[] = queryResult.processes ?? [];
@@ -485,14 +481,10 @@ export async function gnExplore(
     relevanceScore: (p.priority ?? 0) as number,
   }));
 
-  // --- 6. Clusters (deduplicated) ----------------------------------------
-  const clusterMap = new Map<string, { role: string }>();
+  // Preserve rank order independent of the completion order of graph requests.
   for (const sym of enrichedSymbols) {
-    if (sym.cluster && !clusterMap.has(sym.cluster)) {
-      const nodeId = sym.nodeId;
-      const clusterInfo = nodeId ? await fetchCluster(canonicalRepoId, nodeId) : null;
-      clusterMap.set(sym.cluster, { role: clusterInfo?.role ?? '' });
-    }
+    if (sym.cluster && !clusterMap.has(sym.cluster))
+      clusterMap.set(sym.cluster, { role: clusterByNode.get(sym.nodeId)?.role ?? '' });
   }
 
   const clusters = await mapLimited(

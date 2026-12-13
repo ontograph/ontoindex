@@ -21,6 +21,9 @@ export function rankContextFiles(
   const queryPaths = new Set(
     (query.match(/[\p{L}\p{N}_.-]+(?:\/[\p{L}\p{N}_.-]+)+/gu) ?? []).map((s) => s.toLowerCase()),
   );
+  const queryFiles = new Set(
+    (query.match(/[\p{L}\p{N}_-]+\.[\p{L}\p{N}_-]+/gu) ?? []).map((s) => s.toLowerCase()),
+  );
   const lexicalByPath = new Map(lexical.map((match) => [match.path, match]));
   const intent = contextIntent(query);
   const symbols = evidence.symbols ?? [];
@@ -74,13 +77,12 @@ export function rankContextFiles(
     }
   }
   for (const [file, value] of rows) {
-    const basename = file
-      .split('/')
-      .pop()
-      ?.replace(/\.[^.]+$/, '')
-      .toLowerCase();
+    const filename = file.split('/').pop()?.toLowerCase();
+    const basename = filename?.replace(/\.[^.]+$/, '');
     const match = lexicalByPath.get(file);
-    if (basename && words.has(basename)) value.score += 0.04;
+    if (basename && query.trim().toLowerCase() === basename) value.score += 0.04;
+    else if (basename && words.has(basename)) value.score += 0.004;
+    if (filename && queryFiles.has(filename)) value.score += 0.06;
     if (queryPaths.has(file.toLowerCase())) value.score += 0.08;
     if (match?.pathTerms.length) value.score += 0.004 * Math.min(match.pathTerms.length, 5);
     if (match?.exactIdentifiers?.length) value.score += 0.02;
