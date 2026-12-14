@@ -9,6 +9,7 @@ import { normalizeContextAuto } from './context-auto.js';
 import { validateContextParams, type ContextParams } from './context.js';
 
 type Row = Record<string, unknown>;
+const artifactsV2 = process.env.ONTOINDEX_ARTIFACTS_V2 === '1';
 const object = (v: unknown): v is Row => v !== null && typeof v === 'object' && !Array.isArray(v);
 const cost = (v: unknown) => serializedMcpToolResultBytes(JSON.stringify(v));
 const readActions = new Set(['context', 'read', 'find', 'symbol', 'changes', 'output']);
@@ -148,7 +149,12 @@ export async function taskOperation(
   const request = args.request as Row;
   const artifact = async (item: Row, size: number) => {
     const { contextStore } = await import('./context-store.js');
-    return { action: 'artifact', ...(await contextStore(root, artifactPrefix + id, item, size)) };
+    const query =
+      artifactsV2 && item.op === 'search' && item.task_query === undefined
+        ? memory.taskQuery(root, id)
+        : undefined;
+    const scoped = query ? { ...item, task_query: query } : item;
+    return { action: 'artifact', ...(await contextStore(root, artifactPrefix + id, scoped, size)) };
   };
   if (args.action === 'artifact') return artifact(request, budget);
   if (args.action === 'batch')
@@ -168,6 +174,8 @@ export async function taskOperation(
       taskId: id,
       checkpoint: request.checkpoint ?? {},
       ttlMs: request.ttlMs as number | undefined,
+      artifactScope: artifactPrefix + id,
+      artifactIds: request.artifactIds,
     });
     return { action: 'handoff', op: 'save', ...saved };
   }
@@ -180,6 +188,7 @@ export async function taskOperation(
       checkpoint: loaded.checkpoint,
       resume: loaded.resume,
       stalePaths: loaded.stalePaths,
+      ...(artifactsV2 ? { artifacts: loaded.artifacts } : {}),
     });
     const digest = createHash('sha256').update(text).digest('hex');
     if (request.digest !== undefined && request.digest !== digest)

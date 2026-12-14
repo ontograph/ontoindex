@@ -7,6 +7,8 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
 import { CallToolRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { createMCPServer } from '../../../src/mcp/server.js';
+import { taskOperation } from '../../../src/mcp/super/context-operations.js';
+import { TaskMemory } from '../../../src/mcp/super/task-memory.js';
 
 let home: string, root: string;
 beforeEach(async () => {
@@ -22,7 +24,7 @@ afterEach(async () => {
   vi.unstubAllEnvs();
   await fs.rm(home, { recursive: true, force: true });
 });
-function connect() {
+function connect(transport: 'http' | 'stdio' = 'http') {
   const registrations = vi.spyOn(Server.prototype, 'setRequestHandler');
   registrations.mockClear();
   createMCPServer(
@@ -31,7 +33,7 @@ function connect() {
       ensureRepoInitialized: async () => {},
       callTool: async () => ({}),
     } as never,
-    { transport: 'http' },
+    { transport },
   );
   const handler = registrations.mock.calls.find(
     ([schema]) => schema === CallToolRequestSchema,
@@ -47,6 +49,13 @@ function connect() {
     return JSON.parse(response.content[0].text);
   };
 }
+it('keeps artifacts isolated between stdio MCP sessions', async () => {
+  const first = connect('stdio');
+  await first({ action: 'artifact', request: { op: 'put', text: 'one', id: 'item' } });
+  const second = connect('stdio');
+  expect((await second({ action: 'artifact', request: { op: 'list' } })).artifacts).toEqual([]);
+  expect((await first({ action: 'artifact', request: { op: 'list' } })).artifacts).toHaveLength(1);
+});
 it('indexes a check from the session inbox and keeps a nonzero outcome available', async () => {
   const call = connect();
   const { captureSession } = await call({ action: 'resume' });
@@ -132,9 +141,14 @@ it('shares a checkpoint across servers without copying recipient receipts and re
   );
   const call = connect();
   await call({ action: 'read', path: 'sample.ts', format: 'full' });
+  await call({ action: 'artifact', request: { op: 'put', path: 'sample.ts', id: 'source' } });
   const saved = await call({
     action: 'handoff',
-    request: { op: 'save', checkpoint: { objective: 'Read value', evidencePaths: ['sample.ts'] } },
+    request: {
+      op: 'save',
+      checkpoint: { objective: 'Read value', evidencePaths: ['sample.ts'] },
+      ...(process.env.ONTOINDEX_ARTIFACTS_V2 === '1' ? { artifactIds: ['source'] } : {}),
+    },
   });
   const load = { action: 'handoff', request: { op: 'load', capability: saved.capability } };
   const other = connect();
@@ -142,6 +156,9 @@ it('shares a checkpoint across servers without copying recipient receipts and re
     stale: false,
     checkpoint: { objective: 'Read value' },
     resume: { reads: ['sample.ts'] },
+    ...(process.env.ONTOINDEX_ARTIFACTS_V2 === '1'
+      ? { artifacts: [{ id: 'source', content: 'export const value = 42;\n', stale: false }] }
+      : {}),
   });
   expect((await other({ action: 'resume' })).reads).toEqual([]);
   const long = await call({
@@ -167,6 +184,22 @@ it('shares a checkpoint across servers without copying recipient receipts and re
   expect(await other(load)).toMatchObject({ stale: true, stalePaths: ['sample.ts'] });
   await expect(other({ ...load, read_mode: 'committed' })).rejects.toThrow();
 });
+
+it.runIf(process.env.ONTOINDEX_ARTIFACTS_V2 === '1')(
+  'ranks stored search results using the current task query automatically',
+  async () => {
+    const memory = new TaskMemory();
+    await memory.delivered(root, 'one\0workspace', { action: 'context', query: 'login' }, {});
+    const run = async () => ({});
+    const invoke = (request: Record<string, unknown>, task_id = 'one') =>
+      taskOperation(root, { action: 'artifact', task_id, request }, memory, 4000, run, 'session\0');
+    await invoke({ op: 'put', id: 'first', text: 'error database' });
+    await invoke({ op: 'put', id: 'second', text: 'error login' });
+    const ranked = await invoke({ op: 'search', query: 'error' });
+    expect((ranked.matches as Array<{ id: string }>)[0].id).toBe('second');
+    expect((await invoke({ op: 'search', query: 'error' }, 'other')).matches).toEqual([]);
+  },
+);
 
 it('recovers the unindexed tail of long lines, including multibyte text', async () => {
   const call = connect();

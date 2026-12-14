@@ -4,6 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { TaskMemory } from '../../../src/mcp/super/task-memory.js';
 import { loadHandoff, saveHandoff } from '../../../src/mcp/super/context-handoff.js';
+import { contextStore } from '../../../src/mcp/super/context-store.js';
 
 const roots: string[] = [];
 async function setup() {
@@ -26,6 +27,97 @@ afterEach(async () => {
 });
 
 describe('explicit handoff', () => {
+  it.runIf(process.env.ONTOINDEX_ARTIFACTS_V2 === '1')(
+    'shares only selected task artifacts through the capability and marks changed sources stale',
+    async () => {
+      const { memory, scope } = await setup();
+      const home = process.env.HOME;
+      process.env.HOME = scope.root;
+      try {
+        await contextStore(
+          scope.root,
+          'session\0task\0workspace',
+          { op: 'put', path: 'a.ts', id: 'one' },
+          4000,
+        );
+        await expect(
+          saveHandoff({
+            ...scope,
+            memory,
+            taskId: 'task',
+            checkpoint: {},
+            artifactScope: 'other',
+            artifactIds: ['one'],
+          }),
+        ).rejects.toThrow('not found');
+        const { capability } = await saveHandoff({
+          ...scope,
+          memory,
+          taskId: 'task',
+          checkpoint: {},
+          artifactScope: 'session\0task\0workspace',
+          artifactIds: ['one'],
+        });
+        expect(await loadHandoff({ ...scope, capability })).toMatchObject({
+          stale: false,
+          artifacts: [{ id: 'one', content: 'first', stale: false }],
+        });
+        vi.stubEnv('ONTOINDEX_ARTIFACTS_V2', '0');
+        vi.resetModules();
+        try {
+          const disabled = await import('../../../src/mcp/super/context-handoff.js');
+          await expect(disabled.loadHandoff({ ...scope, capability })).rejects.toThrow(
+            'ONTOINDEX_ARTIFACTS_V2=1',
+          );
+        } finally {
+          vi.unstubAllEnvs();
+        }
+        await fs.writeFile(path.join(scope.root, 'a.ts'), 'changed');
+        expect(await loadHandoff({ ...scope, capability })).toMatchObject({
+          stale: true,
+          artifacts: [{ id: 'one', content: 'first', stale: true }],
+        });
+      } finally {
+        process.env.HOME = home;
+      }
+    },
+  );
+  it.runIf(process.env.ONTOINDEX_ARTIFACTS_V2 !== '1')(
+    'keeps handoff artifacts disabled by default',
+    async () => {
+      const { memory, scope } = await setup();
+      await expect(
+        saveHandoff({ ...scope, memory, taskId: 'task', checkpoint: {}, artifactIds: ['one'] }),
+      ).rejects.toThrow('ONTOINDEX_ARTIFACTS_V2=1');
+      const { capability } = await saveHandoff({
+        ...scope,
+        memory,
+        taskId: 'task',
+        checkpoint: {},
+      });
+      expect(await loadHandoff({ ...scope, capability })).not.toHaveProperty('artifacts');
+    },
+  );
+  it('rejects recognizable credentials in explicit notes and task memory', async () => {
+    const { memory, scope } = await setup();
+    await expect(
+      saveHandoff({
+        ...scope,
+        memory,
+        taskId: 'task',
+        checkpoint: { objective: 'Authorization: Bearer abcdefghijklmnop' },
+      }),
+    ).rejects.toThrow('credential');
+    await memory.delivered(
+      scope.root,
+      'task',
+      { action: 'context', query: 'password=abcdefghijk' },
+      {},
+    );
+    await expect(saveHandoff({ ...scope, memory, taskId: 'task', checkpoint: {} })).rejects.toThrow(
+      'credential',
+    );
+  });
   it('survives a new memory instance and detects changed files and HEAD', async () => {
     const { memory, scope } = await setup();
     const checkpoint = {

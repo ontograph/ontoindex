@@ -9,13 +9,19 @@ export const MCP_CONTEXT_GUIDANCE =
 export const MCP_FRESHNESS_GATE_GUIDANCE = [
   '## Freshness gate',
   '',
-  'Resolve the absolute root of the current Git worktree and use that exact path as `repo` in every MCP call. A registered project name is an index/resource label, not the current worktree path.',
+  process.env.ONTOINDEX_COMPACT_GUIDANCE === '1'
+    ? 'Use the absolute root of the current Git worktree as `repo` in every MCP call; a registered name is only an index/resource label.'
+    : 'Resolve the absolute root of the current Git worktree and use that exact path as `repo` in every MCP call. A registered project name is an index/resource label, not the current worktree path.',
   '',
   `Before graph-dependent work, call \`${ENSURE_FRESH_CALL}\`.`,
   '',
-  `If \`analysisSubmission.status\` is \`"queued"\` or \`"reused"\`, poll \`${ANALYZE_JOB_CALL}\` until terminal. Only \`job.status === "complete"\` with \`job.exitCode === 0\` succeeds; then rerun \`manage({action: "ensure_fresh", repo: "${MCP_REPO_ROOT_PLACEHOLDER}", autoAnalyze: true})\` for the same root.`,
+  process.env.ONTOINDEX_COMPACT_GUIDANCE === '1'
+    ? `If \`analysisSubmission.status\` is \`"queued"\` or \`"reused"\`, poll \`${ANALYZE_JOB_CALL}\` until terminal. Require \`job.status === "complete"\` and \`job.exitCode === 0\`, then rerun the gate for the same root.`
+    : `If \`analysisSubmission.status\` is \`"queued"\` or \`"reused"\`, poll \`${ANALYZE_JOB_CALL}\` until terminal. Only \`job.status === "complete"\` with \`job.exitCode === 0\` succeeds; then rerun \`manage({action: "ensure_fresh", repo: "${MCP_REPO_ROOT_PLACEHOLDER}", autoAnalyze: true})\` for the same root.`,
   '',
-  'Fail closed: require an existing index and available matching indexed/current HEADs with `isStale === false`; runtime health must not be degraded or untrusted. After polling, block if final `analysisSubmission.status` is blocked/failed/queued/reused, a job is pending, final state is stale/reindexing/refreshing, or `needsAnalysis: true` when present. A fresh index with no job is acceptable. Stale graph output is never evidence.',
+  process.env.ONTOINDEX_COMPACT_GUIDANCE === '1'
+    ? 'Fail closed: require an index and matching indexed/current HEADs with `isStale === false`; runtime health must not be degraded or untrusted. After polling, block if final `analysisSubmission.status` is blocked/failed/queued/reused, a job is pending, state is stale/reindexing/refreshing, or `needsAnalysis: true`. A fresh index with no job is acceptable. Stale graph output is never evidence.'
+    : 'Fail closed: require an existing index and available matching indexed/current HEADs with `isStale === false`; runtime health must not be degraded or untrusted. After polling, block if final `analysisSubmission.status` is blocked/failed/queued/reused, a job is pending, final state is stale/reindexing/refreshing, or `needsAnalysis: true` when present. A fresh index with no job is acceptable. Stale graph output is never evidence.',
   '',
   'Check uncommitted changes against source and diff.',
   '',

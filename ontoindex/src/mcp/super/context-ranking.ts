@@ -3,6 +3,7 @@ import { contextIntent } from './context-intent.js';
 type Row = Record<string, unknown>;
 type LexicalMatch = {
   path: string;
+  score?: number;
   pathTerms: string[];
   contentTerms: string[];
   exactIdentifiers?: string[];
@@ -26,6 +27,7 @@ export function rankContextFiles(
   );
   const lexicalByPath = new Map(lexical.map((match) => [match.path, match]));
   const intent = contextIntent(query);
+  const bestLexicalScore = lexical[0]?.score ?? 0;
   const symbols = evidence.symbols ?? [];
   const relationships = evidence.relationships ?? [];
   const named = new Set(
@@ -37,6 +39,23 @@ export function rankContextFiles(
     if (typeof row.path !== 'string') continue;
     const previous = rows.get(row.path);
     if (!previous) rows.set(row.path, { row, score: 1 / (60 + i + 1) });
+  }
+  // Rather than counting the same graph signal twice, only corroborate
+  // candidates absent from the original graph ranking.
+  const calls = new Set<string>();
+  const symbolFiles = new Map(
+    symbols.filter((item) => typeof item.uid === 'string').map((item) => [item.uid, item.path]),
+  );
+  for (const edge of relationships) {
+    if (
+      typeof edge.path === 'string' &&
+      !rows.has(edge.path) &&
+      String(edge.type).toLowerCase() === 'calls' &&
+      (edge.direction === 'incoming' || edge.direction === 'outgoing') &&
+      symbolFiles.has(edge.fromUid) &&
+      symbolFiles.get(edge.fromUid) !== edge.path
+    )
+      calls.add(edge.path);
   }
   for (const [i, match] of lexical.entries()) {
     const previous = rows.get(match.path);
@@ -86,6 +105,14 @@ export function rankContextFiles(
     if (queryPaths.has(file.toLowerCase())) value.score += 0.08;
     if (match?.pathTerms.length) value.score += 0.004 * Math.min(match.pathTerms.length, 5);
     if (match?.exactIdentifiers?.length) value.score += 0.02;
+    // Reciprocal ranks alone discard the difference between a strong lexical
+    // match and a weak one. Retain the relative IDF evidence for multi-term queries.
+    if (match?.score && bestLexicalScore > 0 && match.contentTerms.length >= 2) {
+      const strength = Math.min(1, match.score / bestLexicalScore);
+      const coverage = Math.min(1, match.contentTerms.length / Math.max(3, words.size));
+      value.score += 0.035 * strength * coverage;
+      if (calls.has(file)) value.score += 0.006;
+    }
     const fileSymbols = symbols.filter((symbol) => symbol.path === file);
     if (
       (intent === 'definition' || intent === 'general') &&

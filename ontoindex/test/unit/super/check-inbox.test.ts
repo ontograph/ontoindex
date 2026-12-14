@@ -1,13 +1,14 @@
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
-import { CheckInbox } from '../../../src/mcp/super/check-inbox.js';
+import { createHash, randomUUID } from 'node:crypto';
+import { CheckInbox, verifySourceRead } from '../../../src/mcp/super/check-inbox.js';
 import { publishCheck, publishSourceRead } from '../../../scripts/context-check-inbox.mjs';
 
 const cleanup: string[] = [];
 afterEach(async () => {
+  vi.unstubAllEnvs();
   await Promise.all(cleanup.splice(0).map((p) => fs.rm(p, { recursive: true, force: true })));
 });
 
@@ -69,4 +70,46 @@ it('isolates source receipts, accepts no traversal and stores no file contents',
     { path: source.path, sha256: source.sha256 },
   ]);
   expect(await inbox.collectSources(key, repo)).toEqual([]);
+});
+
+it('verifies exact range bytes, and rejects changed, oversized and symlinked files', async () => {
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'source-range-')));
+  cleanup.push(repo);
+  await fs.writeFile(path.join(repo, 'a.txt'), 'one\r\ntwo\r\nthree');
+  const sha256 = createHash('sha256').update('two\r\nthree').digest('hex');
+  const source = { path: 'a.txt', sha256, startLine: 2, endLine: 3 };
+  expect(await verifySourceRead(repo, source)).toEqual([
+    { line: 2, text: 'two\r' },
+    { line: 3, text: 'three' },
+  ]);
+  expect(await verifySourceRead(repo, { ...source, endLine: 4 })).toBeUndefined();
+  await fs.symlink('a.txt', path.join(repo, 'link.txt'));
+  expect(await verifySourceRead(repo, { ...source, path: 'link.txt' })).toBeUndefined();
+  await fs.writeFile(path.join(repo, 'a.txt'), 'one\r\nchanged\r\nthree');
+  expect(await verifySourceRead(repo, source)).toBeUndefined();
+  await fs.writeFile(path.join(repo, 'a.txt'), Buffer.alloc(1024 * 1024 + 1));
+  expect(await verifySourceRead(repo, source)).toBeUndefined();
+});
+
+it('rejects source receipts with only one bound or an invalid range', async () => {
+  vi.stubEnv('ONTOINDEX_SHARED_READS', '1');
+  vi.resetModules();
+  const { publishSourceRead } = await import('../../../scripts/context-check-inbox.mjs');
+  const { CheckInbox } = await import('../../../src/mcp/super/check-inbox.js');
+  const repo = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'source-bounds-')));
+  cleanup.push(repo);
+  const inbox = new CheckInbox();
+  const key = inbox.key(repo, 'task', 'workspace');
+  cleanup.push(path.join('/tmp', `ontoindex-check-inbox-${process.getuid!()}`, key));
+  const base = { repo, path: 'a.txt', sha256: 'a'.repeat(64) };
+  await expect(publishSourceRead(key, { ...base, startLine: 2 } as never)).rejects.toThrow();
+  await expect(publishSourceRead(key, { ...base, startLine: 2, endLine: 1 })).rejects.toThrow();
+  if (process.env.ONTOINDEX_SHARED_READS !== '1') {
+    await expect(publishSourceRead(key, { ...base, startLine: 2, endLine: 3 })).rejects.toThrow();
+    return;
+  }
+  await publishSourceRead(key, { ...base, startLine: 2, endLine: 3 });
+  expect(await inbox.collectSources(key, repo)).toEqual([
+    { path: 'a.txt', sha256: base.sha256, startLine: 2, endLine: 3 },
+  ]);
 });

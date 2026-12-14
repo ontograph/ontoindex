@@ -84,6 +84,40 @@ function scope(event) {
   const cwd = realpathSync(event.cwd);
   return { cwd, name: `scope-${hash(JSON.stringify([event.session_id, event.turn_id]))}` };
 }
+export function observeHook(event, script) {
+  try {
+    const { cwd } = scope(event);
+    if (
+      event.tool_name !== 'Bash' ||
+      !event.tool_input ||
+      typeof event.tool_input.command !== 'string'
+    )
+      return;
+    const phase =
+      event.hook_event_name === 'PostToolUse' || event.tool_response !== undefined ? 'post' : 'pre';
+    if (
+      phase === 'post' &&
+      (event.tool_response === undefined ||
+        event.tool_response === null ||
+        !['object', 'string'].includes(typeof event.tool_response))
+    )
+      return;
+    const name = `observation-${hash(JSON.stringify([cwd, realpathSync(script), phase]))}`;
+    write(name, { at: Date.now() });
+  } catch {
+    // Diagnostics are optional and must not affect the hook.
+  }
+}
+export function readHookObservation(cwd, script, phase) {
+  try {
+    if (!['pre', 'post'].includes(phase)) return;
+    const name = `observation-${hash(JSON.stringify([realpathSync(cwd), realpathSync(script), phase]))}`;
+    const value = read(name);
+    if (Number.isSafeInteger(value.at) && value.at > 0 && value.at <= Date.now()) return value.at;
+  } catch {
+    // Missing or unsafe marker is not evidence.
+  }
+}
 function repoAt(cwd) {
   return realpathSync(
     execFileSync('git', ['rev-parse', '--show-toplevel'], {
@@ -146,6 +180,47 @@ function response(event) {
     throw Error('invalid response');
   return value;
 }
+function mcpLines(value, repo, previous) {
+  const found = { ...(previous ?? {}) };
+  if (value.action !== 'read' || value.responsePage) return found;
+  const entries = Array.isArray(value.results) ? value.results : [value];
+  for (const entry of entries) {
+    if (
+      !entry ||
+      entry.error ||
+      (entry.status && entry.status !== 'found') ||
+      typeof entry.path !== 'string' ||
+      path.isAbsolute(entry.path) ||
+      entry.path.split('/').some((part) => !part || part === '.' || part === '..')
+    )
+      continue;
+    const resolved = path.resolve(repo, entry.path);
+    if (!resolved.startsWith(`${repo}${path.sep}`)) continue;
+    const lines = Array.isArray(entry.lines) ? entry.lines : [];
+    const compact =
+      typeof entry.linesText === 'string'
+        ? entry.linesText.split('\n').flatMap((text) => {
+            const match = /^(\d+)\|(.*)$/.exec(text);
+            return match ? [{ line: Number(match[1]), text: match[2] }] : [];
+          })
+        : [];
+    for (const item of [...lines, ...compact]) {
+      if (
+        !item ||
+        item.part ||
+        item.repeatedSource ||
+        !Number.isSafeInteger(item.line) ||
+        item.line < 1 ||
+        typeof item.text !== 'string' ||
+        item.text.length > 4096
+      )
+        continue;
+      found[JSON.stringify([resolved, item.line])] = hash(item.text);
+    }
+  }
+  return Object.fromEntries(Object.entries(found).slice(-64));
+}
+const sharedReads = process.env.ONTOINDEX_SHARED_READS === '1';
 export function recordContext(event) {
   const { cwd, name } = scope(event);
   try {
@@ -203,6 +278,7 @@ export function recordContext(event) {
           identity,
           key: value.captureSession,
           reads: old?.reads ?? {},
+          ...(sharedReads ? { mcpReads: mcpLines(value, repo, old?.mcpReads) } : {}),
         });
       } catch {
         invalidate();
@@ -215,6 +291,33 @@ export function recordContext(event) {
     } catch {
       /* Fail closed. */
     }
+  }
+}
+export function repeatedRange(event, file, startLine, endLine) {
+  try {
+    const { cwd, name } = scope(event);
+    return locked(name, () => {
+      const state = read(name);
+      if (
+        !valid(state) ||
+        state.cwd !== cwd ||
+        repoAt(cwd) !== state.repo ||
+        endLine - startLine >= 64
+      )
+        return false;
+      const resolved = realpathSync(path.resolve(cwd, file));
+      if (!resolved.startsWith(`${state.repo}${path.sep}`)) return false;
+      const content = new TextDecoder('utf-8', { fatal: true }).decode(catBytes(resolved));
+      const lines = content.split('\n');
+      if (content.endsWith('\n')) lines.pop();
+      if (endLine > lines.length) return false;
+      for (let line = startLine; line <= endLine; line++)
+        if (state.mcpReads?.[JSON.stringify([resolved, line])] !== hash(lines[line - 1]))
+          return false;
+      return true;
+    });
+  } catch {
+    return false;
   }
 }
 export function ticket(event, targetCwd) {
@@ -277,6 +380,60 @@ function catBytes(file) {
     return readFileSync(fd);
   } finally {
     closeSync(fd);
+  }
+}
+// Record only byte-for-byte confirmed complete lines from an unmodified sed response.
+export function recordRange(event, file, startLine, endLine, output) {
+  try {
+    const { cwd, name } = scope(event);
+    return locked(name, () => {
+      const state = read(name);
+      if (
+        !valid(state) ||
+        state.cwd !== cwd ||
+        repoAt(cwd) !== state.repo ||
+        typeof output !== 'string'
+      )
+        return;
+      if (
+        !Number.isSafeInteger(startLine) ||
+        !Number.isSafeInteger(endLine) ||
+        startLine < 1 ||
+        endLine < startLine
+      )
+        return;
+      const target = path.resolve(cwd, file);
+      if (!target.startsWith(`${state.repo}${path.sep}`)) return;
+      let cursor = state.repo;
+      for (const component of path.relative(state.repo, target).split(path.sep)) {
+        cursor = path.join(cursor, component);
+        if (lstatSync(cursor).isSymbolicLink()) return;
+      }
+      const content = catBytes(target);
+      const lines = [];
+      let start = 0;
+      for (let i = 0; i < content.length; i++) {
+        if (content[i] === 10) {
+          lines.push(content.subarray(start, i + 1));
+          start = i + 1;
+        }
+      }
+      if (start < content.length) lines.push(content.subarray(start));
+      if (startLine > lines.length) return;
+      const last = Math.min(endLine, lines.length);
+      const delivered = Buffer.concat(lines.slice(startLine - 1, last));
+      if (!delivered.equals(Buffer.from(output))) return;
+      return {
+        key: state.key,
+        repo: state.repo,
+        path: path.relative(state.repo, target).split(path.sep).join('/'),
+        startLine,
+        endLine: last,
+        sha256: hash(delivered),
+      };
+    });
+  } catch {
+    // Missing scope, unsafe file or ambiguous output is not evidence of delivery.
   }
 }
 export function recordCat(event, file, output) {

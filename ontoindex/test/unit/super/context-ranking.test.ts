@@ -19,6 +19,71 @@ const { exploreMock } = vi.hoisted(() => ({ exploreMock: vi.fn() }));
 vi.mock('../../../src/mcp/super/explore.js', () => ({ gnExplore: exploreMock }));
 
 describe('context ranking and allocation', () => {
+  it('finds task behavior inside a long ranked method', async () => {
+    vi.stubEnv('ONTOINDEX_NAVIGATION_V2', '1');
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'context-method-body-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: root });
+      await fs.mkdir(path.join(root, 'src'));
+      const source = [
+        'export function execute() {',
+        ...Array(25).fill('  prepare();'),
+        '  if (retryPolicy) return retryPolicy;',
+        ...Array(8).fill('  prepare();'),
+        '  else throw new Error("missing policy");',
+        '}',
+      ].join('\n');
+      await fs.writeFile(path.join(root, 'src/execute.ts'), source);
+      exploreMock.mockResolvedValue({
+        topSymbols: [{ nodeId: 'execute', name: 'execute', filePath: 'src/execute.ts' }],
+        topProcesses: [],
+        warnings: [],
+        retrievalDiagnostics: { warnings: [] },
+      });
+      const runtime: ContextRuntime = {
+        resolveRepo: async (id) => ({ id, repoPath: root }),
+        callTool: async () => ({ symbol: { name: 'execute', startLine: 1, endLine: 37 } }),
+      };
+      const result = await gnContext(
+        'fixture',
+        {
+          action: 'context',
+          query: 'Find retryPolicy behavior inside execute',
+          budget_bytes: 8000,
+        },
+        runtime,
+      );
+      expect(
+        (result.excerpts as Array<{ content: string }>).some((row) =>
+          row.content.includes('if (retryPolicy)'),
+        ),
+      ).toBe(true);
+      expect(
+        (result.excerpts as Array<{ content: string }>).some((row) =>
+          row.content.includes('throw new Error'),
+        ),
+      ).toBe(true);
+      expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(8000);
+      vi.stubEnv('ONTOINDEX_NAVIGATION_V2', 'true');
+      const legacy = await gnContext(
+        'fixture',
+        {
+          action: 'context',
+          query: 'Find retryPolicy behavior inside execute',
+          budget_bytes: 8000,
+        },
+        runtime,
+      );
+      expect(
+        (legacy.excerpts as Array<{ reason: string }>).some((row) =>
+          row.reason?.startsWith('Task-matching window'),
+        ),
+      ).toBe(false);
+    } finally {
+      vi.unstubAllEnvs();
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
   it('samples a strong lexical implementation when the leading graph file already has an excerpt', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'context-lexical-competitor-'));
     try {
@@ -131,6 +196,36 @@ describe('context ranking and allocation', () => {
     );
     expect(symbols.map((row) => row.uid)).toEqual(['b', 'a']);
     expect(symbols.map((row) => row.rank)).toEqual([1, 2]);
+  });
+
+  it('uses multi-term strength and corroborated calls without inventing neighbors', () => {
+    const lexical = ['service.ts', 'client.ts'].map((path) => ({
+      path,
+      score: 12,
+      pathTerms: [],
+      contentTerms: ['parcel', 'return', 'window'],
+    }));
+    const graph = [{ path: 'start.ts' }];
+    const symbols = [{ uid: 'start', path: 'start.ts' }];
+    for (const direction of ['incoming', 'outgoing']) {
+      const relationships = ['client.ts', 'unknown.ts'].map((path) => ({
+        path,
+        fromUid: 'start',
+        type: 'CALLS',
+        direction,
+      }));
+      const files = rankContextFiles(graph, lexical, 'parcel return window', {
+        symbols,
+        relationships,
+      });
+      expect(files.map((file) => file.path)).toEqual(['client.ts', 'service.ts', 'start.ts']);
+      expect(
+        rankContextFiles(graph, lexical, 'start.ts parcel return window', {
+          symbols,
+          relationships,
+        })[0].path,
+      ).toBe('start.ts');
+    }
   });
 
   it('marks connected identified calls only, with the correct incoming direction', () => {
@@ -435,6 +530,69 @@ describe('context ranking and allocation', () => {
           (row) => row.fromUid === 'Function:unit1' && row.uid === 'Function:unit2',
         ),
       ).toBe(true);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('finds a late implementation for a short request and keeps original coordinates', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'context-late-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: root });
+      const line = 'export function parcelWindowLimit() { return 12; }';
+      await fs.writeFile(
+        path.join(root, 'policy.ts'),
+        '// parcel window limit\n'.repeat(310) + line + '\n',
+      );
+      exploreMock.mockResolvedValue({ topSymbols: [], topProcesses: [], warnings: [] });
+      const result = await gnContext(
+        'fixture',
+        { action: 'context', query: 'parcel window limit', budget_bytes: 6000 },
+        {
+          resolveRepo: async (id) => ({ id, repoPath: root }),
+          callTool: async () => ({}),
+        },
+      );
+      expect(result.excerpts).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            path: 'policy.ts',
+            content: expect.stringContaining('311: ' + line),
+          }),
+        ]),
+      );
+      expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(6000);
+    } finally {
+      await fs.rm(root, { recursive: true, force: true });
+    }
+  });
+
+  it('recovers the initial window when a late match is beyond the line preview', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'context-late-prefix-'));
+    try {
+      execFileSync('git', ['init', '-q'], { cwd: root });
+      await fs.writeFile(
+        path.join(root, 'policy.ts'),
+        'function parcel() {}\n' +
+          '\n'.repeat(98) +
+          'return ' +
+          ' '.repeat(150) +
+          'parcelWindowLimit();',
+      );
+      exploreMock.mockResolvedValue({ topSymbols: [], topProcesses: [], warnings: [] });
+      const result = await gnContext(
+        'fixture',
+        { action: 'context', query: 'parcel window limit', budget_bytes: 6000 },
+        {
+          resolveRepo: async (id) => ({ id, repoPath: root }),
+          callTool: async () => ({}),
+        },
+      );
+      expect(result.excerpts).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ content: expect.stringContaining('1: function parcel') }),
+        ]),
+      );
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }

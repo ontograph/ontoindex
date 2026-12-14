@@ -119,6 +119,7 @@ interface Match {
   contentTerms: string[];
   exactIdentifiers?: string[];
   relatedSource?: string;
+  anchorLine?: number;
 }
 export interface TaskSearchResult {
   files: Match[];
@@ -204,7 +205,10 @@ export async function searchTaskFiles(
   }
   // Attribute complete matching lines to every needle. Binary output, unusual
   // encodings and large result sets are left to the original Git lookups.
-  const prefetch = async (needles: string[]) => {
+  // A location is a hint, never a source receipt. The caller must re-read
+  // and validate the window against its own snapshot before showing it.
+  const anchors = new Map<string, number>();
+  const prefetch = async (needles: string[], collectAnchors = false) => {
     // Only batch needles whose attribution we can reproduce with ASCII folding.
     const unique = [...new Set(needles)].filter(
       (n) => !lookups.has(n) && /^[a-zA-Z0-9_]+$/.test(n),
@@ -229,6 +233,7 @@ export async function searchTaskFiles(
       const found = new Map(unique.map((n) => [n, new Set<string>()]));
       // Stream records from the bounded stdout string. A binary diagnostic or
       // an ambiguous encoding must never be treated as an empty match set.
+      const best = new Map<string, { line: number; score: number }>();
       let start = 0;
       while (start < raw.length) {
         const end = raw.indexOf('\n', start);
@@ -241,14 +246,25 @@ export async function searchTaskFiles(
             ? match[1].slice(commit.length + 1)
             : match[1];
         const line = match[3].toLowerCase();
-        let attributed = false;
+        let hits = 0;
         for (const [needle, term] of folded) {
           if (!line.includes(term)) continue;
           found.get(needle)!.add(file);
-          attributed = true;
+          hits++;
         }
-        if (!attributed) return;
+        if (!hits) return;
+        if (
+          collectAnchors &&
+          line.length <= 2048 &&
+          !/^\s*(?:\/\/|\/\*|\*|#|import\b|from\s+\S+\s+import\b)/.test(line)
+        ) {
+          const score =
+            hits * 2 + Number(/\b(?:return|throw|if|function|def|fn|func|await)\b|=>/.test(line));
+          if (score > (best.get(file)?.score ?? 0))
+            best.set(file, { line: Number(match[2]), score });
+        }
       }
+      for (const [file, hint] of best) anchors.set(file, hint.line);
       for (const [needle, files] of found) lookups.set(needle, Promise.resolve(files));
     } catch (error) {
       if ((error as { code?: number }).code === 1)
@@ -262,7 +278,7 @@ export async function searchTaskFiles(
   const identifiers = [
     ...new Set(words.filter((word) => /[a-z\d][A-Z]|_/.test(word) && word.length >= 4)),
   ].slice(0, 8);
-  await prefetch([...terms.map(stem), ...identifiers]);
+  await prefetch([...terms.map(stem), ...identifiers], true);
   for (let offset = 0; offset < terms.length; offset += 4) {
     await Promise.all(
       terms.slice(offset, offset + 4).map(async (term) => {
@@ -330,6 +346,7 @@ export async function searchTaskFiles(
       pathTerms,
       contentTerms,
       ...(exactIdentifiers.length ? { exactIdentifiers } : {}),
+      ...(anchors.has(file) ? { anchorLine: anchors.get(file) } : {}),
     });
   }
   scored.sort((a, b) => b.score - a.score || a.path.localeCompare(b.path));

@@ -1,12 +1,15 @@
 import { createHash } from 'node:crypto';
+import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { promisify } from 'node:util';
 
 type Row = Record<string, unknown>;
 type Evidence = { path: string; fingerprint: string };
 type ContextReceipt = { key: string; generation: string; files: Evidence[] };
 type Task = {
   query?: string;
+  recovered?: Checkpoint;
   files: Evidence[];
   symbols: Array<{ name: string; path: string }>;
   relationships: Array<{
@@ -31,6 +34,7 @@ type Task = {
   pageReceipt?: { digest: string; files: Evidence[] };
   usage: {
     bytes: number;
+    bytesBySource: Record<string, number>;
     calls: number;
     tools: Record<string, number>;
     queries: Set<string>;
@@ -52,6 +56,75 @@ const MAX_ITEMS = 8;
 const MAX_NOTES = 10;
 const MAX_FILE_BYTES = 1_000_000;
 const DEFAULT_TASK_BUDGET = 20_000;
+const CHECKPOINT_TTL = 24 * 60 * 60_000;
+const git = promisify(execFile);
+type Checkpoint = {
+  expires: number;
+  head: string;
+  query?: string;
+  files: Evidence[];
+  tests: Evidence[];
+  reads: Evidence[];
+  changes: Evidence[];
+  completedReads: Task['completedReads'];
+  incomplete: boolean;
+  checks: Task['checks'];
+  decisions: string[];
+  openIssues: string[];
+  statistics: Row;
+};
+function mergeEvidence(old: Evidence[], current: Evidence[]): Evidence[] {
+  return [
+    ...new Map([...old, ...current].map((item) => [JSON.stringify(item), item])).values(),
+  ].slice(-MAX_ITEMS);
+}
+function mergeStatistics(base: Row | undefined, current: Row, usageV2: boolean): Row {
+  if (!base) return current;
+  const result = { ...current };
+  for (const field of usageV2 ? ['deliveredBytesBySource', 'tools'] : ['tools']) {
+    const combined = { ...((record(base[field]) ?? {}) as Record<string, number>) };
+    for (const [name, value] of Object.entries(record(current[field]) ?? {}))
+      if (typeof value === 'number') combined[name] = (combined[name] ?? 0) + value;
+    result[field] = combined;
+  }
+  for (const field of [
+    'deliveredBytes',
+    'calls',
+    'errors',
+    'repeatedSearches',
+    'emptySearches',
+    'callsWithoutNewSourceLines',
+    'reusedResponses',
+    'duplicateSourceLines',
+  ])
+    result[field] = Number(base[field] ?? 0) + Number(current[field] ?? 0);
+  result.estimatedTokens = Math.ceil(Number(result.deliveredBytes) / 4);
+  result.remainingTokens = Math.max(
+    0,
+    Number(result.taskBudgetTokens) - Number(result.estimatedTokens),
+  );
+  for (const field of ['candidateFiles', 'candidateTests'])
+    result[field] = [
+      ...new Set([
+        ...(Array.isArray(base[field]) ? base[field] : []),
+        ...(Array.isArray(current[field]) ? current[field] : []),
+      ]),
+    ].slice(-MAX_ITEMS);
+  if (usageV2)
+    result.uniqueSourceLinesBeforeRecovery =
+      Number(base.uniqueSourceLinesBeforeRecovery ?? 0) + Number(base.uniqueSourceLines ?? 0);
+  result.uniqueSourceLines = Number(current.uniqueSourceLines ?? 0);
+  if (usageV2)
+    result.accounting =
+      'Bytes and calls combine the checkpoint and this session without double counting. Unique source lines cover only activity after recovery; earlier line counts may overlap across checkpoints. Estimated tokens are not billing.';
+  return result;
+}
+const checkpointText = (value: string): string | undefined =>
+  /-----BEGIN |\bBearer\s+\S+|\b(?:sk|ghp|github_pat)_[\w-]{16,}|(?:password|passwd|secret|api[_-]?key|access[_-]?token)\s*[:=]/i.test(
+    value,
+  )
+    ? undefined
+    : value;
 const record = (value: unknown): Row | undefined =>
   value && typeof value === 'object' && !Array.isArray(value) ? (value as Row) : undefined;
 const list = (value: unknown): Row[] =>
@@ -185,7 +258,71 @@ function words(query: string): Set<string> {
 
 /** Owned by one MCP server instance; never keyed solely by a client-supplied ID. */
 export class TaskMemory {
+  private readonly memoryV2 = process.env.ONTOINDEX_TASK_MEMORY_V2 === '1';
+  private readonly artifactsV2 = process.env.ONTOINDEX_ARTIFACTS_V2 === '1';
+  private readonly usageV2 = process.env.ONTOINDEX_USAGE_V2 === '1';
   private readonly tasks = new Map<string, Task>();
+  private readonly checkpoints = new Map<string, Checkpoint>();
+  private readonly checkpointTimers = new Map<string, ReturnType<typeof setTimeout>>();
+  private readonly checkpointRevisions = new Map<string, symbol>();
+
+  /** Queue a bounded session-only checkpoint without delaying the response. */
+  scheduleCheckpoint(root: string, id: string): void {
+    if (!this.memoryV2) return;
+    const key = JSON.stringify([root, id]);
+    if (!this.checkpointRevisions.has(key) && this.checkpointRevisions.size >= MAX_TASKS) {
+      const oldest = this.checkpointRevisions.keys().next().value!;
+      const pending = this.checkpointTimers.get(oldest);
+      if (pending) clearTimeout(pending);
+      this.checkpointTimers.delete(oldest);
+      this.checkpointRevisions.delete(oldest);
+      this.checkpoints.delete(oldest);
+    }
+    this.checkpointRevisions.set(key, Symbol());
+    if (this.checkpointTimers.has(key)) return;
+    const timer = setTimeout(() => {
+      this.checkpointTimers.delete(key);
+      const task = this.get(root, id, false);
+      if (!task) return;
+      const revision = this.checkpointRevisions.get(key);
+      const historical = task.recovered;
+      const checkpoint = {
+        expires: Date.now() + CHECKPOINT_TTL,
+        query: task.query && checkpointText(task.query),
+        files: mergeEvidence(historical?.files ?? [], task.files),
+        tests: mergeEvidence(historical?.tests ?? [], task.tests),
+        reads: mergeEvidence(historical?.reads ?? [], task.reads),
+        changes: mergeEvidence(historical?.changes ?? [], task.changes),
+        completedReads: [...(historical?.completedReads ?? []), ...task.completedReads].slice(
+          -MAX_ITEMS,
+        ),
+        incomplete: task.incomplete || !!historical?.incomplete,
+        checks: task.checks
+          .filter((item) => checkpointText(item.path))
+          .map((item) => ({ ...item })),
+        decisions: task.decisions.filter((item) => checkpointText(item)),
+        openIssues: task.openIssues.filter((item) => checkpointText(item)),
+        statistics: this.statistics(root, id),
+      };
+      void git('git', ['rev-parse', '--verify', 'HEAD'], { cwd: root, timeout: 5000 })
+        .then(({ stdout }) => {
+          const head = stdout.trim();
+          if (!/^[a-f0-9]{40,64}$/.test(head) || this.checkpointRevisions.get(key) !== revision)
+            return;
+          this.checkpoints.delete(key);
+          this.checkpoints.set(key, { ...checkpoint, head: historical?.head ?? head });
+          while (this.checkpoints.size > MAX_TASKS)
+            this.checkpoints.delete(this.checkpoints.keys().next().value!);
+        })
+        .catch(() => undefined);
+    }, 250);
+    timer.unref?.();
+    this.checkpointTimers.set(key, timer);
+  }
+
+  taskQuery(root: string, id: string): string | undefined {
+    return this.memoryV2 || this.artifactsV2 ? this.get(root, id, false)?.query : undefined;
+  }
 
   private get(root: string, id: string, create: boolean): Task | undefined {
     const now = Date.now();
@@ -212,6 +349,7 @@ export class TaskMemory {
         touched: now,
         usage: {
           bytes: 0,
+          bytesBySource: {},
           calls: 0,
           tools: {},
           queries: new Set(),
@@ -235,7 +373,13 @@ export class TaskMemory {
   }
 
   reset(root: string, id: string): Row {
-    this.tasks.delete(JSON.stringify([root, id]));
+    const key = JSON.stringify([root, id]);
+    this.tasks.delete(key);
+    this.checkpoints.delete(key);
+    const timer = this.checkpointTimers.get(key);
+    if (timer) clearTimeout(timer);
+    this.checkpointTimers.delete(key);
+    this.checkpointRevisions.delete(key);
     return { version: 1, action: 'reset', cleared: true, scope: 'mcp-session' };
   }
 
@@ -308,12 +452,108 @@ export class TaskMemory {
     return {
       ...(remaining.length ? { targets: remaining } : {}),
       advice,
+      ...(this.usageV2 && remaining.length
+        ? { nextStep: { action: 'read', ...remaining[0] } }
+        : this.usageV2 && task.incomplete
+          ? { nextStep: { action: 'review_incomplete_evidence' } }
+          : {}),
       remainingTokens: this.remaining(root, id),
     };
   }
 
   async resume(root: string, id: string, decisions?: string[], issues?: string[]): Promise<Row> {
-    const task = this.get(root, id, true)!;
+    let existing = this.get(root, id, false);
+    const key = JSON.stringify([root, id]);
+    const checkpoint = this.memoryV2
+      ? (existing?.recovered ??
+        (!existing ||
+        (!existing.query &&
+          !existing.files.length &&
+          !existing.tests.length &&
+          !existing.reads.length &&
+          !existing.changes.length)
+          ? this.checkpoints.get(key)
+          : undefined))
+      : undefined;
+    if (checkpoint && (existing?.recovered === checkpoint || checkpoint.expires > Date.now())) {
+      if (!existing?.recovered) {
+        existing ??= this.get(root, id, true)!;
+        existing.recovered = checkpoint;
+        if (
+          existing.usage.budget === undefined &&
+          checkpoint.statistics.budgetSource === 'custom' &&
+          typeof checkpoint.statistics.taskBudgetTokens === 'number'
+        )
+          existing.usage.budget = checkpoint.statistics.taskBudgetTokens;
+        existing.query ??= checkpoint.query;
+        existing.checks = [...checkpoint.checks, ...existing.checks].slice(-MAX_ITEMS);
+        if (!existing.decisions.length) existing.decisions = [...checkpoint.decisions];
+        if (!existing.openIssues.length) existing.openIssues = [...checkpoint.openIssues];
+      }
+      // Keep observed paths as historical records before revalidation removes changed files.
+      for (const field of ['files', 'tests', 'reads', 'changes'] as const)
+        checkpoint[field] = mergeEvidence(checkpoint[field], existing[field]);
+      await this.revalidate(root, existing);
+      let head: string | undefined;
+      try {
+        head = (
+          await git('git', ['rev-parse', '--verify', 'HEAD'], { cwd: root, timeout: 5000 })
+        ).stdout.trim();
+      } catch {
+        // An unavailable HEAD makes the historical checkpoint stale.
+      }
+      const entries = [
+        ...checkpoint.files,
+        ...checkpoint.tests,
+        ...checkpoint.reads,
+        ...checkpoint.changes,
+      ];
+      const stalePaths = (
+        await Promise.all(
+          entries.map(async (item) =>
+            (await fingerprint(root, item.path))?.fingerprint === item.fingerprint
+              ? undefined
+              : item.path,
+          ),
+        )
+      ).filter((item): item is string => !!item);
+      const headChanged = head !== checkpoint.head;
+      const stale = headChanged || stalePaths.length > 0;
+      const alreadyRead = new Set(
+        [...checkpoint.completedReads, ...existing.completedReads].map((item) => item.path),
+      );
+      const next = stale ? undefined : checkpoint.files.find((item) => !alreadyRead.has(item.path));
+      const paths = (old: Evidence[], current: Evidence[]) => [
+        ...new Set(mergeEvidence(old, current).map((item) => item.path)),
+      ];
+      return {
+        version: 1,
+        action: 'resume',
+        scope: 'mcp-session',
+        recovered: true,
+        query: existing.query,
+        files: paths(checkpoint.files, existing.files),
+        tests: paths(checkpoint.tests, existing.tests),
+        reads: paths(checkpoint.reads, existing.reads),
+        changes: paths(checkpoint.changes, existing.changes),
+        checks: existing.checks,
+        decisions: decisions?.slice(-MAX_NOTES) ?? existing.decisions,
+        openIssues: issues?.slice(-MAX_NOTES) ?? existing.openIssues,
+        statistics: this.statistics(root, id),
+        ...(this.usageV2 && next
+          ? { guidance: { nextStep: { action: 'read', path: next.path } } }
+          : this.usageV2 && !stale && checkpoint.incomplete
+            ? { guidance: { nextStep: { action: 'review_incomplete_evidence' } } }
+            : {}),
+        stale,
+        headChanged,
+        stalePaths: [...new Set(stalePaths)],
+        limitations:
+          'Recovered session checkpoint is historical; verify stale evidence. Read receipts are not restored.',
+      };
+    }
+    if (checkpoint) this.checkpoints.delete(key);
+    const task = existing ?? this.get(root, id, true)!;
     await this.revalidate(root, task);
     return {
       version: 1,
@@ -343,8 +583,9 @@ export class TaskMemory {
     const u = task.usage;
     const budget = u.budget ?? DEFAULT_TASK_BUDGET;
     const estimated = Math.ceil(u.bytes / 4);
-    return {
+    const current = {
       deliveredBytes: u.bytes,
+      ...(this.usageV2 ? { deliveredBytesBySource: { ...u.bytesBySource } } : {}),
       estimatedTokens: estimated,
       taskBudgetTokens: budget,
       budgetSource: u.budget === undefined ? 'default' : 'custom',
@@ -361,9 +602,11 @@ export class TaskMemory {
       errors: u.errors,
       candidateFiles: task.files.map((item) => item.path),
       candidateTests: task.tests.map((item) => item.path),
-      accounting:
-        'Estimated tokens are UTF-8 response bytes divided by four; source-line counts cover confirmed complete lines only.',
+      accounting: this.usageV2
+        ? 'Delivered bytes count MCP response text by source. Estimated tokens are UTF-8 response bytes divided by four and are not billing; source-line counts cover confirmed complete lines only.'
+        : 'Estimated tokens are UTF-8 response bytes divided by four; source-line counts cover confirmed complete lines only.',
     };
+    return mergeStatistics(task.recovered?.statistics, current, this.usageV2);
   }
 
   setBudget(root: string, id: string, budget: unknown): void {
@@ -377,14 +620,22 @@ export class TaskMemory {
   }
 
   budgetMode(root: string, id: string): 'normal' | 'compact' | 'tight' | 'critical' {
-    const usage = this.get(root, id, true)!.usage;
-    const ratio = Math.ceil(usage.bytes / 4) / (usage.budget ?? DEFAULT_TASK_BUDGET);
+    const task = this.get(root, id, true)!;
+    const usage = task.usage;
+    const ratio =
+      Math.ceil((usage.bytes + Number(task.recovered?.statistics.deliveredBytes ?? 0)) / 4) /
+      (usage.budget ?? DEFAULT_TASK_BUDGET);
     return ratio < 0.4 ? 'normal' : ratio < 0.7 ? 'compact' : ratio < 0.9 ? 'tight' : 'critical';
   }
 
   remaining(root: string, id: string): number {
-    const usage = this.get(root, id, true)!.usage;
-    return Math.max(0, (usage.budget ?? DEFAULT_TASK_BUDGET) - Math.ceil(usage.bytes / 4));
+    const task = this.get(root, id, true)!;
+    const usage = task.usage;
+    return Math.max(
+      0,
+      (usage.budget ?? DEFAULT_TASK_BUDGET) -
+        Math.ceil((usage.bytes + Number(task.recovered?.statistics.deliveredBytes ?? 0)) / 4),
+    );
   }
 
   account(
@@ -398,7 +649,28 @@ export class TaskMemory {
     isError = false,
   ): void {
     const u = this.get(root, id, true)!.usage;
-    u.bytes += Buffer.byteLength(text, 'utf8');
+    const bytes = Buffer.byteLength(text, 'utf8');
+    u.bytes += bytes;
+    if (this.usageV2) {
+      const actions = new Set([
+        'context',
+        'read',
+        'find',
+        'symbol',
+        'changes',
+        'output',
+        'artifact',
+        'batch',
+        'handoff',
+        'resume',
+        'reset',
+      ]);
+      const source =
+        tool === 'gn_context' && actions.has(String(args.action))
+          ? `gn_context:${String(args.action)}`
+          : 'other-mcp';
+      u.bytesBySource[source] = (u.bytesBySource[source] ?? 0) + bytes;
+    }
     u.calls++;
     if (isError) u.errors++;
     if (containsReuse(result)) u.reusedResponses++;
@@ -469,11 +741,27 @@ export class TaskMemory {
     if (task.generation && generation && task.generation !== generation) return;
     await this.revalidate(root, task);
     const prior = new Set(task.files.map((item) => item.path));
+    const reviewed = new Set(
+      task.completedReads.filter((item) => !item.symbol).map((item) => item.path),
+    );
+    // Prefer a new lead over a fully read file on a follow-up. Never override
+    // an explicit path or use a receipt for a changed file or a single method.
+    const selectors = new Set(
+      (query.match(/[\p{L}\p{N}_./-]+/gu) ?? []).map((token) =>
+        token.replace(/^\.\//, '').replace(/\.+$/, ''),
+      ),
+    );
+    const priority = (file: Row) => {
+      const name = String(file.path);
+      if (selectors.has(name) || selectors.has(path.basename(name))) return 2;
+      if (reviewed.has(name)) return -1;
+      return prior.has(name) ? 1 : 0;
+    };
     // Reorder only current, independently retrieved evidence; never hide a result.
     const files = row.files as Row[];
     // At most one position of promotion keeps the current retrieval dominant.
     for (let i = 1; i < files.length; i++) {
-      if (prior.has(String(files[i].path)) && !prior.has(String(files[i - 1].path))) {
+      if (priority(files[i]) > priority(files[i - 1])) {
         [files[i - 1], files[i]] = [files[i], files[i - 1]];
       }
     }

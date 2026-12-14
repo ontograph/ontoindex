@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import { TaskMemory } from '../../../src/mcp/super/task-memory.js';
 
 const roots: string[] = [];
@@ -15,10 +16,160 @@ async function root(): Promise<string> {
 }
 afterEach(async () => {
   vi.useRealTimers();
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
   await Promise.all(roots.splice(0).map((dir) => fs.rm(dir, { recursive: true, force: true })));
 });
 
 describe('session task memory', () => {
+  it('keeps new accounting and checkpoint work disabled unless explicitly enabled', async () => {
+    vi.stubEnv('ONTOINDEX_TASK_MEMORY_V2', 'true');
+    vi.stubEnv('ONTOINDEX_USAGE_V2', 'true');
+    vi.stubEnv('ONTOINDEX_ARTIFACTS_V2', 'true');
+    const dir = await root();
+    const memory = new TaskMemory();
+    await memory.delivered(dir, 'task', { action: 'context', query: 'route' }, {});
+    memory.account(dir, 'task', 'gn_context', { action: 'read' }, 'test', [], {});
+    memory.scheduleCheckpoint(dir, 'task');
+    expect(memory.taskQuery(dir, 'task')).toBeUndefined();
+    expect(memory.statistics(dir, 'task').deliveredBytesBySource).toBeUndefined();
+    expect((await memory.resume(dir, 'task')).recovered).toBeUndefined();
+  });
+  it('exposes the task query for artifacts independently of automatic memory', async () => {
+    vi.stubEnv('ONTOINDEX_TASK_MEMORY_V2', '0');
+    vi.stubEnv('ONTOINDEX_ARTIFACTS_V2', '1');
+    const dir = await root();
+    const memory = new TaskMemory();
+    await memory.delivered(dir, 'task', { action: 'context', query: 'route' }, {});
+    expect(memory.taskQuery(dir, 'task')).toBe('route');
+    memory.scheduleCheckpoint(dir, 'task');
+    expect((await memory.resume(dir, 'task')).recovered).toBeUndefined();
+  });
+  it('distinguishes empty and nonempty find results', async () => {
+    const dir = await root();
+    const memory = new TaskMemory();
+    memory.account(dir, 'task', 'gn_context', { action: 'find', pattern: 'route' }, '{}', [], {
+      matches: [{ path: 'a.ts', line: 1 }],
+    });
+    memory.account(dir, 'task', 'gn_context', { action: 'find', pattern: 'missing' }, '{}', [], {
+      matches: [],
+    });
+    expect(memory.statistics(dir, 'task')).toMatchObject({ emptySearches: 1 });
+  });
+  it('recovers a bounded session checkpoint without restoring receipts and detects stale files', async () => {
+    vi.stubEnv('ONTOINDEX_TASK_MEMORY_V2', '1');
+    vi.stubEnv('ONTOINDEX_USAGE_V2', '1');
+    const dir = await root();
+    execFileSync('git', ['init', '-q', dir]);
+    execFileSync('git', ['-C', dir, 'add', 'a.ts', 'b.ts']);
+    execFileSync('git', [
+      '-C',
+      dir,
+      '-c',
+      'user.name=Test',
+      '-c',
+      'user.email=test@example.invalid',
+      'commit',
+      '-qm',
+      'initial',
+    ]);
+    const now = Date.now();
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(now);
+    const memory = new TaskMemory();
+    await memory.delivered(
+      dir,
+      'task\0workspace',
+      { action: 'context', query: 'route handler' },
+      {
+        files: [{ path: 'a.ts' }, { path: 'b.ts' }],
+        tests: [{ path: 'b.ts' }],
+      },
+    );
+    await memory.delivered(
+      dir,
+      'task\0workspace',
+      { action: 'read', path: 'a.ts', format: 'full' },
+      {
+        path: 'a.ts',
+        format: 'full',
+        linesText: '1|first',
+        provenance: {
+          readMode: 'workspace',
+          sha256: createHash('sha256').update('first').digest('hex'),
+        },
+      },
+    );
+    memory.commitNotes(dir, 'task\0workspace', ['keep route'], ['check error']);
+    memory.account(dir, 'task\0workspace', 'gn_context', { action: 'read' }, 'тест', [], {});
+    memory.scheduleCheckpoint(dir, 'task\0workspace');
+    await new Promise((resolve) => setTimeout(resolve, 750));
+    clock.mockReturnValue(now + 31 * 60_000);
+    expect(await memory.resume(dir, 'task\0workspace')).toMatchObject({
+      recovered: true,
+      stale: false,
+      query: 'route handler',
+      decisions: ['keep route'],
+      openIssues: ['check error'],
+      statistics: { deliveredBytes: 8, deliveredBytesBySource: { 'gn_context:read': 8 } },
+      guidance: { nextStep: { action: 'read', path: 'b.ts' } },
+    });
+    expect((await memory.resume(dir, 'other\0workspace')).recovered).toBeUndefined();
+    memory.account(dir, 'task\0workspace', 'gn_context', { action: 'resume' }, 'ok', [], {});
+    expect(await memory.resume(dir, 'task\0workspace')).toMatchObject({
+      recovered: true,
+      statistics: {
+        deliveredBytes: 10,
+        deliveredBytesBySource: { 'gn_context:read': 8, 'gn_context:resume': 2 },
+      },
+    });
+    await memory.delivered(
+      dir,
+      'task\0workspace',
+      { action: 'read', path: 'b.ts', format: 'full' },
+      {
+        path: 'b.ts',
+        format: 'full',
+        linesText: '1|second',
+        provenance: {
+          readMode: 'workspace',
+          sha256: createHash('sha256').update('second').digest('hex'),
+        },
+      },
+    );
+    memory.account(dir, 'task\0workspace', 'gn_context', { action: 'read' }, 'new', [], {});
+    expect(await memory.resume(dir, 'task\0workspace')).toMatchObject({
+      recovered: true,
+      query: 'route handler',
+      files: ['a.ts', 'b.ts'],
+      tests: ['b.ts'],
+      reads: ['a.ts', 'b.ts'],
+      decisions: ['keep route'],
+      openIssues: ['check error'],
+      statistics: {
+        deliveredBytes: 13,
+        deliveredBytesBySource: { 'gn_context:read': 11, 'gn_context:resume': 2 },
+      },
+    });
+    await fs.writeFile(path.join(dir, 'b.ts'), 'changed');
+    expect(await memory.resume(dir, 'task\0workspace')).toMatchObject({
+      stale: true,
+      stalePaths: ['b.ts'],
+    });
+    memory.scheduleCheckpoint(dir, 'task\0workspace');
+    await new Promise((resolve) => setTimeout(resolve, 750));
+    clock.mockReturnValue(now + 62 * 60_000);
+    expect(await memory.resume(dir, 'task\0workspace')).toMatchObject({
+      recovered: true,
+      stale: true,
+      stalePaths: ['b.ts'],
+      query: 'route handler',
+      reads: ['a.ts', 'b.ts'],
+      decisions: ['keep route'],
+      statistics: { deliveredBytes: 13 },
+    });
+    memory.reset(dir, 'task\0workspace');
+    expect((await memory.resume(dir, 'task\0workspace')).recovered).toBeUndefined();
+  });
   it('guides remaining delivered targets, revalidates reads, and isolates scope and topics', async () => {
     const dir = await root();
     const memory = new TaskMemory();
@@ -342,6 +493,42 @@ describe('session task memory', () => {
     expect(await memory.resume(first, 'one')).toMatchObject({ files: [], symbols: [] });
   });
 
+  it('prefers unread follow-ups without demoting an explicitly requested or changed file', async () => {
+    const dir = await root();
+    const memory = new TaskMemory();
+    await memory.delivered(
+      dir,
+      'task',
+      { action: 'context', query: 'parcel route' },
+      { files: [{ path: 'a.ts' }] },
+    );
+    await memory.delivered(
+      dir,
+      'task',
+      { action: 'read', path: 'a.ts', format: 'full' },
+      {
+        path: 'a.ts',
+        format: 'full',
+        linesText: '1|first',
+        provenance: {
+          readMode: 'workspace',
+          sha256: createHash('sha256').update('first').digest('hex'),
+        },
+      },
+    );
+    const lead = async (query: string) => {
+      const result = { files: [{ path: 'a.ts' }, { path: 'b.ts' }] };
+      await memory.rerank(dir, 'task', query, result);
+      return result.files[0].path;
+    };
+    expect(await lead('parcel handler')).toBe('b.ts');
+    expect(await lead('parcel handler a.ts')).toBe('a.ts');
+    expect(await lead('parcel handler a.ts.')).toBe('a.ts');
+    expect(await lead('parcel handler ./a.ts')).toBe('a.ts');
+    expect(await lead('currency conversion')).toBe('a.ts');
+    await fs.writeFile(path.join(dir, 'a.ts'), 'new');
+    expect(await lead('parcel handler')).toBe('a.ts');
+  });
   it('reranks only fresh evidence for related queries and retains original candidates', async () => {
     const dir = await root();
     const memory = new TaskMemory();

@@ -126,6 +126,58 @@ beforeEach(async () => {
 });
 
 describe('gn_context MCP dispatch for Git changes', () => {
+  it('returns unverified checks tied to changed branch lines through MCP', async () => {
+    vi.stubEnv('ONTOINDEX_NAVIGATION_V2', '1');
+    const root = await createGitRoot();
+    await fs.writeFile(
+      path.join(root, 'sample.ts'),
+      'export function run(x: boolean) {\n  return x;\n}\n',
+    );
+    execFileSync('git', ['add', 'sample.ts'], { cwd: root });
+    execFileSync('git', ['commit', '-qm', 'base'], { cwd: root });
+    await fs.writeFile(
+      path.join(root, 'sample.ts'),
+      'export function run(x: boolean) {\n  if (x) return true;\n  return false;\n}\n',
+    );
+    const call = await createContextCall(root);
+    const page = parseResponse(
+      await call({ action: 'changes', base_ref: 'HEAD', budget_bytes: 4096 }),
+    );
+    expect(page.suggestedChecks).toEqual([
+      expect.objectContaining({
+        path: 'sample.ts',
+        line: 2,
+        kind: 'branch',
+        verification: 'not confirmed',
+      }),
+    ]);
+    expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThanOrEqual(4096);
+    vi.stubEnv('ONTOINDEX_NAVIGATION_V2', 'true');
+    const disabled = parseResponse(
+      await call({ action: 'changes', base_ref: 'HEAD', budget_bytes: 4096 }),
+    );
+    expect(disabled.suggestedChecks).toBeUndefined();
+  });
+  it('identifies removed branch candidates in the base revision', async () => {
+    vi.stubEnv('ONTOINDEX_NAVIGATION_V2', '1');
+    const root = await createGitRoot();
+    await fs.writeFile(path.join(root, 'sample.ts'), 'if (denied) throw error;\nrun();\n');
+    execFileSync('git', ['add', 'sample.ts'], { cwd: root });
+    execFileSync('git', ['commit', '-qm', 'base'], { cwd: root });
+    await fs.writeFile(path.join(root, 'sample.ts'), 'run();\n');
+    const call = await createContextCall(root);
+    const page = parseResponse(
+      await call({ action: 'changes', base_ref: 'HEAD', budget_bytes: 4096 }),
+    );
+    expect(page.suggestedChecks).toEqual([
+      expect.objectContaining({
+        path: 'sample.ts',
+        line: 1,
+        revision: 'base',
+        verification: 'not confirmed',
+      }),
+    ]);
+  });
   it('reads and continues open ranges through the MCP protocol', async () => {
     const { Client } = await import('@modelcontextprotocol/sdk/client/index.js');
     const { InMemoryTransport } = await import('@modelcontextprotocol/sdk/inMemory.js');
@@ -247,6 +299,35 @@ describe('gn_context MCP dispatch for Git changes', () => {
         expect.objectContaining({ targetIndex: 0, linesText: '1|one\n2|two\n3|three' }),
         expect.objectContaining({ targetIndex: 1, linesText: '2|two\n3|three' }),
       ]),
+    );
+    const forcedBatch = parseResponse(
+      await callContext({
+        action: 'read',
+        task_id: 'provenance-test',
+        force_read: true,
+        targets: [1, 2, 3].map((line) => ({
+          path: 'src/sample.ts',
+          start_line: line,
+          end_line: line,
+        })),
+      }),
+    );
+    expect(forcedBatch.results).toMatchObject(
+      [1, 2, 3].map(() => ({ provenance: { source: 'working-tree' } })),
+    );
+    const legacyBatch = parseResponse(
+      await callContext({
+        action: 'read',
+        api_version: 1,
+        targets: [1, 2, 3].map((line) => ({
+          path: 'src/sample.ts',
+          start_line: line,
+          end_line: line,
+        })),
+      }),
+    );
+    expect(legacyBatch.results).toMatchObject(
+      [1, 2, 3].map(() => ({ provenance: { source: 'working-tree' } })),
     );
     for (const request of [
       { action: 'auto', path: 'src/sample.ts', start_line: 2, force_read: true },

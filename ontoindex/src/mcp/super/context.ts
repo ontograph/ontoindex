@@ -1788,6 +1788,59 @@ async function buildContext(
               ...(source.indexedCommit ? { indexedCommit: source.indexedCommit } : {}),
               reason: `Source excerpt around ranked symbol ${ranked.name || ranked.nodeId}.`,
             };
+            // Search a bounded portion of the symbol body for task terms. The
+            // declaration alone often misses the behavior the task describes.
+            const bodyEnd = Math.min(source.totalLines, endLine || startLine, startLine + 199);
+            if (
+              process.env.ONTOINDEX_NAVIGATION_V2 === '1' &&
+              bodyEnd > lastLine &&
+              lexical.terms.length
+            ) {
+              const body = await readSnapshotLines(source, startLine, bodyEnd, 1);
+              const anchor = selectContextExcerptAnchor(body.lines, lexical.terms);
+              const anchorLine = Number(anchor?.line);
+              if (Number.isSafeInteger(anchorLine) && anchorLine > lastLine) {
+                const start = Math.max(startLine, anchorLine - 1);
+                const end = Math.min(bodyEnd, start + 3);
+                const window = await readSnapshotLines(source, start, end, 1);
+                if (!window.truncated && window.lines.every((line) => !line.part)) {
+                  excerpts.push({
+                    ...excerptBase,
+                    startLine: start,
+                    endLine: end,
+                    reason: `Task-matching window inside ${ranked.name || ranked.nodeId}; verify relevance.`,
+                    content: window.lines.map((line) => `${line.line}: ${line.text}`).join('\n'),
+                  });
+                }
+              }
+              const alternative = body.lines.find((candidate) => {
+                const text = String(candidate.text ?? '').trim();
+                return (
+                  Number(candidate.line) > lastLine &&
+                  !/^(?:\/\/|\/\*|\*|#)/.test(text) &&
+                  /\b(?:else|catch|throw|fallback|default|raise|reject)\b/i.test(text)
+                );
+              });
+              const alternativeLine = Number(alternative?.line);
+              if (
+                Number.isSafeInteger(alternativeLine) &&
+                (!Number.isSafeInteger(anchorLine) || Math.abs(alternativeLine - anchorLine) > 3)
+              ) {
+                const start = Math.max(startLine, alternativeLine - 1);
+                const end = Math.min(bodyEnd, start + 3);
+                const window = await readSnapshotLines(source, start, end, 1);
+                if (!window.truncated && window.lines.every((line) => !line.part)) {
+                  excerpts.push({
+                    ...excerptBase,
+                    startLine: start,
+                    endLine: end,
+                    reason:
+                      'Potential alternative or error path in the ranked symbol; verify relevance.',
+                    content: window.lines.map((line) => `${line.line}: ${line.text}`).join('\n'),
+                  });
+                }
+              }
+            }
             if (params.api_version !== 1) {
               // Keep a useful contiguous window as the first pageable item, even
               // when another line in the original window is long. Preserve the
@@ -1971,7 +2024,7 @@ async function buildContext(
     for (const match of lexical.tests) {
       tests.push({
         path: match.path,
-        reason: `Heuristic test candidate; ${match.pathTerms.length || match.contentTerms.length ? `query word stems matched ${match.pathTerms.length ? `path (${match.pathTerms.join(', ')})` : ''}${match.pathTerms.length && match.contentTerms.length ? '; ' : ''}${match.contentTerms.length ? `content (${match.contentTerms.join(', ')})` : ''}. ` : ''}${match.relatedSource ? `Path or content mentions selected source name ${match.relatedSource}. ` : ''}Relationship to the task is not verified.`,
+        reason: `Heuristic test candidate; ${match.pathTerms.length || match.contentTerms.length ? `query word stems matched ${match.pathTerms.length ? `path (${match.pathTerms.join(', ')})` : ''}${match.pathTerms.length && match.contentTerms.length ? '; ' : ''}${match.contentTerms.length ? `content (${match.contentTerms.join(', ')})` : ''}. ` : ''}${process.env.ONTOINDEX_NAVIGATION_V2 === '1' && match.exactIdentifiers?.length ? `Exact task identifiers matched (${match.exactIdentifiers.join(', ')}). ` : ''}${match.relatedSource ? `Path or content mentions selected source name ${match.relatedSource}. ` : ''}Relationship to the task is not verified.`,
         source: 'task-lexical-search',
       });
     }
@@ -2027,14 +2080,20 @@ async function buildContext(
       tests,
     });
     const rankedLead = leadingFiles[0]?.path;
+    const additional = selectAdditionalLexicalPath(lexical.files, excerpts, params.query as string);
     const lead =
       excerpts.some((item) => item.path === rankedLead) && rankedSymbols.length
-        ? (selectAdditionalLexicalPath(lexical.files, excerpts, params.query as string) ??
-          rankedLead)
+        ? (additional ?? rankedLead)
         : rankedLead;
+    const hint = lexical.files.find((file) => file.path === lead)?.anchorLine;
+    const covered = excerpts.some(
+      (item) =>
+        item.path === lead &&
+        (!hint || (Number(item.startLine) <= hint && hint <= Number(item.endLine))),
+    );
     if (
       typeof lead === 'string' &&
-      !excerpts.some((item) => item.path === lead) &&
+      !covered &&
       (params.read_mode !== 'committed' || committedSource)
     ) {
       try {
@@ -2048,8 +2107,24 @@ async function buildContext(
           sourceSnapshots.set(lead, source);
         }
         if (!source.binary && source.totalLines) {
-          const sample = await readSnapshotLines(source, 1, Math.min(source.totalLines, 200), 1);
-          const best = selectContextExcerptAnchor(sample.lines, lexical.terms);
+          const sampleStart = hint && hint <= source.totalLines ? Math.max(1, hint - 8) : 1;
+          const sample = await readSnapshotLines(
+            source,
+            sampleStart,
+            Math.min(source.totalLines, sampleStart + (sampleStart === 1 ? 199 : 16)),
+            1,
+          );
+          let best = selectContextExcerptAnchor(sample.lines, lexical.terms);
+          if (!best && sampleStart > 1) {
+            // A grep match can lie outside the visible prefix of a long line.
+            const fallback = await readSnapshotLines(
+              source,
+              1,
+              Math.min(source.totalLines, 200),
+              1,
+            );
+            best = selectContextExcerptAnchor(fallback.lines, lexical.terms);
+          }
           if (best) {
             const start = Math.max(1, Number(best.line) - 1);
             const end = Math.min(source.totalLines, start + 7);
@@ -6056,6 +6131,63 @@ async function emitGitChangePage(
       requestedBytes,
       requestedTokens,
     );
+    // Advice is derived only from complete changed lines in patch fragments on
+    // this page. It is not evidence that a test exists or has run.
+    const suggestedChecks: Array<Record<string, unknown>> = [];
+    for (const file of process.env.ONTOINDEX_NAVIGATION_V2 === '1' ? files : []) {
+      const patch = String(file.patch ?? '');
+      let line = 0;
+      let oldLine = 0;
+      for (const text of patch.split('\n').slice(0, -1)) {
+        const hunk = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(text);
+        if (hunk) {
+          oldLine = Number(hunk[1]);
+          line = Number(hunk[2]);
+          continue;
+        }
+        if ((!line && !oldLine) || text.startsWith('+++') || text.startsWith('---')) continue;
+        if (text.startsWith('+') || text.startsWith('-')) {
+          const removed = text.startsWith('-');
+          const code = text.slice(1).trim();
+          const kind = /^(?:\/\/|\/\*|\*|#)/.test(code)
+            ? undefined
+            : /\b(?:catch|throw|raise|reject|panic)\b/.test(code)
+              ? 'error'
+              : /\b(?:if|else|case|switch|unless)\b|\?\?/.test(code)
+                ? 'branch'
+                : undefined;
+          if (
+            kind &&
+            suggestedChecks.filter((check) => check.revision === (removed ? 'base' : 'current'))
+              .length < 2
+          ) {
+            suggestedChecks.push({
+              path: file.path,
+              line: removed ? oldLine : line,
+              revision: removed ? 'base' : 'current',
+              kind,
+              suggestion: removed
+                ? 'Check whether removing this path changes the expected behavior.'
+                : kind === 'error'
+                  ? 'Check this changed error path and its outcome.'
+                  : 'Check both outcomes of this changed branch.',
+              verification: 'not confirmed',
+            });
+          }
+          if (removed) oldLine += 1;
+          else line += 1;
+        } else if (text.startsWith(' ')) {
+          line += 1;
+          oldLine += 1;
+        }
+      }
+    }
+    if (suggestedChecks.length) {
+      result.suggestedChecks = suggestedChecks;
+      if (Buffer.byteLength(JSON.stringify(result), 'utf8') + 24 > budget)
+        delete result.suggestedChecks;
+      else updateBudgetMetrics(result);
+    }
     Object.assign(result, {
       [Symbol.for('ontoindex.context.pageRetry')]: {
         retry: (nextBudget: number) =>

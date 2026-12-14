@@ -22,10 +22,13 @@ type Save = Scope & {
   memory: TaskMemory;
   checkpoint: HandoffCheckpoint;
   ttlMs?: number;
+  artifactScope?: string;
+  artifactIds?: unknown;
 };
 type Load = Scope & { capability: string };
 const MAX_TTL = 24 * 60 * 60_000;
 const LIMIT = 256 * 1024;
+const artifactsV2 = process.env.ONTOINDEX_ARTIFACTS_V2 === '1';
 const hash = (value: string | Buffer) => createHash('sha256').update(value).digest('hex');
 
 function validateCheckpoint(value: unknown): asserts value is HandoffCheckpoint {
@@ -158,6 +161,8 @@ async function fingerprint(root: string, file: string): Promise<string | null> {
 
 /** Explicit, private export. The capability is the only way to locate the checkpoint. */
 export async function saveHandoff(args: Save): Promise<{ capability: string; expiresAt: string }> {
+  if (!artifactsV2 && args.artifactIds !== undefined)
+    throw new Error('Artifact handoff requires ONTOINDEX_ARTIFACTS_V2=1.');
   validateScope(args);
   validateCheckpoint(args.checkpoint);
   if (typeof args.taskId !== 'string' || args.taskId.length > 2048)
@@ -181,6 +186,22 @@ export async function saveHandoff(args: Save): Promise<{ capability: string; exp
   const evidence = Object.fromEntries(
     await Promise.all(paths.map(async (file) => [file, await fingerprint(root, file)])),
   );
+  const artifacts =
+    args.artifactIds === undefined
+      ? []
+      : await (async () => {
+          if (typeof args.artifactScope !== 'string') throw new Error('Artifact scope required.');
+          const { exportHandoffArtifacts } = await import('./context-store.js');
+          return exportHandoffArtifacts(root, args.artifactScope, args.artifactIds);
+        })();
+  const secretPattern =
+    /-----BEGIN (?:[A-Z0-9 ]* )?PRIVATE KEY-----|\bBearer\s+[A-Za-z0-9._~+\/-]{12,}|\b(?:sk|ghp|github_pat)_[A-Za-z0-9_-]{16,}|(?:password|passwd|secret|api[_-]?key|access[_-]?token|captureSession|readReceipt|capability)["'\s]*[:=]\s*["']?[^\s"',}]{8,}/i;
+  if (
+    secretPattern.test(JSON.stringify(args.checkpoint)) ||
+    secretPattern.test(JSON.stringify(resume)) ||
+    artifacts.some((item) => secretPattern.test(item.content))
+  )
+    throw new Error('Handoff appears to contain a credential; remove it before saving.');
   const expiresAt = new Date(Date.now() + ttl).toISOString();
   const payload = JSON.stringify({
     version: 1,
@@ -192,7 +213,10 @@ export async function saveHandoff(args: Save): Promise<{ capability: string; exp
     checkpoint: args.checkpoint,
     resume,
     evidence,
+    ...(artifactsV2 ? { artifacts } : {}),
   });
+  // Check both explicit notes and the derived resume before writing or sharing.
+  // This detects common credential forms, but callers must still omit secrets.
   if (Buffer.byteLength(payload) > LIMIT) throw new Error('Handoff too large');
   const capability = randomBytes(32).toString('base64url');
   const dir = await directory();
@@ -256,6 +280,41 @@ export async function loadHandoff(args: Load): Promise<Row> {
     )
   ).filter((name): name is string => !!name);
   const headChanged = payload.head !== args.head;
+  const artifacts = Array.isArray(payload.artifacts) ? payload.artifacts : [];
+  if (!artifactsV2 && artifacts.length)
+    throw new Error('Artifact handoff requires ONTOINDEX_ARTIFACTS_V2=1.');
+  let restoredArtifacts: Array<{
+    id: string;
+    content: string;
+    sha256: string;
+    stale: boolean;
+    source: string;
+  }> = [];
+  if (artifactsV2) {
+    const { handoffArtifactFresh } = await import('./context-store.js');
+    restoredArtifacts = await Promise.all(
+      artifacts.map(async (value: unknown) => {
+        const item = value as { id: string; source: string; content: string; sha256: string };
+        if (
+          !item ||
+          typeof item.id !== 'string' ||
+          typeof item.source !== 'string' ||
+          typeof item.content !== 'string' ||
+          typeof item.sha256 !== 'string' ||
+          hash(item.content) !== item.sha256
+        )
+          throw new Error('Invalid or expired handoff');
+        const stale = !(await handoffArtifactFresh(root, item.source, item.sha256));
+        return {
+          id: item.id,
+          content: item.content,
+          sha256: item.sha256,
+          stale,
+          source: item.source.startsWith('capture:') ? 'capture' : item.source,
+        };
+      }),
+    );
+  }
   const expiresAt = new Date(Date.now() + payload.ttlMs).toISOString();
   const temporary = path.join(dir, `${hash(randomBytes(32))}.tmp`);
   try {
@@ -272,8 +331,9 @@ export async function loadHandoff(args: Load): Promise<Row> {
     version: 1,
     checkpoint: payload.checkpoint,
     resume: payload.resume,
+    ...(artifactsV2 ? { artifacts: restoredArtifacts } : {}),
     expiresAt,
-    stale: headChanged || stalePaths.length > 0,
+    stale: headChanged || stalePaths.length > 0 || restoredArtifacts.some((item) => item.stale),
     headChanged,
     stalePaths,
     limitation:

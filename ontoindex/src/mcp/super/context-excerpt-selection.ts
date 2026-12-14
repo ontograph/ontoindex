@@ -12,7 +12,8 @@ export function selectContextExcerptAnchor(
     const matches = needles.filter((term) => text.includes(term));
     const incidental = /^\s*(?:\/\/|\/\*|\*|#|import\b|from\s+\S+\s+import\b)/.test(text);
     const declaration = /\b(?:function|class|def|func|fn|const|let|async)\b/.test(text);
-    return { matches, incidental, declaration };
+    const behavior = /\b(?:if|else|return|throw|catch|case|await|yield)\b|\?\?|=>/.test(text);
+    return { matches, incidental, declaration, behavior };
   });
   let best: Record<string, unknown> | undefined;
   let bestScore = 0;
@@ -24,7 +25,8 @@ export function selectContextExcerptAnchor(
     const score =
       item.matches.length * (item.incidental ? 1 : 3) +
       coverage.size * 2 +
-      (item.declaration && !item.incidental ? 2 : 0);
+      (item.declaration && !item.incidental ? 2 : 0) +
+      (process.env.ONTOINDEX_NAVIGATION_V2 === '1' && item.behavior && !item.incidental ? 3 : 0);
     if (score > bestScore) {
       bestScore = score;
       best = lines[i];
@@ -71,7 +73,7 @@ export function selectAdditionalLexicalPath(
   excerpts: Array<Record<string, unknown>>,
   query: string,
 ): string | undefined {
-  if ((query.match(/[\p{L}\p{N}_]+/gu) ?? []).length < 20) return undefined;
+  if ((query.match(/[\p{L}\p{N}_]+/gu) ?? []).length < 3) return undefined;
   const isNamedFile = namedFileMatcher(query);
   let best: string | undefined;
   let bestConfidence = 0;
@@ -81,8 +83,9 @@ export function selectAdditionalLexicalPath(
     const shared = match.pathTerms.filter((term) => match.contentTerms.includes(term)).length;
     const named = isNamedFile(match.path);
     const exact = Boolean(match.exactIdentifiers?.length && match.pathTerms.length);
-    if (!named && !exact && shared < 2) continue;
-    const confidence = (named ? 8 : 0) + (exact ? 4 : 0) + Math.min(shared, 3);
+    const strong = match === lexical[0] && match.contentTerms.length >= 3;
+    if (!named && !exact && shared < 2 && !strong) continue;
+    const confidence = (named ? 8 : 0) + (exact ? 4 : 0) + Math.min(shared, 3) + (strong ? 3 : 0);
     if (confidence > bestConfidence) {
       best = match.path;
       bestConfidence = confidence;
@@ -98,7 +101,7 @@ export function promoteContextExcerpt(
   query: string,
   terms: string[],
 ): void {
-  if ((query.match(/[\p{L}\p{N}_]+/gu) ?? []).length < 20 || excerpts.length < 2) return;
+  if ((query.match(/[\p{L}\p{N}_]+/gu) ?? []).length < 3 || excerpts.length < 2) return;
   const needles = [...new Set(terms.map((term) => term.toLowerCase().slice(0, 6)))].filter(
     (term) => term.length >= 3,
   );

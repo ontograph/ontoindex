@@ -5,16 +5,24 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { capturePath, compactOutput } from '../../../src/mcp/super/context-output.js';
+import { contextStore } from '../../../src/mcp/super/context-store.js';
 
 const hook = fileURLToPath(new URL('../../../scripts/context-capture-hook.mjs', import.meta.url));
 const cleanup: string[] = [];
 afterEach(async () => {
   await Promise.all(cleanup.splice(0).map((p) => fs.rm(p, { recursive: true, force: true })));
 });
-function invoke(event: object) {
+const enabled = {
+  ONTOINDEX_CAPTURE_SOURCES: '1',
+  ONTOINDEX_SHARED_READS: '1',
+  ONTOINDEX_CAPTURE_DIAGNOSTICS: '1',
+};
+function invoke(event: object, flags: NodeJS.ProcessEnv = enabled) {
   const result = spawnSync(process.execPath, [hook], {
     input: JSON.stringify(event),
     encoding: 'utf8',
+    env: { ...process.env, ...flags },
   });
   expect(result.status).toBe(0);
   return result.stdout ? JSON.parse(result.stdout) : null;
@@ -30,6 +38,86 @@ function rewrite(command: string, tool = 'Bash', env = process.env) {
 }
 
 describe('capture PreToolUse hook', () => {
+  it('leaves source capture off unless its flag is exactly 1', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'onto-hook-flags-'));
+    cleanup.push(root);
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    await fs.writeFile(path.join(root, 'sample.txt'), 'source line\n'.repeat(1000));
+    const event = { cwd: root, tool_name: 'Bash', tool_input: { command: 'head sample.txt' } };
+    for (const value of ['', '0', 'true']) {
+      expect(invoke(event, { ...enabled, ONTOINDEX_CAPTURE_SOURCES: value })).toBeNull();
+    }
+    expect(
+      invoke(event, {
+        ONTOINDEX_CAPTURE_SOURCES: '1',
+        ONTOINDEX_SHARED_READS: '0',
+        ONTOINDEX_CAPTURE_DIAGNOSTICS: '0',
+      })?.hookSpecificOutput.updatedInput.command,
+    ).toContain('context-capture-source.mjs');
+  });
+  it('keeps the previous cat behavior when shared reads are disabled', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'onto-hook-default-'));
+    cleanup.push(root);
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    await fs.writeFile(path.join(root, 'sample.txt'), 'hello\n');
+    const scope = { session_id: randomUUID(), turn_id: randomUUID(), cwd: root };
+    const flags = {
+      ONTOINDEX_CAPTURE_SOURCES: '0',
+      ONTOINDEX_SHARED_READS: '0',
+      ONTOINDEX_CAPTURE_DIAGNOSTICS: '0',
+    };
+    const key = `ctx-check-v1-${randomBytes(32).toString('hex')}`;
+    invoke(
+      {
+        ...scope,
+        tool_name: 'mcp__gitnexus__gn_context',
+        tool_input: { repo: root, task_id: 'a', action: 'read' },
+        tool_response: {
+          content: [
+            {
+              type: 'text',
+              text: JSON.stringify({
+                action: 'read',
+                captureSession: key,
+                path: 'sample.txt',
+                lines: [{ line: 1, text: 'hello' }],
+              }),
+            },
+          ],
+        },
+      },
+      flags,
+    );
+    const sed = {
+      ...scope,
+      tool_name: 'Bash',
+      tool_input: { command: "sed -n '1,1p' sample.txt" },
+    };
+    expect(invoke(sed, flags)).toBeNull();
+    invoke({ ...sed, hook_event_name: 'PostToolUse', tool_response: 'hello\n' }, flags);
+    const cat = { ...scope, tool_name: 'Bash', tool_input: { command: 'cat sample.txt' } };
+    invoke({ ...cat, hook_event_name: 'PostToolUse', tool_response: 'hello\n' }, flags);
+    expect(invoke(cat, flags)).toBeNull();
+    invoke({ ...cat, tool_response: { stdout: 'hello\n', exitCode: 0 } }, flags);
+    expect(invoke(cat, flags).hookSpecificOutput.additionalContext).toContain(
+      'This file was already delivered',
+    );
+    const helper = new URL('../../../scripts/context-check-inbox.mjs', import.meta.url).href;
+    const result = spawnSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `import {publishSourceRead,collectSourceReads} from ${JSON.stringify(helper)}; const [key,repo]=process.argv.slice(1); await publishSourceRead(key,{repo,path:'sample.txt',sha256:'a'.repeat(64),startLine:1,endLine:1}); console.log(JSON.stringify(await collectSourceReads(key,repo)))`,
+        key,
+        root,
+      ],
+      { encoding: 'utf8', env: { ...process.env, ...flags } },
+    );
+    expect(result.status).toBe(0);
+    const records = JSON.parse(result.stdout);
+    expect(records).toContainEqual({ path: 'sample.txt', sha256: 'a'.repeat(64) });
+  });
   it('associates only an unambiguous scoped task and revokes it on task change or reset', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'onto-hook-scope-'));
     cleanup.push(root);
@@ -103,9 +191,9 @@ describe('capture PreToolUse hook', () => {
       },
     });
     const bash = { ...event, tool_name: 'Bash', tool_input: { command: 'cat sample.txt' } };
-    invoke({ ...bash, tool_response: { stdout: 'partial', exitCode: 0 } });
+    invoke({ ...bash, hook_event_name: 'PostToolUse', tool_response: 'partial' });
     expect(invoke(bash)).toBeNull();
-    invoke({ ...bash, tool_response: { stdout: 'hello\n', exitCode: 0 } });
+    invoke({ ...bash, hook_event_name: 'PostToolUse', tool_response: 'hello\n' });
     expect(invoke(bash).hookSpecificOutput.additionalContext).toContain('already delivered');
     const helper = new URL('../../../scripts/context-check-inbox.mjs', import.meta.url).href;
     const collected = spawnSync(
@@ -117,13 +205,209 @@ describe('capture PreToolUse hook', () => {
         key,
         root,
       ],
-      { encoding: 'utf8' },
+      { encoding: 'utf8', env: { ...process.env, ...enabled } },
     );
     expect(JSON.parse(collected.stdout)).toEqual([
       { path: 'sample.txt', sha256: createHash('sha256').update('hello\n').digest('hex') },
     ]);
     await fs.writeFile(path.join(root, 'sample.txt'), 'changed\n');
     expect(invoke(bash)).toBeNull();
+  });
+  it('records only the exact delivered sed range, preserving original line endings', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'onto-hook-range-'));
+    cleanup.push(root);
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    await fs.writeFile(path.join(root, 'sample.txt'), 'first\r\nsecond\r\nlast');
+    const event = { session_id: randomUUID(), turn_id: randomUUID(), cwd: root };
+    const key = `ctx-check-v1-${randomBytes(32).toString('hex')}`;
+    invoke({
+      ...event,
+      tool_name: 'mcp__gitnexus__gn_context',
+      tool_input: { repo: root, task_id: 'a', action: 'context' },
+      tool_response: {
+        content: [
+          { type: 'text', text: JSON.stringify({ action: 'context', captureSession: key }) },
+        ],
+      },
+    });
+    const bash = {
+      ...event,
+      tool_name: 'Bash',
+      tool_input: { command: "sed -n '2,9p' sample.txt" },
+    };
+    invoke({ ...bash, hook_event_name: 'PostToolUse', tool_response: 'second\r\n' });
+    invoke({ ...bash, tool_response: { stdout: 'second\r\nlast', exitCode: 0, truncated: true } });
+    invoke({ ...bash, hook_event_name: 'PostToolUse', tool_response: 'second\r\nlast' });
+    const helper = new URL('../../../scripts/context-check-inbox.mjs', import.meta.url).href;
+    const result = spawnSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `import {collectSourceReads} from ${JSON.stringify(helper)}; console.log(JSON.stringify(await collectSourceReads(process.argv[1], process.argv[2])))`,
+        key,
+        root,
+      ],
+      { encoding: 'utf8', env: { ...process.env, ...enabled } },
+    );
+    expect(JSON.parse(result.stdout)).toEqual([
+      {
+        path: 'sample.txt',
+        startLine: 2,
+        endLine: 3,
+        sha256: createHash('sha256').update('second\r\nlast').digest('hex'),
+      },
+    ]);
+    const checks = spawnSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `import {collectChecks} from ${JSON.stringify(helper)}; console.log(JSON.stringify(await collectChecks(process.argv[1], process.argv[2])))`,
+        key,
+        root,
+      ],
+      { encoding: 'utf8', env: { ...process.env, ...enabled } },
+    );
+    expect(JSON.parse(checks.stdout)).toEqual([]);
+  });
+  it('records a short sed result when PostToolUse receives the rewritten command', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'onto-hook-rewritten-sed-'));
+    cleanup.push(root);
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    const content = 'first\nsecond\n' + 'more source lines\n'.repeat(1000);
+    await fs.writeFile(path.join(root, 'sample.txt'), content);
+    const event = { session_id: randomUUID(), turn_id: randomUUID(), cwd: root };
+    const key = `ctx-check-v1-${randomBytes(32).toString('hex')}`;
+    invoke({
+      ...event,
+      tool_name: 'mcp__gitnexus__gn_context',
+      tool_input: { repo: root, task_id: 'a', action: 'context' },
+      tool_response: {
+        content: [
+          { type: 'text', text: JSON.stringify({ action: 'context', captureSession: key }) },
+        ],
+      },
+    });
+    const pre = invoke({
+      ...event,
+      tool_name: 'Bash',
+      tool_input: { command: "sed -n '1,2p' sample.txt" },
+    });
+    const command = pre.hookSpecificOutput.updatedInput.command;
+    expect(pre.hookSpecificOutput.permissionDecision).toBe('allow');
+    const result = spawnSync('/bin/sh', ['-c', command], { cwd: root, encoding: 'utf8' });
+    expect(result.status).toBe(0);
+    expect(result.stdout).toBe('first\nsecond\n');
+    const post = { ...event, tool_name: 'Bash', tool_input: { command } };
+    invoke({ ...post, tool_response: { stdout: result.stdout, exitCode: 0, truncated: true } });
+    invoke({ ...post, hook_event_name: 'PostToolUse', tool_response: 'first\n' });
+    invoke({ ...post, hook_event_name: 'PostToolUse', tool_response: result.stdout });
+    const helper = new URL('../../../scripts/context-check-inbox.mjs', import.meta.url).href;
+    const collected = spawnSync(
+      process.execPath,
+      [
+        '--input-type=module',
+        '-e',
+        `import {collectSourceReads} from ${JSON.stringify(helper)}; console.log(JSON.stringify(await collectSourceReads(process.argv[1], process.argv[2])))`,
+        key,
+        root,
+      ],
+      { encoding: 'utf8', env: { ...process.env, ...enabled } },
+    );
+    expect(JSON.parse(collected.stdout)).toEqual([
+      {
+        path: 'sample.txt',
+        startLine: 1,
+        endLine: 2,
+        sha256: createHash('sha256').update(result.stdout).digest('hex'),
+      },
+    ]);
+  });
+  it('advises only when every requested line was delivered by MCP and remains unchanged', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'onto-hook-mcp-lines-'));
+    cleanup.push(root);
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    await fs.writeFile(path.join(root, 'sample.txt'), 'one\ntwo\nthree\n');
+    const event = { session_id: randomUUID(), turn_id: randomUUID(), cwd: root };
+    const key = `ctx-check-v1-${randomBytes(32).toString('hex')}`;
+    invoke({
+      ...event,
+      tool_name: 'mcp__gitnexus__gn_context',
+      tool_input: { repo: root, task_id: 'a', action: 'read' },
+      tool_response: {
+        content: [
+          {
+            type: 'text',
+            text: JSON.stringify({
+              action: 'read',
+              captureSession: key,
+              path: 'sample.txt',
+              lines: [
+                { line: 1, text: 'one' },
+                { line: 2, text: 'two' },
+                { line: 3, text: 'thr', part: { index: 0 } },
+              ],
+            }),
+          },
+        ],
+      },
+    });
+    const pre = (range: string) =>
+      invoke({
+        ...event,
+        tool_name: 'Bash',
+        tool_input: { command: `sed -n '${range}p' sample.txt` },
+      });
+    expect(pre('1,2').hookSpecificOutput.additionalContext).toContain('already delivered');
+    expect(pre('1,3')).toBeNull();
+    await fs.writeFile(path.join(root, 'sample.txt'), 'one\nchanged\nthree\n');
+    expect(pre('1,2')).toBeNull();
+  });
+  it('doctor distinguishes inventory trust and locally observed simulated events', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'onto-hook-doctor-'));
+    cleanup.push(root);
+    const bin = path.join(root, 'bin');
+    await fs.mkdir(bin);
+    const command = `${process.execPath} ${hook}`;
+    const fake = `#!/usr/bin/env node\nlet p='';process.stdin.on('data',d=>{p+=d;let i;while((i=p.indexOf('\\n'))>=0){const s=p.slice(0,i);p=p.slice(i+1);const q=JSON.parse(s);if(q.id===1)console.log(JSON.stringify({id:1,result:{}}));if(q.id===2)console.log(JSON.stringify({id:2,result:{data:[{cwd:process.cwd(),hooks:[{eventName:'preToolUse',command:${JSON.stringify(command)},matcher:'^Bash$',enabled:true,trustStatus:process.env.TEST_HOOK_TRUST},{eventName:'postToolUse',command:${JSON.stringify(command)},matcher:'^(Bash|mcp__gitnexus__gn_context|mcp__ontoindex__gn_context)$',enabled:true,trustStatus:process.env.TEST_HOOK_TRUST}]}]}}));}});`;
+    await fs.writeFile(path.join(bin, 'codex'), fake, { mode: 0o755 });
+    const doctor = fileURLToPath(
+      new URL('../../../scripts/context-capture-doctor.mjs', import.meta.url),
+    );
+    const runDoctor = (trust: string) =>
+      spawnSync(process.execPath, [doctor], {
+        cwd: root,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          PATH: `${bin}${path.delimiter}${process.env.PATH}`,
+          TEST_HOOK_TRUST: trust,
+        },
+      });
+    expect(runDoctor('untrusted').stdout).toContain('trust=untrusted');
+    const before = runDoctor('trusted');
+    expect(before.status).toBe(1);
+    expect(before.stdout).toContain('no local event observed');
+    const event = {
+      cwd: root,
+      session_id: randomUUID(),
+      turn_id: randomUUID(),
+      tool_name: 'Bash',
+      tool_input: { command: 'echo safe' },
+    };
+    invoke(event, { ...enabled, ONTOINDEX_CAPTURE_DIAGNOSTICS: 'true' });
+    invoke(
+      { ...event, hook_event_name: 'PostToolUse', tool_response: 'safe\n' },
+      { ...enabled, ONTOINDEX_CAPTURE_DIAGNOSTICS: '0' },
+    );
+    expect(runDoctor('trusted').stdout).toContain('no local event observed');
+    invoke(event);
+    invoke({ ...event, hook_event_name: 'PostToolUse', tool_response: 'safe\n' });
+    const after = runDoctor('trusted');
+    expect(after.status).toBe(0);
+    expect(after.stdout).toContain('local event observed');
+    expect(after.stdout).toContain('not proof');
   });
   it('rejects expired state and malformed or mode-mismatched responses', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'onto-hook-expiry-'));
@@ -368,6 +652,130 @@ describe('capture PreToolUse hook', () => {
     expect(pre('cat disguised.txt')).toBeNull();
     expect(pre('cat binary.txt')).toBeNull();
     expect(pre('cat control.txt')).toBeNull();
+  });
+  it('captures checked source commands with exact short output and recoverable large output', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'onto-hook-source-'));
+    cleanup.push(root);
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    const content = Array.from({ length: 2000 }, (_, i) => `line ${i + 1} common\n`).join('');
+    await fs.writeFile(path.join(root, 'sample.txt'), content);
+    const run = (command: string) => {
+      const event = invoke({ cwd: root, tool_name: 'Bash', tool_input: { command } });
+      expect(event.hookSpecificOutput.permissionDecision).toBe('allow');
+      return spawnSync('/bin/sh', ['-c', event.hookSpecificOutput.updatedInput.command], {
+        cwd: root,
+        encoding: 'utf8',
+      });
+    };
+    const small = run("sed -n '2,3p' sample.txt");
+    expect(small.status).toBe(0);
+    expect(small.stdout).toBe('line 2 common\nline 3 common\n');
+    expect(small.stderr).toBe('');
+    expect(run('tail -n 2 sample.txt').stdout).toBe('line 1999 common\nline 2000 common\n');
+    expect(run('grep absent sample.txt').status).toBe(1);
+    const large = run('grep common sample.txt');
+    expect(large.status).toBe(0);
+    expect(large.stdout).toContain('output lines omitted');
+    const id = /full output: capture:([a-f0-9-]+)/.exec(large.stdout)?.[1];
+    expect(id).toBeTruthy();
+    const captured = path.join('/tmp', `ontoindex-capture-${id}`);
+    cleanup.push(captured);
+    expect(await fs.readFile(path.join(captured, 'output.log'), 'utf8')).toBe(content);
+    const handle = `capture:${id}`;
+    expect((await capturePath(root, handle)).file).toBe(path.join(captured, 'output.log'));
+    const output = await compactOutput(root, { path: handle }, 4000, 16000, 4000);
+    expect(output).toBeTruthy();
+    const previousHome = process.env.HOME;
+    process.env.HOME = root;
+    try {
+      const artifact = await contextStore(
+        root,
+        'test',
+        { op: 'put', path: handle, id: 'source' },
+        4000,
+      );
+      expect(artifact.complete).toBe(true);
+      const expanded = await contextStore(
+        root,
+        'test',
+        { op: 'read', id: 'source', line: 100 },
+        4000,
+      );
+      expect(JSON.stringify(expanded)).toContain('line 100 common');
+    } finally {
+      process.env.HOME = previousHome;
+    }
+    if (spawnSync('rg', ['--version']).status === 0 && !process.env.RIPGREP_CONFIG_PATH) {
+      await fs.writeFile(path.join(root, 'second.txt'), content);
+      const eligible = invoke({
+        cwd: root,
+        tool_name: 'Bash',
+        tool_input: { command: 'rg -n common sample.txt second.txt' },
+      });
+      if (eligible) {
+        const multiple = run('rg -n common sample.txt second.txt');
+        expect(multiple.status).toBe(0);
+        const groupId = /full output: capture:([a-f0-9-]+)/.exec(multiple.stdout)?.[1];
+        expect(groupId).toBeTruthy();
+        cleanup.push(path.join('/tmp', `ontoindex-capture-${groupId}`));
+        expect(multiple.stdout).toMatch(/sample\.txt:\d+:/);
+        expect(multiple.stdout).toMatch(/second\.txt:\d+:/);
+        const invalid = run('rg + sample.txt');
+        expect(invalid.status).toBe(2);
+        expect(invalid.stderr).not.toBe('');
+      }
+    }
+    const bundled = '/Applications/ChatGPT.app/Contents/Resources/codex-cli/codex-path/rg';
+    if (
+      !process.env.RIPGREP_CONFIG_PATH &&
+      (await fs.access(bundled).then(
+        () => true,
+        () => false,
+      ))
+    ) {
+      const oldPath = process.env.PATH;
+      try {
+        process.env.PATH = `${path.dirname(bundled)}${path.delimiter}${oldPath ?? ''}`;
+        expect(run('rg absent sample.txt').status).toBe(1);
+      } finally {
+        process.env.PATH = oldPath;
+      }
+    }
+    const customBin = path.join(root, 'custom-bin');
+    await fs.mkdir(customBin);
+    await fs.writeFile(path.join(customBin, 'rg'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+    const oldPath = process.env.PATH;
+    try {
+      process.env.PATH = `${customBin}${path.delimiter}${oldPath ?? ''}`;
+      expect(
+        invoke({ cwd: root, tool_name: 'Bash', tool_input: { command: 'rg common sample.txt' } }),
+      ).toBeNull();
+    } finally {
+      process.env.PATH = oldPath;
+    }
+    for (const command of [
+      'sed -i x sample.txt',
+      'grep common ../sample.txt',
+      'rg --pre cat common sample.txt',
+      'head sample.txt > out',
+      './grep common sample.txt',
+    ]) {
+      expect(invoke({ cwd: root, tool_name: 'Bash', tool_input: { command } })).toBeNull();
+    }
+    const guarded = invoke({
+      cwd: root,
+      tool_name: 'Bash',
+      tool_input: { command: 'head sample.txt' },
+    });
+    await fs.rm(path.join(root, 'sample.txt'));
+    await fs.symlink('/etc/passwd', path.join(root, 'sample.txt'));
+    const blocked = spawnSync('/bin/sh', ['-c', guarded.hookSpecificOutput.updatedInput.command], {
+      cwd: root,
+      encoding: 'utf8',
+    });
+    expect(blocked.status).toBe(1);
+    expect(blocked.stdout).toBe('');
+    expect(blocked.stderr).toContain('command not started');
   });
   it('keeps capture when a large delivered source file is read again', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'onto-hook-repeat-'));

@@ -14,6 +14,7 @@ const MAX_LINE = 4096;
 const TTL = 24 * 60 * 60 * 1000;
 const MAX_ARTIFACTS = 100;
 const MAX_ANALYSIS_BYTES = 1024 * 1024;
+const artifactsV2 = process.env.ONTOINDEX_ARTIFACTS_V2 === '1';
 
 function sensitivePath(value: string): boolean {
   return value
@@ -42,7 +43,7 @@ function identifier(value: unknown): string {
 function fit(result: Record<string, unknown>, budget: number): Record<string, unknown> {
   const limit = Math.max(512, Math.min(40000, budget));
   const size = () => serializedMcpToolResultBytes(JSON.stringify(result));
-  for (const key of ['matches', 'rows', 'artifacts', 'groups', 'fields']) {
+  for (const key of ['matches', 'rows', 'artifacts', 'groups', 'fields', 'segments']) {
     const items = result[key];
     if (!Array.isArray(items) || size() <= limit) continue;
     result.complete = false;
@@ -457,6 +458,36 @@ function analyze(text: string, req: Record<string, unknown>): Record<string, unk
       ...(capped ? { groupsCapped: true } : {}),
     };
   }
+  if (artifactsV2 && operation === 'segments') {
+    if (Buffer.byteLength(text) > MAX_ANALYSIS_BYTES)
+      throw new Error('Segment analysis is limited to 1 MiB.');
+    const lines = text.split('\n');
+    const segments: Array<{ kind: string; startLine: number; endLine: number }> = [];
+    const classify = (line: string): string | undefined => {
+      if (/\b(?:fatal|error|exception|traceback)\b/i.test(line)) return 'error';
+      if (/^\s*(?:FAIL|PASS|✓|✗|×|(?:describe|it|test)\s*\()/i.test(line)) return 'test';
+      if (/^\s*(?:export\s+)?(?:async\s+)?(?:function|class|interface|type|def|fn)\s+/.test(line))
+        return 'code';
+      if (/^\s*[\[{]/.test(line)) return 'json';
+      return undefined;
+    };
+    let start = 0;
+    let kind = classify(lines[0]) ?? 'text';
+    for (let i = 1; i <= lines.length; i++) {
+      const next = i < lines.length ? classify(lines[i]) : undefined;
+      const boundary = i === lines.length || i - start >= 40 || (next && next !== kind);
+      if (!boundary) continue;
+      segments.push({ kind, startLine: start + 1, endLine: i });
+      start = i;
+      kind = next ?? 'text';
+    }
+    return {
+      segments: segments.slice(0, limit),
+      count: segments.length,
+      complete: segments.length <= limit,
+      warnings: ['Segment kinds are heuristics; read the original lines for context.'],
+    };
+  }
   if (operation === 'query') {
     if (
       req.where !== undefined &&
@@ -631,6 +662,60 @@ function analyze(text: string, req: Record<string, unknown>): Record<string, unk
     ...(operation === 'compare' ? { different: count } : {}),
     complete: count <= limit,
   };
+}
+
+/** Internal capability export. The caller must explicitly select every artifact. */
+export async function exportHandoffArtifacts(
+  repo: string,
+  taskId: string,
+  ids: unknown,
+): Promise<Array<{ id: string; source: string; content: string; sha256: string }>> {
+  if (!Array.isArray(ids) || ids.length > 8 || new Set(ids).size !== ids.length)
+    throw new Error('Select at most eight distinct artifact ids.');
+  const selected = ids.map(identifier);
+  const scope = createHash('sha256')
+    .update(await fs.realpath(repo))
+    .update('\0')
+    .update(taskId)
+    .digest('hex');
+  const db = await openStore();
+  try {
+    const get = db.prepare(
+      'SELECT source,content,metadata FROM artifacts WHERE scope = ? AND id = ? AND expires > ?',
+    );
+    const items = selected.map((id) => {
+      const row = get.get(scope, id, Date.now()) as
+        | { source: string; content: string; metadata: string }
+        | undefined;
+      if (!row) throw new Error('Artifact not found or expired.');
+      return {
+        id,
+        source: row.source,
+        content: row.content,
+        sha256: createHash('sha256').update(row.content).digest('hex'),
+      };
+    });
+    if (Buffer.byteLength(JSON.stringify(items)) > 96 * 1024)
+      throw new Error('Selected artifacts exceed the handoff limit of 96 KiB.');
+    return items;
+  } finally {
+    db.close();
+  }
+}
+
+/** Compare original bytes where the source still exists; inline material is immutable. */
+export async function handoffArtifactFresh(
+  repo: string,
+  source: string,
+  sha256: string,
+): Promise<boolean> {
+  if (source === 'inline') return true;
+  try {
+    const input = await readInput(repo, { path: source });
+    return createHash('sha256').update(input.text).digest('hex') === sha256;
+  } catch {
+    return false;
+  }
 }
 
 export async function contextStore(
@@ -953,6 +1038,19 @@ export async function contextStore(
           (typeof request.source_prefix !== 'string' || request.source_prefix.length > 256)
         )
           throw new Error('source_prefix must be a string of at most 256 characters.');
+        if (
+          artifactsV2 &&
+          request.task_query !== undefined &&
+          (typeof request.task_query !== 'string' || request.task_query.length > 512)
+        )
+          throw new Error('task_query must be a string of at most 512 characters.');
+        const taskTerms = new Set(
+          (
+            (artifactsV2 ? (request.task_query as string | undefined) : undefined)
+              ?.toLocaleLowerCase()
+              .match(/[\p{L}\p{N}_]{3,}/gu) ?? []
+          ).slice(0, 40),
+        );
         const source = (request.source_prefix as string | undefined) ?? '';
         const candidates = db
           .prepare(
@@ -964,7 +1062,7 @@ export async function contextStore(
             source,
             source,
             ...(ids ?? []),
-            limit + 1,
+            taskTerms.size ? 1001 : limit + 1,
           ) as Array<{
           id: string;
           line: number;
@@ -978,6 +1076,17 @@ export async function contextStore(
             `SELECT count(*) AS n FROM artifacts WHERE scope = ? AND incomplete = 1 AND substr(source,1,length(?)) = ? ${ids ? `AND id IN (${ids.map(() => '?').join(',') || "''"})` : ''}`,
           )
           .get(scope, source, source, ...(ids ?? [])) as { n: number };
+        const candidatesCapped = !!taskTerms.size && candidates.length > 1000;
+        if (candidatesCapped) candidates.pop();
+        if (taskTerms.size) {
+          const score = (row: (typeof candidates)[number]) => {
+            const words = new Set(
+              `${row.source} ${row.text}`.toLocaleLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? [],
+            );
+            return [...taskTerms].filter((term) => words.has(term)).length;
+          };
+          candidates.sort((a, b) => score(b) - score(a));
+        }
         const matches = candidates.slice(0, limit).map((r) => {
           const at = r.text.toLocaleLowerCase().indexOf(terms[0].toLocaleLowerCase());
           const start = Math.max(0, at - 100);
@@ -994,10 +1103,18 @@ export async function contextStore(
           ...result,
           matches,
           complete:
-            candidates.length <= limit && !incompleteIndex.n && !matches.some((r) => r.truncated),
-          warnings: incompleteIndex.n
-            ? ['Some artifacts have a partial search index or capture.']
-            : [],
+            !candidatesCapped &&
+            candidates.length <= limit &&
+            !incompleteIndex.n &&
+            !matches.some((r) => r.truncated),
+          warnings: [
+            ...(incompleteIndex.n
+              ? ['Some artifacts have a partial search index or capture.']
+              : []),
+            ...(candidatesCapped
+              ? ['Task ranking examined only the first 1000 search candidates.']
+              : []),
+          ],
         };
       }
       result = fit(result, budget);

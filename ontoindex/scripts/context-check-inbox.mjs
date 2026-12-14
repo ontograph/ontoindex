@@ -46,6 +46,7 @@ function validOutcome(value) {
       (typeof value.signal === 'string' && /^[A-Z0-9_]{1,32}$/.test(value.signal)))
   );
 }
+const sharedReads = process.env.ONTOINDEX_SHARED_READS === '1';
 function validSource(value) {
   return (
     value &&
@@ -56,7 +57,13 @@ function validSource(value) {
     !value.path.includes('\0') &&
     !path.posix.isAbsolute(value.path) &&
     value.path.split('/').every((part) => part && part !== '.' && part !== '..') &&
-    /^[0-9a-f]{64}$/.test(value.sha256)
+    /^[0-9a-f]{64}$/.test(value.sha256) &&
+    (!sharedReads ||
+      (value.startLine === undefined && value.endLine === undefined) ||
+      (Number.isSafeInteger(value.startLine) &&
+        Number.isSafeInteger(value.endLine) &&
+        value.startLine >= 1 &&
+        value.endLine >= value.startLine))
   );
 }
 
@@ -87,7 +94,13 @@ async function publish(key, value, kind) {
         repo: digest(repo),
         at: Date.now(),
         ...(kind === 'source'
-          ? { path: value.path, sha256: value.sha256 }
+          ? {
+              path: value.path,
+              sha256: value.sha256,
+              ...(!sharedReads || value.startLine === undefined
+                ? {}
+                : { startLine: value.startLine, endLine: value.endLine }),
+            }
           : { exitCode: value.exitCode, signal: value.signal, handle: value.handle }),
       });
       const temp = path.join(slot, `pending-${randomUUID()}`);
@@ -162,7 +175,13 @@ async function collect(key, repo, kind) {
       )
         results.push(
           kind === 'source'
-            ? { path: data.path, sha256: data.sha256 }
+            ? {
+                path: data.path,
+                sha256: data.sha256,
+                ...(!sharedReads || data.startLine === undefined
+                  ? {}
+                  : { startLine: data.startLine, endLine: data.endLine }),
+              }
             : { exitCode: data.exitCode, signal: data.signal, handle: data.handle },
         );
       await fs.rm(slot, { recursive: true, force: true });

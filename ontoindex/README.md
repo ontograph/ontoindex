@@ -284,6 +284,24 @@ When available, `resume.guidance` suggests up to three remaining targets, shows 
 
 Unchanged, previously delivered symbols, relationships and test references can be replaced by pointers marked `repeatedEvidence`. This requires matching workspace fingerprints and graph identity. Use the same query with `force_read: true` to expand the response within its limits, or follow its cursor for omitted results. A fresh query can reflect intervening changes. Explicit `api_version: 1` preserves the legacy page policy.
 
+### Optional feature switches
+
+These are independent switches, enabled only by the exact value `1`. Set each in the environment of the relevant MCP server, hook, or instruction generator before starting that process. All switches are off by default.
+
+| Environment variable | Purpose |
+| --- | --- |
+| `ONTOINDEX_CAPTURE_SOURCES` | Capture additional supported shell reads and searches. |
+| `ONTOINDEX_SHARED_READS` | Share confirmed source ranges between the hook and MCP. |
+| `ONTOINDEX_NAVIGATION_V2` | Offer extra navigation and verification suggestions. |
+| `ONTOINDEX_TASK_MEMORY_V2` | Save task checkpoints. |
+| `ONTOINDEX_ARTIFACTS_V2` | Enable segmented artifacts and artifact handoff. |
+| `ONTOINDEX_COMPACT_GUIDANCE` | Shorten generated instructions and tool descriptions. |
+| `ONTOINDEX_COMPACT_CHAT` | Request concise replies in generated instructions. |
+| `ONTOINDEX_USAGE_V2` | Add usage estimates by source. |
+| `ONTOINDEX_CAPTURE_DIAGNOSTICS` | Record hook diagnostics. |
+
+Navigation V2 adds advisory strategies, body windows and suggested checks for changed paths; verify these against source and tests. Compact guidance shortens generated instructions and MCP descriptions while retaining freshness, impact and verification gates. Compact chat adds a concise reply style independently. Usage estimates exclude unverifiable shell output and are not billing figures. Task memory checkpoints are historical and do not restore read receipts; recheck stale evidence. Artifact V2 can rank searches by the task query and suggest heuristic log segments; inspect the original lines. Handoff may include up to eight selected artifacts within a 96 KiB combined limit. Remove secrets and private capabilities before sharing: credential detection is incomplete.
+
 ### Measuring retrieval and agent work
 
 Use one completed `codex exec --json` stream per agent run. Supply a JSON array with a distinct ID for each observation. The evaluator accepts optional ranked paths (`files`), relevant paths (`expected`), first-page latency (`ms`), time to the first relevant file (`firstRelevantMs`) and serialized MCP response size (`bytes`). Provide independent QA outcomes, corrections and a normalized quality score only when measured.
@@ -338,9 +356,15 @@ Merge the two groups below into the corresponding arrays of `~/.codex/hooks.json
 
 1. In Codex, open `/hooks` and review only these two commands. Verify that both are active and trusted. A separate `CODEX_HOME` needs its own setup and trust review. If your server uses a different name, adjust the MCP matcher to the tool name shown by your client.
 2. In a new session, ask the agent to run a standalone `cat` on a non-sensitive UTF-8 source file in the checkout, larger than 8 KiB and at most 32 MiB. Use a single relative path, for example `cat -- src/example.ts` with an existing file. Confirm that the response shows a source preview, log path, handle and exit status. If it prints the full file, check the selected script version, the active profile and hook trust.
-3. For more detail, request a symbol or line range with `gn_context` or retrieve the captured output by handle. A preview does not count as a full read or a successful test. A complete matching read can register a path and digest when the client supplies the full output and exit status.
+3. For more detail, request a symbol or line range with `gn_context` or retrieve the captured output by handle. A preview does not count as a full read or a successful test. A nonempty string response that exactly matches the source bytes can register a read even when the client omits the exit status; it is not a test result.
 
-The hook handles common source extensions including `.ts`, `.js`, `.py`, `.php`, `.go` and `.rs`, plus `.md` and `.txt`. It skips symlinks, sensitive paths, compound commands, multiple files, pipes and redirection. Structured data files such as JSON are excluded from automatic `cat` capture.
+With `ONTOINDEX_CAPTURE_SOURCES=1` in the hook environment, source capture also accepts `sed -n 'N,Mp' file`; `head file`, `tail file`, or either with `-n N`; and `grep` or `rg` with a pattern and one to eight explicit files. Search accepts only the `-n`, `-i`, `-F` and `-w` options. Search output for multiple files retains the programs' file labels. Commands using a search directory, implicit repository search, other options, shell operators, pipes, redirection or expansion are left unchanged. Only supported system executables are eligible; custom executables and active ripgrep configuration are not rewritten.
+
+Each explicit file must be a regular, non-symlink UTF-8 source file inside the checkout, larger than 8 KiB and no larger than 32 MiB. Common source extensions including `.ts`, `.js`, `.py`, `.php`, `.go` and `.rs`, plus `.md` and `.txt`, are accepted. Sensitive paths, private-key markers and structured data files such as JSON are excluded. This filtering cannot recognize every secret; use only non-sensitive files. For the source commands other than `cat`, stdout up to 8 KiB is returned exactly; larger output is summarized with an omission count, a private log path and a `capture:` handle. Stderr and the exit status are preserved. Read the indicated log for the full stdout or use the handle with `gn_context` `action: "output"`; a preview does not count as a full read. A confirmed `sed` range can register the exact delivered lines and byte digest; truncated or changed responses do not count as delivered.
+
+Immediately before launching a source command, capture checks the working directory, path components and file identity again and stops if they changed. This does not eliminate a concurrent path replacement after that check; use a stable, trusted checkout.
+
+From the checkout directory, run `node /absolute/path/to/ontoindex/scripts/context-capture-doctor.mjs` for a read-only diagnosis of the selected build. It asks Codex app-server for the hook registration and trust status and reports local PreToolUse/PostToolUse observation timestamps when available. Observation markers require `ONTOINDEX_CAPTURE_DIAGNOSTICS=1` in the hook environment; without it doctor cannot establish hook activity from those markers. It does not grant trust or prove that Codex accepted a rewritten command. A missing event means no observation is available; run a harmless Bash command in Codex after reviewing `/hooks`, then check again. The selected installed script and the script being diagnosed must be the same copy.
 
 Run supported checks such as `npm test`, `vitest run` or `pytest` as standalone commands. The hook skips explicit capture and recognized watch or machine-readable modes. Use `ONTOINDEX_CAPTURE=0 npm test` to opt out. Check the exit code, warnings and skips before reporting success. PostToolUse associates eligible results with the current task when the MCP response includes a session key. Without a trusted hook, use explicit capture.
 

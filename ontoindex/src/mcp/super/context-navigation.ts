@@ -9,7 +9,7 @@ type Input = {
   excerpts: Item[];
   warnings: string[];
 };
-type Intent = 'bugfix' | 'feature' | 'refactor' | 'diagnostic' | 'unknown';
+type Intent = 'bugfix' | 'feature' | 'refactor' | 'review' | 'diagnostic' | 'unknown';
 type Node = { uid: string; name?: string; path?: string; line?: number };
 type Edge = { from: Node; to: Node; type: string };
 type Check = {
@@ -29,6 +29,11 @@ function taskIntent(query: string): Intent {
   const q = query.toLowerCase();
   const words = q.match(/[\p{L}\p{N}_]+/gu) || [];
   const has = (pattern: RegExp) => words.some((word) => pattern.test(word));
+  if (
+    process.env.ONTOINDEX_NAVIGATION_V2 === '1' &&
+    has(/^(review\w*|audit\w*|ревью|проверить|проверь|аудит|проанализировать)$/u)
+  )
+    return 'review';
   if (has(/^(fix|fixing|fixed|исправить|исправь|исправление|исправляем)$/u)) return 'bugfix';
   if (
     has(
@@ -44,7 +49,9 @@ function taskIntent(query: string): Intent {
     return 'diagnostic';
   if (
     has(
-      /^(add|adding|implement\w*|feature|support|introduce\w*|добавить|добавь|добавление|реализовать|внедрить|поддержка|поддержку)$/u,
+      process.env.ONTOINDEX_NAVIGATION_V2 === '1'
+        ? /^(add|adding|implement\w*|feature|support|introduce\w*|create|build|добавить|добавь|добавление|реализовать|создать|внедрить|поддержка|поддержку)$/u
+        : /^(add|adding|implement\w*|feature|support|introduce\w*|добавить|добавь|добавление|реализовать|внедрить|поддержка|поддержку)$/u,
     )
   )
     return 'feature';
@@ -174,6 +181,7 @@ function checksFor(input: Input, intent: Intent): Check[] {
     diagnostic: ['error', 'condition', 'alternative'],
     feature: ['condition', 'alternative', 'error'],
     refactor: ['alternative', 'condition', 'error'],
+    review: ['condition', 'error', 'alternative'],
     unknown: ['condition', 'error', 'alternative'],
   };
   const seen = new Set<string>();
@@ -203,7 +211,12 @@ export function buildContextNavigation(input: Input): Record<string, unknown> {
     unknowns.push('No connected two-edge CALLS path was supplied; the wider call path is unknown.');
   if (!checks.length)
     unknowns.push('No located conditions or error handling were found in supplied excerpts.');
-  else if (!checks.some((check) => check.kind === 'error'))
+  else if (process.env.ONTOINDEX_NAVIGATION_V2 === '1') {
+    if (!checks.some((check) => check.kind === 'error'))
+      unknowns.push('Inspect error handling; no candidate was found in supplied excerpts.');
+    if (!checks.some((check) => check.kind === 'alternative'))
+      unknowns.push('Inspect alternative paths; none were found in supplied excerpts.');
+  } else if (!checks.some((check) => check.kind === 'error'))
     unknowns.push('No error handling candidate was found in supplied excerpts.');
   else if (!checks.some((check) => check.kind === 'alternative'))
     unknowns.push('No alternative-path candidate was found in supplied excerpts.');
@@ -212,5 +225,19 @@ export function buildContextNavigation(input: Input): Record<string, unknown> {
   else unknowns.push('Related test candidates do not establish coverage or passing status.');
   if (input.warnings.length)
     unknowns.push('Input has retrieval warnings; evidence may be incomplete.');
-  return { intent, paths, checks, unknowns };
+  const strategy: Record<Intent, string> = {
+    bugfix: 'Trace the failing path and error handling; find a regression test.',
+    feature: 'Inspect the extension point, alternative paths and related tests.',
+    refactor: 'Trace callers and preserve existing behavior and error paths.',
+    review: 'Trace affected callers, branches, error handling and related tests.',
+    diagnostic: 'Trace the observed path and compare alternatives and errors.',
+    unknown: 'Inspect the relevant implementation and its callers before editing.',
+  };
+  return {
+    intent,
+    ...(process.env.ONTOINDEX_NAVIGATION_V2 === '1' ? { strategy: strategy[intent] } : {}),
+    paths,
+    checks,
+    unknowns,
+  };
 }

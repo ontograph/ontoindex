@@ -10,11 +10,24 @@ import {
   fstatSync,
   readSync,
   closeSync,
+  accessSync,
 } from 'node:fs';
 import { fileURLToPath } from 'node:url';
-import { recordContext, recordCat, repeatedCat, ticket } from './context-capture-state.mjs';
+import {
+  recordContext,
+  recordCat,
+  recordRange,
+  repeatedRange,
+  observeHook,
+  repeatedCat,
+  ticket,
+} from './context-capture-state.mjs';
 
 const capture = fileURLToPath(new URL('./context-capture.mjs', import.meta.url));
+const sourceCapture = fileURLToPath(new URL('./context-capture-source.mjs', import.meta.url));
+const captureSources = process.env.ONTOINDEX_CAPTURE_SOURCES === '1';
+const sharedReads = process.env.ONTOINDEX_SHARED_READS === '1';
+const captureDiagnostics = process.env.ONTOINDEX_CAPTURE_DIAGNOSTICS === '1';
 const quote = (value) => `'${value.replaceAll("'", "'\\''")}'`;
 const sensitivePart =
   /^(?:\.git|\.ssh|\.aws|\.gnupg|\.env(?:\..*)?|credentials?(?:\..*)?|secrets?(?:\..*)?|tokens?(?:\..*)?|passwords?(?:\..*)?|private[-_.]?key(?:\..*)?|service[-_.]?account(?:\..*)?|id_(?:rsa|dsa|ecdsa|ed25519)(?:\..*)?|.*\.(?:pem|key|p12|pfx))$/i;
@@ -67,6 +80,160 @@ function catFile(tokens) {
   if (typeof file === 'string' && !file.startsWith('-')) return file;
 }
 
+function sedRange(tokens) {
+  if (
+    !tokens ||
+    tokens.length !== 4 ||
+    !['sed', '/bin/sed', '/usr/bin/sed'].includes(tokens[0]) ||
+    tokens[1] !== '-n'
+  )
+    return;
+  const match = /^(\d+),(\d+)p$/.exec(tokens[2]);
+  const file = tokens[3];
+  if (
+    !match ||
+    file.startsWith('-') ||
+    path.isAbsolute(file) ||
+    file.split(/[\\/]/).some((part) => part === '..' || sensitivePart.test(part))
+  )
+    return;
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  if (Number.isSafeInteger(start) && Number.isSafeInteger(end) && start > 0 && end >= start)
+    return { file, start, end };
+}
+
+// Recognize only the exact replacement emitted by this hook. The wrapper's
+// small stdout is byte-for-byte command output; larger previews are not reads.
+function rewrittenSedRange(tokens, cwd) {
+  try {
+    if (!tokens || tokens.length !== 10 || tokens[5] !== '--' || typeof cwd !== 'string') return;
+    if (
+      realpathSync(tokens[0]) !== realpathSync(process.execPath) ||
+      realpathSync(tokens[1]) !== realpathSync(sourceCapture)
+    )
+      return;
+    const range = sedRange(tokens.slice(6));
+    if (!range || tokens[2] !== range.file || tokens[3] !== String(range.start)) return;
+    const guard = JSON.parse(Buffer.from(tokens[4], 'base64url').toString('utf8'));
+    if (
+      guard.cwd !== realpathSync(cwd) ||
+      !Array.isArray(guard.expected) ||
+      guard.expected.length !== 1 ||
+      guard.expected[0].file !== range.file
+    )
+      return;
+    const expected = guard.expected[0];
+    const stat = lstatSync(path.resolve(cwd, range.file));
+    if (
+      !stat.isFile() ||
+      stat.dev !== expected.dev ||
+      stat.ino !== expected.ino ||
+      stat.size !== expected.size ||
+      stat.mtimeMs !== expected.mtimeMs ||
+      stat.ctimeMs !== expected.ctimeMs
+    )
+      return;
+    return range;
+  } catch {
+    return;
+  }
+}
+
+// Only direct, non-interactive reads of one checked source file are eligible.
+function sourceCommand(tokens, cwd) {
+  const name = path.basename(tokens[0]);
+  if (!['sed', 'head', 'tail', 'grep', 'rg'].includes(name)) return;
+  const allowed =
+    name === 'rg'
+      ? [
+          '/opt/homebrew/bin/rg',
+          '/usr/local/bin/rg',
+          '/usr/bin/rg',
+          '/Applications/ChatGPT.app/Contents/Resources/codex-cli/codex-path/rg',
+          '/Applications/Codex.app/Contents/Resources/codex-cli/codex-path/rg',
+        ]
+      : [`/usr/bin/${name}`, `/bin/${name}`];
+  if (tokens[0] !== name && !allowed.includes(tokens[0])) return;
+  if (
+    (name === 'rg' && process.env.RIPGREP_CONFIG_PATH) ||
+    (name === 'grep' && process.env.GREP_OPTIONS)
+  )
+    return;
+  let executable;
+  try {
+    const candidates =
+      tokens[0] === name
+        ? (process.env.PATH ?? '').split(path.delimiter).map((dir) => path.join(dir || '.', name))
+        : [tokens[0]];
+    for (const candidate of candidates) {
+      try {
+        accessSync(candidate, constants.X_OK);
+        executable = realpathSync(candidate);
+        break;
+      } catch {
+        /* Continue PATH lookup. */
+      }
+    }
+    if (
+      !executable ||
+      !allowed.some((candidate) => {
+        try {
+          return realpathSync(candidate) === executable;
+        } catch {
+          return false;
+        }
+      })
+    )
+      return;
+  } catch {
+    return;
+  }
+  let file, firstLine, files;
+  if (name === 'sed') {
+    const range = sedRange(tokens);
+    if (!range) return;
+    file = range.file;
+    firstLine = range.start;
+  } else if (name === 'head' || name === 'tail') {
+    if (tokens.length === 2) file = tokens[1];
+    else if (tokens.length === 4 && tokens[1] === '-n' && /^[1-9]\d{0,6}$/.test(tokens[2]))
+      file = tokens[3];
+    else return;
+    if (name === 'head') firstLine = 1;
+  } else {
+    const rest = tokens.slice(1);
+    while (rest[0] && ['-n', '-i', '-F', '-w'].includes(rest[0])) rest.shift();
+    if (rest.length < 2 || rest.length > 9 || rest[0].startsWith('-')) return;
+    files = rest.slice(1);
+    file = files.join(', ');
+  }
+  if (!(files ?? [file]).every((item) => largeCheckoutFile(cwd, item))) return;
+  try {
+    const expected = (files ?? [file]).map((item) => {
+      const stat = lstatSync(path.resolve(cwd, item));
+      return {
+        file: item,
+        dev: stat.dev,
+        ino: stat.ino,
+        size: stat.size,
+        mtimeMs: stat.mtimeMs,
+        ctimeMs: stat.ctimeMs,
+      };
+    });
+    return {
+      executable,
+      file,
+      firstLine,
+      guard: Buffer.from(JSON.stringify({ cwd: realpathSync(cwd), expected })).toString(
+        'base64url',
+      ),
+    };
+  } catch {
+    return;
+  }
+}
+
 function rewrite(command, event) {
   const tokens = words(command);
   if (!tokens?.length) return;
@@ -80,6 +247,22 @@ function rewrite(command, event) {
     )
   )
     return;
+  const source = captureSources && sourceCommand(tokens, event?.cwd);
+  if (source)
+    return {
+      command: [
+        quote(process.execPath),
+        quote(sourceCapture),
+        quote(source.file),
+        quote(source.firstLine ? String(source.firstLine) : '0'),
+        quote(source.guard),
+        '--',
+        quote(source.executable),
+        ...tokens.slice(1).map(quote),
+      ].join(' '),
+      newKind: true,
+      source: true,
+    };
   const prefix = [];
   const name = path.posix.basename(tokens[0]);
   let offset;
@@ -278,15 +461,29 @@ try {
   ) {
     const tokens = words(event.tool_input?.command);
     const file = catFile(tokens);
-    if (file) {
+    const directRange = sharedReads && sedRange(tokens);
+    const rewrittenRange =
+      sharedReads && !directRange ? rewrittenSedRange(tokens, event.cwd) : undefined;
+    const range = directRange ?? rewrittenRange;
+    if (file || range) {
       const response = event.tool_response;
-      const output = response?.stdout ?? response?.output;
+      const stringResponse =
+        sharedReads && typeof response === 'string' && event.hook_event_name === 'PostToolUse';
+      const output = stringResponse ? response : (response?.stdout ?? response?.output);
       if (
-        (response?.exitCode ?? response?.exit_code) === 0 &&
-        !response?.truncated &&
-        !response?.signal
+        stringResponse
+          ? response.length > 0
+          : (response?.exitCode ?? response?.exit_code) === 0 &&
+            !response?.truncated &&
+            !response?.signal
       ) {
-        const delivered = recordCat(event, file, output);
+        const delivered =
+          range &&
+          (!rewrittenRange || (typeof output === 'string' && Buffer.byteLength(output) <= 8192))
+            ? recordRange(event, range.file, range.start, range.end, output)
+            : file
+              ? recordCat(event, file, output)
+              : undefined;
         if (delivered) {
           try {
             const { publishSourceRead } = await import('./context-check-inbox.mjs');
@@ -294,6 +491,7 @@ try {
               repo: delivered.repo,
               path: delivered.path,
               sha256: delivered.sha256,
+              ...(range ? { startLine: delivered.startLine, endLine: delivered.endLine } : {}),
             });
           } catch {
             /* Advice remains local if task memory cannot be updated. */
@@ -304,7 +502,10 @@ try {
   } else if (process.env.ONTOINDEX_CAPTURE !== '0' && event.tool_name === 'Bash') {
     const tokens = words(event.tool_input?.command);
     const file = catFile(tokens);
-    const repeated = file && repeatedCat(event, file);
+    const range = sharedReads && sedRange(tokens);
+    const repeated =
+      (file && repeatedCat(event, file)) ||
+      (range && repeatedRange(event, range.file, range.start, range.end));
     const rewritten = rewrite(event.tool_input?.command, event);
     if (rewritten || repeated)
       console.log(
@@ -313,11 +514,10 @@ try {
             hookEventName: 'PreToolUse',
             ...(repeated
               ? {
-                  additionalContext:
-                    'This file was already delivered and is unchanged. For a specific detail, use gn_context read with a symbol, literal, or line range.',
+                  additionalContext: `This ${sharedReads ? 'source' : 'file'} was already delivered and is unchanged. For a specific detail, use gn_context read with a symbol, literal, or line range.`,
                 }
               : {}),
-            ...(rewritten && (!rewritten.newKind || rewritten.cat)
+            ...(rewritten && (!rewritten.newKind || rewritten.cat || rewritten.source)
               ? { permissionDecision: 'allow' }
               : {}),
             ...(rewritten
@@ -327,6 +527,8 @@ try {
         }),
       );
   }
+  if (captureDiagnostics && process.env.ONTOINDEX_CAPTURE !== '0')
+    observeHook(event, fileURLToPath(import.meta.url));
 } catch {
   /* Invalid events leave the original invocation alone. */
 }

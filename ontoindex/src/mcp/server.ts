@@ -600,11 +600,14 @@ export function createMCPServer(
   const deliveredReads = new DeliveredReadTracker();
   const taskMemory = new TaskMemory();
   // HTTP clients can reuse a task label. Never let a label alone cross a client boundary.
-  const artifactPrefix = options.transport === 'http' ? randomUUID() + '\0' : '';
+  const artifactPrefix = randomUUID() + '\0';
   const taskCursorModes = new TaskCursorModes();
   let automaticBaselines: Promise<import('./super/context.js').AutomaticReadBaselines> | undefined;
   let checkInbox: Promise<import('./super/check-inbox.js').CheckInbox> | undefined;
   const deliveredSource = new DeliveredSourceLines();
+  const sharedReads = process.env.ONTOINDEX_SHARED_READS === '1';
+  const navigationV2 = process.env.ONTOINDEX_NAVIGATION_V2 === '1';
+  const taskMemoryV2 = process.env.ONTOINDEX_TASK_MEMORY_V2 === '1';
   let closing = false;
   let closePromise: Promise<void> | undefined;
   function trackRequest<T>(
@@ -984,6 +987,7 @@ export function createMCPServer(
                         'read',
                         'find',
                         'symbol',
+                        ...(navigationV2 ? ['changes'] : []),
                         'resume',
                         'artifact',
                         'batch',
@@ -1009,6 +1013,8 @@ export function createMCPServer(
                             signal: check.signal,
                           },
                         );
+                        if (taskMemoryV2)
+                          taskMemory.scheduleCheckpoint(root, `${typedArgs.task_id}\u0000${mode}`);
                         if (mode === 'workspace' && process.env.ONTOINDEX_ARTIFACTS !== '0') {
                           try {
                             const { contextStore } = await import('./super/context-store.js');
@@ -1034,11 +1040,38 @@ export function createMCPServer(
                         for (const source of sources) {
                           if (!inbox.isCurrent(root, typedArgs.task_id, mode, captureSession))
                             break;
-                          deliveredReads.externalRead(
-                            root,
-                            typedArgs.task_id,
-                            source.path,
-                            source.sha256,
+                          if (!sharedReads) {
+                            if (source.startLine === undefined)
+                              deliveredReads.externalRead(
+                                root,
+                                typedArgs.task_id,
+                                source.path,
+                                source.sha256,
+                              );
+                            continue;
+                          }
+                          const { verifySourceRead } = await import('./super/check-inbox.js');
+                          const lines = await verifySourceRead(root, source);
+                          if (
+                            !lines ||
+                            !inbox.isCurrent(root, typedArgs.task_id, mode, captureSession)
+                          )
+                            continue;
+                          if (source.startLine === undefined)
+                            deliveredReads.externalRead(
+                              root,
+                              typedArgs.task_id,
+                              source.path,
+                              source.sha256,
+                            );
+                          deliveredSource.delivered(
+                            JSON.stringify([root, typedArgs.task_id, mode]),
+                            'gn_context',
+                            {
+                              action: 'read',
+                              path: source.path,
+                              lines,
+                            },
                           );
                         }
                     }
@@ -1248,7 +1281,8 @@ export function createMCPServer(
                 typedArgs.action === 'context' &&
                 !typedArgs.cursor &&
                 typedArgs.api_version !== 1 &&
-                typedArgs.force_read !== true
+                typedArgs.force_read !== true &&
+                (!navigationV2 || (originalBudget === undefined && originalTokens === undefined))
               ) {
                 const { adaptiveContextTokenBudget } = await import('./super/context.js');
                 innerBudget = Math.min(
@@ -1459,6 +1493,39 @@ export function createMCPServer(
                       wireLimit
                   ) {
                     (projectedResult as Record<string, unknown>).captureSession = captureSession;
+                  }
+                  if (
+                    navigationV2 &&
+                    typedArgs.action === 'changes' &&
+                    typedArgs.api_version !== 1 &&
+                    typeof typedArgs.task_id === 'string' &&
+                    typedArgs.task_id &&
+                    repoIdentity?.repoPath &&
+                    projectedResult &&
+                    typeof projectedResult === 'object'
+                  ) {
+                    const previous = await taskMemory.resume(
+                      await realpath(repoIdentity.repoPath),
+                      `${typedArgs.task_id}\u0000${String(typedArgs.read_mode ?? 'workspace')}`,
+                    );
+                    if (Array.isArray(previous.checks) && previous.checks.length) {
+                      const checks = {
+                        records: previous.checks.slice(-3),
+                        limitation:
+                          'Recorded outcomes may predate this diff and do not establish branch coverage.',
+                      };
+                      if (
+                        serializedMcpToolResultBytes(
+                          JSON.stringify({
+                            ...(projectedResult as Record<string, unknown>),
+                            observedChecks: checks,
+                          }),
+                        ) +
+                          200 <=
+                        wireLimit
+                      )
+                        (projectedResult as Record<string, unknown>).observedChecks = checks;
+                    }
                   }
                   if (
                     typedArgs.action === 'context' &&
@@ -1800,13 +1867,15 @@ export function createMCPServer(
                       typedArgs.task_id,
                       String(typedArgs.read_mode ?? 'workspace'),
                     );
-                } else
+                } else {
                   taskMemory.commitNotes(
                     root,
                     id,
                     typedArgs.decisions as string[] | undefined,
                     typedArgs.open_issues as string[] | undefined,
                   );
+                  if (taskMemoryV2) taskMemory.scheduleCheckpoint(root, id);
+                }
               }
               if (
                 isContext &&
@@ -1827,6 +1896,11 @@ export function createMCPServer(
                     memoryArgs,
                     projectedResult,
                   );
+                  if (taskMemoryV2)
+                    taskMemory.scheduleCheckpoint(
+                      await realpath(repoIdentity.repoPath),
+                      `${String(typedArgs.task_id ?? '')}\u0000${String(typedArgs.read_mode ?? 'workspace')}`,
+                    );
                   if (
                     !page.paged &&
                     typedArgs.action === 'context' &&

@@ -182,6 +182,15 @@ describe('context navigation evidence', () => {
   });
 
   it('distinguishes explicit actions from error nouns and unrelated fragments', () => {
+    process.env.ONTOINDEX_NAVIGATION_V2 = '1';
+    expect(buildContextNavigation({ ...empty(), query: 'review the change' })).toMatchObject({
+      intent: 'review',
+      strategy: expect.stringContaining('branches'),
+    });
+    delete process.env.ONTOINDEX_NAVIGATION_V2;
+    expect(buildContextNavigation({ ...empty(), query: 'review the change' })).not.toHaveProperty(
+      'strategy',
+    );
     expect(buildContextNavigation({ ...empty(), query: 'почему возникает ошибка' }).intent).toBe(
       'diagnostic',
     );

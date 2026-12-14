@@ -14,6 +14,90 @@ afterEach(async () => {
 });
 
 describe('task artifact store', () => {
+  it.runIf(process.env.ONTOINDEX_ARTIFACTS_V2 === '1')(
+    'segments stored material and ranks search matches against the task',
+    async () => {
+      temp = await fs.mkdtemp(path.join(os.tmpdir(), 'artifact-test-'));
+      process.env.HOME = temp;
+      await contextStore(
+        temp,
+        'session\0task\0workspace',
+        {
+          op: 'put',
+          id: 'log',
+          text: 'error database unavailable\n  at connect\nPASS login test\nfunction retry() {\n}\n{ "result": 1 }',
+        },
+        4000,
+      );
+      const segments = await contextStore(
+        temp,
+        'session\0task\0workspace',
+        {
+          op: 'analyze',
+          id: 'log',
+          operation: 'segments',
+        },
+        4000,
+      );
+      expect(segments.segments).toEqual([
+        { kind: 'error', startLine: 1, endLine: 2 },
+        { kind: 'test', startLine: 3, endLine: 3 },
+        { kind: 'code', startLine: 4, endLine: 5 },
+        { kind: 'json', startLine: 6, endLine: 6 },
+      ]);
+      await contextStore(
+        temp,
+        'session\0task\0workspace',
+        {
+          op: 'put',
+          id: 'other',
+          text: 'error database login',
+        },
+        4000,
+      );
+      const result = await contextStore(
+        temp,
+        'session\0task\0workspace',
+        {
+          op: 'search',
+          query: 'error',
+          task_query: 'login',
+        },
+        4000,
+      );
+      expect((result.matches as Array<{ id: string }>)[0].id).toBe('other');
+      expect(
+        (
+          await contextStore(
+            temp,
+            'other\0task\0workspace',
+            {
+              op: 'search',
+              query: 'error',
+              task_query: 'login',
+            },
+            4000,
+          )
+        ).matches,
+      ).toEqual([]);
+    },
+  );
+  it.runIf(process.env.ONTOINDEX_ARTIFACTS_V2 !== '1')(
+    'keeps new segment analysis disabled by default',
+    async () => {
+      temp = await fs.mkdtemp(path.join(os.tmpdir(), 'artifact-test-'));
+      process.env.HOME = temp;
+      await contextStore(temp, 'task', { op: 'put', id: 'log', text: 'error' }, 4000);
+      await expect(
+        contextStore(
+          temp,
+          'task',
+          { op: 'analyze', id: 'log', operation: 'segments', field: 'message' },
+          4000,
+        ),
+      ).rejects.toThrow('Unknown analysis operation');
+    },
+  );
   it('explains how to enable SQLite before creating storage when the module is unavailable', async () => {
     temp = await fs.mkdtemp(path.join(os.tmpdir(), 'artifact-test-'));
     process.env.HOME = temp;

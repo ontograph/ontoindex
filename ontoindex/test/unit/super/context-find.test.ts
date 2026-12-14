@@ -15,7 +15,7 @@ vi.mock('../../../src/mcp/super/context-perf.js', async (original) => ({
 
 describe('context exact find', () => {
   it('batches regex searches over safe content with stable paths and line numbers', async () => {
-    const root = await mkdtemp(path.join(os.tmpdir(), 'onto-find-batch-'));
+    const root = await realpath(await mkdtemp(path.join(os.tmpdir(), 'onto-find-batch-')));
     try {
       execFileSync('git', ['init', '-q', root]);
       for (let i = 0; i < 40; i++)
@@ -334,6 +334,108 @@ describe('context exact find', () => {
       expect(prepared).not.toHaveBeenCalled();
     } finally {
       vi.restoreAllMocks();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  it('advertises compact guidance when enabled', async () => {
+    vi.stubEnv('ONTOINDEX_COMPACT_GUIDANCE', '1');
+    vi.resetModules();
+    try {
+      const { Server } = await import('@modelcontextprotocol/sdk/server/index.js');
+      const { ListToolsRequestSchema } = await import('@modelcontextprotocol/sdk/types.js');
+      const spy = vi.spyOn(Server.prototype, 'setRequestHandler');
+      const { createMCPServer } = await import('../../../src/mcp/server.js');
+      const server = createMCPServer({ callTool: async () => ({}) } as never);
+      const list = spy.mock.calls.find(([schema]) => schema === ListToolsRequestSchema)![1] as any;
+      const tools = await list({ params: {} });
+      const description = tools.tools.find((item: any) => item.name === 'gn_context').description;
+      expect(description).toContain('never with targets, outline, signatures or receipts');
+      await server.close();
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      vi.resetModules();
+    }
+  });
+  it('keeps individual paths and batch provenance', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'onto-find-default-wire-'));
+    try {
+      execFileSync('git', ['init', '-q', root]);
+      const file = 'a-very-long-example-source-file-name.ts';
+      await writeFile(path.join(root, file), 'needle 1\nneedle 2\nneedle 3\n');
+      const { Server } = await import('@modelcontextprotocol/sdk/server/index.js');
+      const { CallToolRequestSchema } = await import('@modelcontextprotocol/sdk/types.js');
+      const spy = vi.spyOn(Server.prototype, 'setRequestHandler');
+      const { createMCPServer } = await import('../../../src/mcp/server.js');
+      createMCPServer({
+        resolveRepo: async () => ({ id: 'fixture', name: 'fixture', repoPath: root }),
+        ensureRepoInitialized: async () => {},
+        callTool: async () => ({}),
+      } as never);
+      const handler = spy.mock.calls.find(
+        ([schema]) => schema === CallToolRequestSchema,
+      )![1] as any;
+      const call = async (args: Record<string, unknown>) => {
+        const response = await handler({
+          params: { name: 'gn_context', arguments: { repo: 'fixture', ...args } },
+        });
+        expect(response.isError, JSON.stringify(response)).toBeUndefined();
+        return JSON.parse(response.content[0].text);
+      };
+      const found = await call({ action: 'find', pattern: 'needle', paths: [file] });
+      expect(found.matches.map((hit: any) => hit.path)).toEqual([file, file, file]);
+      const batch = await call({
+        action: 'read',
+        targets: [1, 2, 3].map((line) => ({ path: file, start_line: line, end_line: line })),
+      });
+      expect(batch.results.every((entry: any) => entry.provenance.source === 'working-tree')).toBe(
+        true,
+      );
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true, force: true });
+    }
+  });
+  it('recovers all hits across continuation pages', async () => {
+    const root = await mkdtemp(path.join(os.tmpdir(), 'onto-find-group-pages-'));
+    try {
+      execFileSync('git', ['init', '-q', root]);
+      const file = 'a-very-long-example-source-file-name.ts';
+      await writeFile(
+        path.join(root, file),
+        Array.from({ length: 200 }, (_, i) => `needle ${i}`).join('\n'),
+      );
+      const { Server } = await import('@modelcontextprotocol/sdk/server/index.js');
+      const { CallToolRequestSchema } = await import('@modelcontextprotocol/sdk/types.js');
+      const spy = vi.spyOn(Server.prototype, 'setRequestHandler');
+      const { createMCPServer } = await import('../../../src/mcp/server.js');
+      createMCPServer({
+        resolveRepo: async () => ({ id: 'fixture', name: 'fixture', repoPath: root }),
+        ensureRepoInitialized: async () => {},
+        callTool: async () => ({}),
+      } as never);
+      const handler = spy.mock.calls.find(
+        ([schema]) => schema === CallToolRequestSchema,
+      )![1] as any;
+      const call = async (args: Record<string, unknown>) => {
+        const response = await handler({
+          params: { name: 'gn_context', arguments: { repo: 'fixture', action: 'find', ...args } },
+        });
+        expect(response.isError, JSON.stringify(response)).toBeUndefined();
+        return JSON.parse(response.content[0].text);
+      };
+      let page = await call({ pattern: 'needle', paths: [file], context_lines: 0 });
+      const lines: number[] = [];
+      for (;;) {
+        lines.push(...page.matches.map((hit: any) => hit.line));
+        if (!page.continuationCursor) break;
+        page = await call({ cursor: page.continuationCursor });
+      }
+      expect(lines).toEqual(Array.from({ length: 200 }, (_, i) => i + 1));
+    } finally {
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
       await rm(root, { recursive: true, force: true });
     }
   });

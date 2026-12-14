@@ -57,7 +57,12 @@ export const ONTOINDEX_SUPER_TOOLS: ToolDefinition[] = [
   {
     name: 'gn_context',
     description:
-      'Use a consistent task_id. Try action=auto with a task query, exact pattern, symbol or path. For independent source reads pass targets with paths and optional symbols or line ranges. Follow the returned read cursor. Use find for scoped patterns and anchored for a single edit check. Omit format and budgets for automatic selection. Use force_read=true for source after a repeat. Pass a capture: handle as action=output path for logs. Resume shows usage and notes. Reset clears task memory. Snapshots and cursors expire or become invalid on restart.',
+      (process.env.ONTOINDEX_COMPACT_GUIDANCE === '1'
+        ? 'Reuse task_id. auto accepts a query, pattern, symbol or path; read supports targets, find supports scopes. Follow cursors; use anchored only for a single source read (path and line range or symbol) before edits, never with targets, outline, signatures or receipts. Use force_read=true to recover repeated source. Omit format and budgets for automatic selection. output reads capture: logs; resume shows notes and usage; reset clears task memory. Snapshots and cursors expire or become invalid on restart.'
+        : 'Use a consistent task_id. Try action=auto with a task query, exact pattern, symbol or path. For independent source reads pass targets with paths and optional symbols or line ranges. Follow the returned read cursor. Use find for scoped patterns and anchored for a single edit check. Omit format and budgets for automatic selection. Use force_read=true for source after a repeat. Pass a capture: handle as action=output path for logs. Resume shows usage and notes. Reset clears task memory. Snapshots and cursors expire or become invalid on restart.') +
+      (process.env.ONTOINDEX_NAVIGATION_V2 === '1'
+        ? ' Context navigation may include strategy and changes may include suggestedChecks; both are advisory and require verification.'
+        : ''),
     inputSchema: {
       type: 'object',
       properties: {
@@ -175,7 +180,9 @@ export const ONTOINDEX_SUPER_TOOLS: ToolDefinition[] = [
         anchored: {
           type: 'boolean',
           description:
-            'Read one source with 16 hex SHA-256 characters on the first part of each line (UTF-8 excluding LF).',
+            process.env.ONTOINDEX_COMPACT_GUIDANCE === '1'
+              ? 'Initial action=read for one source only: use auto, full, slice, focus or symbol; never targets, outline, signatures, track_reads or known_read_receipt. api_version=1 requires an explicit supported format. Each line first part gets 16 SHA-256 hex characters (UTF-8 excluding LF).'
+              : 'Read one source with 16 hex SHA-256 characters on the first part of each line (UTF-8 excluding LF).',
         },
         expected_sha256: {
           type: 'string',

@@ -31,6 +31,8 @@ interface RepoStats {
 
 interface AIContextOptions {
   skipAgentsMd?: boolean;
+  /** Omit the optional chat style profile. */
+  compactChat?: boolean;
   /** @deprecated Counts are no longer written; this option has no effect. */
   noStats?: boolean;
 }
@@ -51,13 +53,18 @@ const ONTOINDEX_BLOCK_PATTERN =
  * - Exact tool commands with parameters — vague directives get ignored
  * - Self-review checklist — forces model to verify its own work
  */
-function generateOntoIndexContent(generatedSkills?: GeneratedSkillInfo[]): string {
+function generateOntoIndexContent(
+  generatedSkills?: GeneratedSkillInfo[],
+  compactChat = false,
+): string {
+  const compactGuidance = process.env.ONTOINDEX_COMPACT_GUIDANCE === '1';
   const generatedRows =
     generatedSkills && generatedSkills.length > 0
       ? generatedSkills
-          .map(
-            (s) =>
-              `- Work in the ${s.label} area (${s.symbolCount} symbols): \`.claude/skills/generated/${s.name}/SKILL.md\``,
+          .map((s) =>
+            compactGuidance
+              ? `- ${s.label}: \`.claude/skills/generated/${s.name}/SKILL.md\``
+              : `- Work in the ${s.label} area (${s.symbolCount} symbols): \`.claude/skills/generated/${s.name}/SKILL.md\``,
           )
           .join('\n')
       : '';
@@ -67,7 +74,16 @@ function generateOntoIndexContent(generatedSkills?: GeneratedSkillInfo[]): strin
   return `${ONTOINDEX_START_MARKER}
 # OntoIndex — Code Intelligence
 
-Use OntoIndex MCP for code context. Names here are labels, never MCP \`repo\` paths.
+${compactGuidance ? 'Use OntoIndex MCP for code context; labels are not MCP `repo` paths.' : 'Use OntoIndex MCP for code context. Names here are labels, never MCP `repo` paths.'}${
+    compactChat
+      ? `
+
+## Chat style
+
+Reply briefly and directly unless asked otherwise. Preserve exact commands, paths, errors, security warnings and necessary details. Chat only: keep code, data, delegation, briefs and handoffs complete.
+`
+      : ''
+  }
 
 ${MCP_FRESHNESS_GATE_GUIDANCE}
 
@@ -77,7 +93,7 @@ Explicit maintenance only: \`ontoindex analyze\`.
 
 ${MCP_CONTEXT_GUIDANCE}
 
-- Before edits run \`impact({action: "symbol", repo: "${MCP_REPO_ROOT_PLACEHOLDER}", target: "symbolName", direction: "upstream"})\`. Warn on HIGH/CRITICAL risk.
+${compactGuidance ? '- Run required project QA; preserve failures and warnings. `reset` clears task memory.\n\n' : ''}- Before edits run \`impact({action: "symbol", repo: "${MCP_REPO_ROOT_PLACEHOLDER}", target: "symbolName", direction: "upstream"})\`. Warn on HIGH/CRITICAL risk.
 - Before commit run \`audit({action: "verify_diff", repo: "${MCP_REPO_ROOT_PLACEHOLDER}", scope: "all"})\` and check its result.
 
 ## Never Do
@@ -302,7 +318,10 @@ export async function generateAIContextFiles(
   generatedSkills?: GeneratedSkillInfo[],
   options?: AIContextOptions,
 ): Promise<{ files: string[] }> {
-  const content = generateOntoIndexContent(generatedSkills);
+  const content = generateOntoIndexContent(
+    generatedSkills,
+    options?.compactChat ?? process.env.ONTOINDEX_COMPACT_CHAT === '1',
+  );
   const createdFiles: string[] = [];
 
   if (!options?.skipAgentsMd) {

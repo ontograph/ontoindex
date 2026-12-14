@@ -33,6 +33,51 @@ describe('generateAIContextFiles', () => {
     expect(result.files).toBeDefined();
     expect(result.files.length).toBeGreaterThan(0);
   });
+  it('can omit the optional chat style without dropping project safeguards', async () => {
+    vi.stubEnv('ONTOINDEX_COMPACT_GUIDANCE', '0');
+    const root = path.join(tmpDir, 'chat-style-option');
+    await fs.mkdir(root, { recursive: true });
+    await generateAIContextFiles(root, storagePath, 'Test', {}, undefined, { compactChat: true });
+    const enabled = await fs.readFile(path.join(root, 'AGENTS.md'), 'utf8');
+    expect(enabled).toContain('Chat only');
+    expect(enabled).toContain('delegation, briefs and handoffs complete');
+    await generateAIContextFiles(root, storagePath, 'Test', {}, undefined, { compactChat: false });
+    const disabled = await fs.readFile(path.join(root, 'AGENTS.md'), 'utf8');
+    expect(disabled).not.toContain('## Chat style');
+    expect(disabled).toContain('action: "ensure_fresh"');
+    expect(disabled).toContain('action: "verify_diff"');
+    expect(disabled).not.toContain('Run required project QA');
+    vi.stubEnv('ONTOINDEX_COMPACT_CHAT', '1');
+    await generateAIContextFiles(root, storagePath, 'Test', {});
+    expect(await fs.readFile(path.join(root, 'AGENTS.md'), 'utf8')).toContain('## Chat style');
+    vi.stubEnv('ONTOINDEX_COMPACT_CHAT', 'true');
+    await generateAIContextFiles(root, storagePath, 'Test', {});
+    expect(await fs.readFile(path.join(root, 'AGENTS.md'), 'utf8')).not.toContain('## Chat style');
+    vi.unstubAllEnvs();
+  });
+
+  it('uses the original guidance by default and compact guidance only for 1', async () => {
+    vi.stubEnv('ONTOINDEX_COMPACT_CHAT', '0');
+    const root = path.join(tmpDir, 'guidance-switch');
+    await fs.mkdir(root, { recursive: true });
+    for (const [value, compact] of [
+      ['true', false],
+      ['1', true],
+    ] as const) {
+      vi.stubEnv('ONTOINDEX_COMPACT_GUIDANCE', value);
+      vi.resetModules();
+      const { generateAIContextFiles: generate } = await import('../../src/cli/ai-context.js');
+      await generate(root, storagePath, 'Test', {});
+      const content = await fs.readFile(path.join(root, 'AGENTS.md'), 'utf8');
+      expect(content.includes('Run required project QA')).toBe(compact);
+      expect(content.includes('Resolve the absolute root of the current Git worktree')).toBe(
+        !compact,
+      );
+      expect(content).not.toContain('## Chat style');
+    }
+    vi.unstubAllEnvs();
+    vi.resetModules();
+  });
 
   it('copies the generated block to both files and preserves surrounding user instructions', async () => {
     const repoPath = path.join(tmpDir, 'preserved-user-instructions');
