@@ -58,7 +58,7 @@
     "prepack": "node scripts/build.js"
   },
   "dependencies": {
-    "@ladybugdb/core": "^0.17.1",
+    "@ladybugdb/core": "^0.23.1",
     "@modelcontextprotocol/sdk": "^1.30.0",
     "@scarf/scarf": "^1.4.0",
     "cli-progress": "^3.12.0",
