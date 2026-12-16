@@ -32,6 +32,44 @@ afterEach(async () => {
 });
 
 describe('task context lexical retrieval', () => {
+  it('preserves ranked matches and source windows when a large file triggers bounded line search', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'task-search-large-'));
+    roots.push(root);
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    await fs.writeFile(
+      path.join(root, 'payment.ts'),
+      'export function paymentHandler() {\n  return "payment refund";\n}\n',
+    );
+    await fs.writeFile(path.join(root, 'large.txt'), 'unrelated\n');
+    const before = await searchTaskFiles(root, 'payment refund');
+    await fs.writeFile(path.join(root, 'large.txt'), 'unrelated\n'.repeat(500_000));
+    const workspace = await searchTaskFiles(root, 'payment refund');
+    expect(workspace.files).toEqual(before.files);
+    expect(workspace.window).toEqual(before.window);
+    execFileSync('git', ['add', '.'], { cwd: root });
+    execFileSync(
+      'git',
+      ['-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-qm', 'fixture'],
+      { cwd: root },
+    );
+    const committed = await searchTaskFiles(root, 'payment refund', 'HEAD');
+    expect(committed.files).toEqual(before.files);
+    expect(committed.window).toEqual(before.window);
+  });
+  it('keeps matches inside large files in the candidate set', async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'task-search-large-match-'));
+    roots.push(root);
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    await fs.writeFile(
+      path.join(root, 'large.ts'),
+      'unrelated\n'.repeat(500_000) + 'export function rarePayment() { return "refund"; }\n',
+    );
+    const result = await searchTaskFiles(root, 'rarePayment refund');
+    expect(result.files[0]?.path).toBe('large.ts');
+    expect(result.files[0]?.contentTerms).toEqual(
+      expect.arrayContaining(['rare', 'payment', 'refund']),
+    );
+  });
   it('prefers a matching file name over the same match in a directory name', async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'task-search-basename-'));
     roots.push(root);

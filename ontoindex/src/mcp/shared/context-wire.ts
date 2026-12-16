@@ -137,6 +137,26 @@ export function compactContextChecks(value: unknown): unknown {
     return { ...rest, textFromExcerpt: true };
   });
   const page = { ...result };
+  if (Array.isArray(page.files))
+    page.files = page.files.map((value) => {
+      const file = row(value);
+      if (!file || typeof file.reason !== 'string') return value;
+      const named = /^Contains (.+)\.$/.exec(file.reason)?.[1];
+      const duplicateSymbol =
+        named &&
+        Array.isArray(page.symbols) &&
+        page.symbols.some((value) => {
+          const symbol = row(value);
+          return symbol?.path === file.path && (symbol.name === named || symbol.uid === named);
+        });
+      if (
+        !(file.source === 'task-lexical-search' && file.reason === 'Query terms matched.') &&
+        !duplicateSymbol
+      )
+        return value;
+      const { reason: _reason, ...rest } = file;
+      return rest;
+    });
   // Keep expanded search terms when the user cannot recover them from the query.
   const query = typeof page.query === 'string' ? page.query.toLowerCase() : '';
   if (
@@ -145,6 +165,8 @@ export function compactContextChecks(value: unknown): unknown {
     page.searchTerms.every((term) => typeof term === 'string' && query.includes(term.toLowerCase()))
   )
     delete page.searchTerms;
+  // The caller already supplied this exact text. A forced request retains it.
+  delete page.query;
   return {
     ...page,
     navigation: { ...navigation, checks, paths: compactPaths(result, navigation.paths) },
@@ -154,6 +176,86 @@ export function compactContextChecks(value: unknown): unknown {
 /** Per-server receipt state: only an uninterrupted chain of delivered pages is reusable. */
 export class DeliveredReadTracker {
   private readonly complete = new Map<string, number>();
+  private readonly versions = new Map<
+    string,
+    {
+      key: string;
+      first: number;
+      hashes: string[];
+    }
+  >();
+
+  // Only fully disclosed, whole text lines from one selector can serve as
+  // a baseline. No source text is retained. A delivered delta can be chained.
+  prepareDelta(key: string, read: Row) {
+    const identity = JSON.parse(key) as unknown[];
+    if (
+      identity[10] !== 'workspace' ||
+      !identity[13] ||
+      !['full', 'symbol'].includes(String(identity[2])) ||
+      read.continuationCursor ||
+      read.repeatedSource ||
+      read.truncated ||
+      (Array.isArray(read.warnings) && read.warnings.length) ||
+      (Array.isArray(read.lines) && read.lines.length) ||
+      typeof read.linesText !== 'string' ||
+      !read.linesText
+    )
+      return;
+    identity[12] = null; // Group by repo, task, path, selector and source, not revision.
+    const selector = JSON.stringify(identity);
+    const lines = read.linesText.split('\n');
+    if (lines.length > 1024) return;
+    const first = Number(lines[0].split('|', 1)[0]);
+    if (
+      !Number.isSafeInteger(first) ||
+      first < 1 ||
+      lines.some((line, i) => !line.startsWith(String(first + i) + '|'))
+    )
+      return;
+    const hashes = lines.map((line) =>
+      createHash('sha256')
+        .update(line.slice(line.indexOf('|') + 1))
+        .digest('base64'),
+    );
+    const before = this.versions.get(selector);
+    const delivered = () => {
+      const prior = this.versions.get(selector);
+      // A revert is a change relative to the most recently delivered version.
+      if (prior && prior.key !== key) this.complete.delete(prior.key);
+      this.versions.delete(selector);
+      this.versions.set(selector, { key, first, hashes });
+      if (this.versions.size > 64) this.versions.delete(this.versions.keys().next().value!);
+    };
+    if (!before || before.key === key || (this.complete.get(before.key) ?? 0) <= Date.now())
+      return { delivered };
+    const previous = before.hashes;
+    let prefix = 0,
+      suffix = 0;
+    const common = Math.min(previous.length, hashes.length);
+    while (prefix < common && previous[prefix] === hashes[prefix]) prefix++;
+    while (
+      suffix < common - prefix &&
+      previous[previous.length - 1 - suffix] === hashes[hashes.length - 1 - suffix]
+    )
+      suffix++;
+    if (!prefix && !suffix) return { delivered };
+    const delta = {
+      ...read,
+      linesText: lines.slice(prefix, lines.length - suffix).join('\n'),
+      repeatedSource: {
+        baseSha256: JSON.parse(before.key)[12],
+        previousStartLine: before.first,
+        startLine: first,
+        unchangedPrefix: prefix,
+        unchangedSuffix: suffix,
+        removedLines: previous.length - prefix - suffix,
+        instruction:
+          'Replace the previous middle with linesText. Use force_read: true for all lines.',
+      },
+    };
+    return { delivered, delta };
+  }
   private readonly external = new Map<string, number>();
   private readonly pending = new Map<string, { key: string; expires: number }>();
   private readonly ttl = 30 * 60 * 1000;
@@ -270,6 +372,8 @@ export class DeliveredReadTracker {
       );
     };
     for (const key of this.complete.keys()) if (matches(key)) this.complete.delete(key);
+    for (const [selector, value] of this.versions)
+      if (matches(value.key)) this.versions.delete(selector);
     if (readMode === 'workspace')
       for (const key of this.external.keys()) {
         const identity = JSON.parse(key) as unknown[];
@@ -450,12 +554,19 @@ export class DeliveredSourceLines {
     return [];
   }
 
-  suppress(scope: string, tool: string, value: unknown): unknown {
+  suppress(
+    scope: string,
+    tool: string,
+    value: unknown,
+    onPageLines?: Map<string, string>,
+  ): unknown {
     const result = row(value);
     if (!result) return value;
     const now = Date.now();
     const seen = (file: string, line: number, text: string) => {
-      const prior = this.lines.get(this.key(scope, file, line));
+      const key = this.key(scope, file, line);
+      if (onPageLines?.get(key) === text) return true;
+      const prior = this.lines.get(key);
       return !!prior && prior.expires > now && prior.digest === this.digest(text);
     };
     if (tool === 'gn_context' && result.action === 'read' && Array.isArray(result.results)) {
@@ -467,6 +578,9 @@ export class DeliveredSourceLines {
         return value;
       }
       if (typeof taskId !== 'string' || !taskId.trim()) return value;
+      // Coalesce overlapping slices on the delivered page, without changing
+      // target indexes, cursor positions, or receipts for discarded attempts.
+      const pageLines = new Map<string, string>();
       return {
         ...result,
         results: result.results.map((item) => {
@@ -481,7 +595,8 @@ export class DeliveredSourceLines {
               !(entry.format === undefined && row(entry.range)?.source === 'requested-line-range'))
           )
             return item;
-          const candidate = this.suppress(scope, tool, { ...entry, action: 'read' });
+          const source = { ...entry, action: 'read' };
+          const candidate = this.suppress(scope, tool, source, pageLines);
           // Compare the actual compact wire form, not the larger intermediate
           // structured lines. Tiny repeats cost less than recovery metadata.
           const wireSize = (input: unknown) => {
@@ -489,7 +604,10 @@ export class DeliveredSourceLines {
             const compact = typeof value?.linesText === 'string' ? input : compactReadLines(input);
             return Buffer.byteLength(JSON.stringify(compact), 'utf8');
           };
-          return wireSize(candidate) < wireSize(entry) ? candidate : item;
+          const selected = wireSize(candidate) < wireSize(entry) ? candidate : item;
+          for (const line of this.extract(tool, selected === item ? source : selected))
+            pageLines.set(this.key(scope, line.path, line.line), line.text);
+          return selected;
         }),
       };
     }
@@ -623,8 +741,8 @@ export class DeliveredSourceLines {
         else ranges.push({ startLine: number, endLine: number });
         return false;
       });
-      if (ranges.length)
-        return {
+      if (ranges.length) {
+        const candidate = {
           ...result,
           lines: remaining,
           repeatedSource: {
@@ -632,6 +750,12 @@ export class DeliveredSourceLines {
             instruction: 'Use force_read: true to read this source again.',
           },
         };
+        return process.env.ONTOINDEX_TASK_DEDUP !== '1' ||
+          Buffer.byteLength(JSON.stringify(compactReadLines(candidate))) <
+            Buffer.byteLength(JSON.stringify(compactReadLines(result)))
+          ? candidate
+          : value;
+      }
     }
     if (
       tool === 'gn_context' &&
@@ -650,16 +774,21 @@ export class DeliveredSourceLines {
         else ranges.push({ startLine: line, endLine: line });
         return false;
       });
-      return ranges.length
-        ? {
-            ...result,
-            linesText: remaining.join('\n'),
-            repeatedSource: {
-              ranges,
-              instruction: 'Use force_read: true to read this source again.',
-            },
-          }
-        : value;
+      if (ranges.length) {
+        const candidate = {
+          ...result,
+          linesText: remaining.join('\n'),
+          repeatedSource: {
+            ranges,
+            instruction: 'Use force_read: true to read this source again.',
+          },
+        };
+        return process.env.ONTOINDEX_TASK_DEDUP !== '1' ||
+          Buffer.byteLength(JSON.stringify(candidate)) < Buffer.byteLength(JSON.stringify(result))
+          ? candidate
+          : value;
+      }
+      return value;
     }
     if (result.action !== 'context' || !Array.isArray(result.excerpts)) return value;
     const sourceExcerpts = result.excerpts;

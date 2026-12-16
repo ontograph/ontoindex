@@ -217,6 +217,7 @@ export async function context(
     name?: string;
     uid?: string;
     file_path?: string;
+    scope?: string;
     kind?: string;
     include_content?: boolean;
   },
@@ -251,7 +252,7 @@ export async function context(
   const outcome = await resolveSymbolCandidates(
     repo,
     { uid, name, include_content },
-    { file_path, kind },
+    { file_path, kind, scope: params.scope },
     { snapshot },
   );
 

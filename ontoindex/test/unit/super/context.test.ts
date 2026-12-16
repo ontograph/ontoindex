@@ -51,6 +51,220 @@ afterEach(async () => {
 });
 
 describe('gn_context', () => {
+  it('keeps task discovery inside the requested directory boundary', async () => {
+    const root = await createRoot();
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    for (const dir of ['src/a', 'src/ab']) {
+      await fs.mkdir(path.join(root, dir), { recursive: true });
+      await fs.writeFile(
+        path.join(root, dir, 'service.ts'),
+        'export function service() { return true; }\n',
+      );
+    }
+    exploreMock.mockResolvedValue({
+      topProcesses: [{ name: 'outside', keySymbols: ['outside'], relevanceScore: 1 }],
+      topSymbols: [
+        { nodeId: 'inside', name: 'service', filePath: 'src/a/service.ts' },
+        { nodeId: 'outside', name: 'service', filePath: 'src/ab/service.ts' },
+      ],
+      warnings: [],
+    });
+    const testRuntime = runtime(root, async () => ({
+      status: 'found',
+      symbol: {
+        uid: 'inside',
+        name: 'service',
+        kind: 'Function',
+        filePath: 'src/a/service.ts',
+        startLine: 0,
+        endLine: 0,
+      },
+      incoming: { CALLS: [{ uid: 'external', name: 'external', filePath: 'src/ab/service.ts' }] },
+      outgoing: {},
+    }));
+    const result = await gnContext(
+      'fixture',
+      { action: 'auto', query: 'service', scope: 'src/a', token_budget: 10000 },
+      testRuntime,
+    );
+    expect(JSON.stringify(result)).not.toContain('src/ab');
+    expect(result.topProcesses).toEqual([]);
+    const empty = await gnContext(
+      'fixture',
+      { action: 'context', query: 'service', scope: 'missing', token_budget: 10000 },
+      testRuntime,
+    );
+    expect(empty.files).toEqual([]);
+    expect(empty.symbols).toEqual([]);
+  });
+  it('resolves scoped symbols before filtering relationships', async () => {
+    const root = await createRoot();
+    const call = vi.fn(async (_method: string, args: Record<string, unknown>) => {
+      expect(args.scope).toBe('src/a');
+      return {
+        status: 'found',
+        symbol: { uid: 'one', filePath: 'src/a/file.ts' },
+        incoming: { CALLS: [{ filePath: 'src/a/caller.ts' }, { filePath: 'src/ab/caller.ts' }] },
+      };
+    });
+    const result = await gnContext(
+      'fixture',
+      { action: 'symbol', symbol: 'one', scope: 'src/a' },
+      runtime(root, call),
+    );
+    expect(result.result).toMatchObject({ incoming: { CALLS: [{ filePath: 'src/a/caller.ts' }] } });
+  });
+  it('validates scoped short forms and passes committed mode to symbol lookup', async () => {
+    expect(() =>
+      validateContextParams({ action: 'auto', query: 'x', scope: '../outside' }),
+    ).toThrow();
+    expect(() =>
+      validateContextParams({ action: 'auto', symbol: 'x', scope: '/absolute' }),
+    ).toThrow();
+    const root = await createRoot();
+    const call = vi.fn(async () => ({
+      status: 'found',
+      symbol: { uid: 'x', filePath: 'src/a.ts' },
+      incoming: {},
+      outgoing: {},
+    }));
+    await gnContext(
+      'fixture',
+      { action: 'auto', symbol: 'x', scope: 'src', read_mode: 'committed' },
+      runtime(root, call),
+    );
+    expect(call).toHaveBeenCalledWith(
+      'context',
+      expect.objectContaining({ scope: 'src', read_mode: 'committed' }),
+    );
+  });
+  it('adds graph symbols from scoped lexical files when global retrieval misses them', async () => {
+    const root = await createRoot();
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    await fs.mkdir(path.join(root, 'src'), { recursive: true });
+    await fs.writeFile(
+      path.join(root, 'src', 'service.ts'),
+      'export function service() { return true; }\n',
+    );
+    exploreMock.mockResolvedValue({ topSymbols: [], topProcesses: [], warnings: [] });
+    const call = vi.fn(async (method: string) =>
+      method === 'repomap'
+        ? { symbols: [{ uid: 'Function:service', name: 'service', filePath: 'src/service.ts' }] }
+        : {
+            symbol: {
+              uid: 'Function:service',
+              name: 'service',
+              kind: 'Function',
+              filePath: 'src/service.ts',
+              startLine: 0,
+              endLine: 0,
+            },
+            incoming: {},
+            outgoing: {},
+          },
+    );
+    const result = await gnContext(
+      'fixture',
+      { action: 'context', query: 'service', scope: 'src', token_budget: 10000 },
+      runtime(root, call),
+    );
+    expect(result.symbols).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ uid: 'Function:service', path: 'src/service.ts' }),
+      ]),
+    );
+  });
+  it('pins scope in continuation and isolates repeated task requests', async () => {
+    const root = await createRoot();
+    execFileSync('git', ['init', '-q'], { cwd: root });
+    exploreMock.mockImplementation(async () => ({
+      topProcesses: [],
+      warnings: [],
+      topSymbols: [
+        { nodeId: 'a', name: 'service', filePath: 'src/a/service.ts' },
+        { nodeId: 'b', name: 'service', filePath: 'src/b/service.ts' },
+      ],
+    }));
+    const call = vi.fn(async (_method: string, args: Record<string, unknown>) => {
+      const dir = args.uid === 'a' ? 'a' : 'b';
+      return {
+        symbol: { uid: args.uid, name: 'service', filePath: `src/${dir}/service.ts` },
+        incoming: {
+          CALLS: Array.from({ length: 20 }, (_, i) => ({
+            uid: `${dir}${i}`,
+            name: `call${i}`,
+            filePath: `src/${dir}/file${i}.ts`,
+          })),
+        },
+        outgoing: {},
+      };
+    });
+    const rt = runtime(root, call);
+    const first = await gnContext(
+      'fixture',
+      { action: 'context', query: 'service', scope: 'src/a', task_id: 'same', budget_bytes: 2048 },
+      rt,
+    );
+    expect(first.continuationCursor).toBeDefined();
+    const other = await gnContext(
+      'fixture',
+      { action: 'context', query: 'service', scope: 'src/b', task_id: 'same', budget_bytes: 2048 },
+      rt,
+    );
+    expect(JSON.stringify(other)).not.toContain('src/a/');
+    let cursor = first.continuationCursor as string | undefined;
+    while (cursor) {
+      const page = await gnContext(
+        'fixture',
+        { action: 'context', cursor, task_id: 'same', budget_bytes: 2048 },
+        rt,
+      );
+      expect(JSON.stringify(page)).not.toContain('src/b/');
+      cursor = page.continuationCursor as string | undefined;
+    }
+  });
+  it('distinguishes a missing symbol from a graph failure in batch reads', async () => {
+    const root = await createRoot();
+    await fs.writeFile(path.join(root, 'sample.ts'), 'export const present = 1;\n');
+    const args = {
+      action: 'read' as const,
+      targets: [{ path: 'sample.ts', symbol: 'missing' }, { path: 'sample.ts' }],
+    };
+    const missing = await gnContext(
+      'fixture',
+      args,
+      runtime(root, async () => ({ error: "Symbol 'missing' not found" })),
+    );
+    expect(missing).toMatchObject({
+      partial: true,
+      results: [
+        { targetIndex: 0, error: { code: 'SYMBOL_NOT_FOUND', field: 'symbol' } },
+        { targetIndex: 1 },
+      ],
+    });
+    const direct = await gnContext(
+      'fixture',
+      { action: 'symbol', symbol: 'missing' },
+      runtime(root, async () => ({ error: "Symbol 'missing' not found" })),
+    );
+    expect(direct).toMatchObject({ error: { code: 'SYMBOL_NOT_FOUND', field: 'symbol' } });
+    await expect(
+      gnContext(
+        'fixture',
+        { action: 'symbol', symbol: 'missing' },
+        runtime(root, async () => ({ error: 'graph failed' })),
+      ),
+    ).rejects.toThrow('graph failed');
+    await expect(
+      gnContext(
+        'fixture',
+        args,
+        runtime(root, async () => {
+          throw new Error('graph failed');
+        }),
+      ),
+    ).rejects.toThrow('graph failed');
+  });
   it('probes workspace signatures and named symbols and falls back for ambiguous syntax', async () => {
     const root = await createRoot();
     const prepared = vi.fn(async (_repo, _options, operation) => operation());
@@ -1601,6 +1815,18 @@ describe('gn_context', () => {
       provenance: { source: 'working-tree' },
       lines: [{ line: 1, text: 'export const value = "workspace";' }],
     });
+    const batch = await gnContext(
+      'fixture',
+      { action: 'read', paths: ['missing.ts', 'service.ts'], read_mode: 'committed' },
+      repository,
+    );
+    expect(batch).toMatchObject({
+      partial: true,
+      results: [
+        { targetIndex: 0, error: { code: 'FILE_NOT_FOUND', field: 'path' } },
+        { targetIndex: 1, provenance: { source: 'committed-index', indexedCommit: commit } },
+      ],
+    });
     const committedSymbol = await gnContext(
       'fixture',
       {
@@ -2074,6 +2300,70 @@ describe('gn_context', () => {
     await expect(
       gnContext('fixture', { action: 'read', path: 'outside.txt', format: 'full' }, runtime(root)),
     ).rejects.toThrow('outside the repository');
+  });
+
+  it('reports the executed vector lane and available embeddings without an unknown warning', async () => {
+    const root = await createRoot();
+    exploreMock.mockResolvedValue({
+      query: {
+        original: 'search behavior',
+        classified: { intent: 'nl-conceptual', confidence: 0.8 },
+      },
+      topProcesses: [],
+      topSymbols: [],
+      warnings: [],
+      retrievalDiagnostics: {
+        warnings: [],
+        embeddings: { status: 'available' },
+        lanes: [
+          { name: 'vector', executed: true, candidateCount: 0, emittedCount: 0, warnings: [] },
+        ],
+      },
+    });
+    const result = await gnContext(
+      'fixture',
+      { action: 'context', query: 'search behavior' },
+      runtime(root),
+    );
+    expect(result.capabilities).toMatchObject({
+      embeddings: 'available',
+      retrievalSources: ['vector'],
+    });
+    expect((result.warnings as string[]).join(' ')).not.toContain(
+      'Embedding availability was not reported',
+    );
+  });
+
+  it('keeps the first packet explicit when embeddings are absent', async () => {
+    const root = await createRoot();
+    exploreMock.mockResolvedValue({
+      query: {
+        original: 'search behavior',
+        classified: { intent: 'nl-conceptual', confidence: 0.8 },
+      },
+      topProcesses: [],
+      topSymbols: [],
+      warnings: [],
+      retrievalDiagnostics: {
+        warnings: [],
+        embeddings: { status: 'unavailable', reason: 'No indexed embeddings.' },
+        lanes: [
+          { name: 'lexical', executed: true, candidateCount: 0, emittedCount: 0, warnings: [] },
+          { name: 'vector', executed: true, candidateCount: 0, emittedCount: 0, warnings: [] },
+          { name: 'graph', executed: false, candidateCount: 0, emittedCount: 0, warnings: [] },
+        ],
+      },
+    });
+    const result = await gnContext(
+      'fixture',
+      { action: 'context', query: 'search behavior' },
+      runtime(root),
+    );
+    expect(result.capabilities).toMatchObject({
+      embeddings: 'unavailable',
+      embeddingsReason: 'No indexed embeddings.',
+      retrievalSources: ['lexical', 'vector'],
+    });
   });
 
   it('returns ranked graph evidence, related tests, excerpts, and an honest missing-embeddings state', async () => {

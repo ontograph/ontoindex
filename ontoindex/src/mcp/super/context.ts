@@ -11,14 +11,34 @@ import { gnExplore, type ExploreReport } from './explore.js';
 import { mapLimited } from './map-limited.js';
 import { countContext, profileContext, timeContext } from './context-perf.js';
 import { searchTaskFiles } from './task-context-search.js';
+import { implementationWindow, verifiedWindow } from './context-window.js';
+import { guidedWindow } from './context-guided-window.js';
+import { structuralWindow } from './context-structural-window.js';
+import { behaviorSignals, dependencyLine } from './context-behavior.js';
 import {
+  takeCaller,
+  HANDLER,
+  POSSIBLE_CALL,
+  declaredName,
+  isCompanion,
+  selectCaller,
+} from './context-call-site.js';
+import {
+  historyBias,
+  dedupeContextExcerpts,
+  LEXICAL_COMPANION_REASON,
+  preferRuleDefinition,
+  selectLexicalCompanion,
+  type RankingHistory,
+  ALTERNATIVE_REASON,
   prioritizeMatchingTest,
   promoteContextExcerpt,
   selectAdditionalLexicalPath,
   selectContextExcerptAnchor,
 } from './context-excerpt-selection.js';
 import { normalizeContextAuto } from './context-auto.js';
-import { findContext, isSafeFindScope } from './context-find.js';
+import { compactOpenSlice } from './context-open-slice.js';
+import { findContext, isFileListing, isSafeFindScope } from './context-find.js';
 import { compactOutput } from './context-output.js';
 import { declarationHeader } from './declaration-header.js';
 import { ContextGraphRequired, probingContextSource } from './context-admission.js';
@@ -40,10 +60,20 @@ import {
   resolveContainedRepoPath,
   normalizeRepoRelativePath,
 } from '../local/backend-repo-paths.js';
+import { resolveContainedRealPath } from '../local/path-util.js';
 import { sourceLine } from '../shared/response-source-lines.js';
 import { readActiveGenerationMeta } from '../../storage/repo-manager.js';
 
 const execFileAsync = promisify(execFile);
+const WINDOW_REASON = 'Nearby query terms in source.';
+const DEPENDENCY_REASON = 'Dependency setup on startup failure; verify relevance.';
+const RANKED_FILE_REASON = 'Source from highest-ranked file.';
+const pairedReason = (reason: unknown) =>
+  isCompanion(reason) ||
+  reason === ALTERNATIVE_REASON ||
+  reason === DEPENDENCY_REASON ||
+  reason === RANKED_FILE_REASON ||
+  reason === LEXICAL_COMPANION_REASON;
 const DEFAULT_BUDGET_BYTES = 16_000;
 const MIN_BUDGET_BYTES = 1_024;
 const MAX_BUDGET_BYTES = 40_000;
@@ -87,6 +117,7 @@ export interface ContextDispatchOptions {
   repackContext?: boolean;
   reserveEvidence?: boolean;
   maxDiscoveryBytes?: number;
+  rankingHistory?: (root: string, id: string, query: string) => RankingHistory | undefined;
 }
 
 export interface ContextParams {
@@ -107,6 +138,8 @@ export interface ContextParams {
   operations?: Record<string, unknown>[];
   pattern?: string;
   patterns?: string[];
+  file_glob?: string;
+  depth?: number;
   regex?: boolean;
   scope?: string;
   extensions?: string[];
@@ -213,8 +246,63 @@ export function adaptiveContextTokenBudget(params: ContextParams): number {
   return 750;
 }
 
+function guidedDiscovery(params: ContextParams): boolean {
+  return (
+    process.env.ONTOINDEX_GUIDED_TOOLS === '1' &&
+    params.action === 'context' &&
+    params.api_version !== 1 &&
+    !params.force_read
+  );
+}
+
+/** Cap only the first page. The spool keeps the full arrays in the same order. */
+function limitDiscoveryRows(page: Record<string, unknown>): void {
+  const truncation = asRecord(page.truncation);
+  if (!truncation) return;
+  const excerpts = Array.isArray(page.excerpts) ? page.excerpts : [];
+  const pair = pairedReason(asRecord(excerpts[1])?.reason);
+  const limits = {
+    files: pair ? 5 : 3,
+    symbols: 2,
+    relationships: 2,
+    tests: 1,
+    excerpts: 2,
+    topProcesses: excerpts.length ? 0 : 1,
+  };
+  // Avoid introducing a cursor when it costs more than the omitted rows.
+  let saved = 0;
+  for (const [field, limit] of Object.entries(limits)) {
+    const rows = page[field];
+    if (!Array.isArray(rows)) continue;
+    for (let i = limit; i < rows.length && saved < 320; i++)
+      saved += Buffer.byteLength(JSON.stringify(rows[i]));
+  }
+  if (saved < 320) return;
+  for (const [field, limit] of Object.entries(limits)) {
+    const rows = page[field];
+    if (!Array.isArray(rows) || rows.length <= limit) continue;
+    truncation[field] = Number(truncation[field] ?? 0) + rows.length - limit;
+    page[field] = rows.slice(0, limit);
+  }
+}
+
 /** Remove only mechanically generated explanations, preserving source and evidence. */
 function compactContextReasons(result: Record<string, unknown>): void {
+  // Search terms and generated process scores are diagnostic details. The
+  // original context request with force_read restores them.
+  delete result.searchTerms;
+  if (Array.isArray(result.topProcesses))
+    result.topProcesses = result.topProcesses.map((value: unknown) => {
+      const item = asRecord(value);
+      if (
+        !item ||
+        typeof item.reason !== 'string' ||
+        !/^Ranked process for the query; retrieval score .+\.$/.test(item.reason)
+      )
+        return value;
+      const { reason: _reason, ...rest } = item;
+      return rest;
+    });
   for (const items of [result.files, result.tests]) {
     if (!Array.isArray(items)) continue;
     for (const item of items) {
@@ -522,8 +610,16 @@ process.on('exit', () => {
   }
 });
 
+function normalizeReadPaths(params: ContextParams): ContextParams {
+  if (params.action !== 'read' || params.paths === undefined || params.cursor) return params;
+  if (!Array.isArray(params.paths) || params.targets !== undefined || params.path !== undefined)
+    throw new Error('read paths must be an array and cannot be combined with path or targets.');
+  const { paths, ...rest } = params;
+  return { ...rest, targets: paths.map((path) => ({ path })) };
+}
+
 export function validateContextParams(params: ContextParams): void {
-  params = normalizeContextAuto(params);
+  params = normalizeContextAuto(normalizeReadPaths(params));
   if (
     params.force_read !== undefined &&
     (typeof params.force_read !== 'boolean' || !['read', 'context', 'find'].includes(params.action))
@@ -625,8 +721,39 @@ export function validateContextParams(params: ContextParams): void {
     );
   }
   if (params.action === 'find') {
-    if (!params.cursor && (params.pattern !== undefined) === (params.patterns !== undefined))
-      throw new Error('find requires exactly one of pattern or patterns.');
+    const listing = isFileListing(params);
+    if (!params.cursor && !listing && params.pattern === undefined && params.patterns === undefined)
+      throw new Error('find requires pattern, patterns or file_glob.');
+    if (
+      params.file_glob !== undefined &&
+      (typeof params.file_glob !== 'string' ||
+        !params.file_glob ||
+        params.file_glob.length > 256 ||
+        /[\\\0{}]/.test(params.file_glob) ||
+        /[?*+@!]\(/.test(params.file_glob) ||
+        params.file_glob.startsWith('/') ||
+        params.file_glob.split('/').some((s) => !s || s === '.' || s === '..') ||
+        (params.file_glob.match(/\*/g)?.length ?? 0) > 16)
+    )
+      throw new Error('file_glob requires a safe relative glob without brace or extglob syntax.');
+    if (
+      listing &&
+      (params.regex !== undefined ||
+        params.within_symbol !== undefined ||
+        params.context_lines !== undefined)
+    )
+      throw new Error('regex, within_symbol and context_lines require pattern or patterns.');
+    if (
+      params.depth !== undefined &&
+      (!listing ||
+        !Number.isInteger(params.depth) ||
+        params.depth < 1 ||
+        params.depth > 20 ||
+        params.paths !== undefined)
+    )
+      throw new Error(
+        'depth requires a file_glob listing, one optional scope, and an integer from 1 through 20.',
+      );
     if (
       params.query !== undefined ||
       params.path !== undefined ||
@@ -654,7 +781,7 @@ export function validateContextParams(params: ContextParams): void {
     const patterns = params.patterns ?? (params.pattern !== undefined ? [params.pattern] : []);
     if (
       !Array.isArray(patterns) ||
-      (!params.cursor && patterns.length < 1) ||
+      (!params.cursor && !listing && patterns.length < 1) ||
       patterns.length > 20 ||
       patterns.some((p) => typeof p !== 'string' || !p || p.length > 1024 || /[\r\n\0]/.test(p))
     )
@@ -667,7 +794,7 @@ export function validateContextParams(params: ContextParams): void {
       params.context_lines !== undefined &&
       (!Number.isSafeInteger(params.context_lines) ||
         params.context_lines < 0 ||
-        params.context_lines > 10)
+        params.context_lines > (params.api_version === undefined ? 100 : 10))
     )
       throw new Error('find context_lines must be from 0 through 10.');
     for (const list of [params.extensions, params.filenames])
@@ -691,16 +818,30 @@ export function validateContextParams(params: ContextParams): void {
         params.within_symbol.length > 1024)
     )
       throw new Error('within_symbol must be a symbol name.');
+  } else if (params.action === 'symbol' && params.depth !== undefined) {
+    throw new Error(
+      'depth is not supported on symbol; use {action:"symbol",symbol:"name",direction:"upstream"} or call impact with maxDepth.',
+    );
   } else if (
     params.pattern !== undefined ||
     params.patterns !== undefined ||
+    params.file_glob !== undefined ||
+    params.depth !== undefined ||
     params.regex !== undefined ||
-    params.scope !== undefined ||
+    (params.scope !== undefined && params.action !== 'context' && params.action !== 'symbol') ||
     params.extensions !== undefined ||
     params.filenames !== undefined ||
     params.within_symbol !== undefined
   )
     throw new Error('Search selectors require action=find.');
+  if (
+    (params.action === 'context' || params.action === 'symbol') &&
+    params.scope !== undefined &&
+    (typeof params.scope !== 'string' ||
+      params.scope.length > 1024 ||
+      (params.scope !== '.' && params.scope !== '/' && !normalizeSafePath(params.scope)))
+  )
+    throw new Error('scope must be a safe repository-relative path.');
   if (
     params.action === 'symbol' &&
     (Boolean(params.symbol) === Boolean(params.symbol_uid) ||
@@ -1002,6 +1143,8 @@ export function validateContextParams(params: ContextParams): void {
       params.signal !== undefined ||
       params.pattern !== undefined ||
       params.patterns !== undefined ||
+      params.file_glob !== undefined ||
+      params.depth !== undefined ||
       params.regex !== undefined ||
       params.scope !== undefined ||
       params.extensions !== undefined ||
@@ -1060,7 +1203,9 @@ async function executeContext(
   runtime: ContextRuntime,
   options?: ContextDispatchOptions,
 ): Promise<Record<string, unknown>> {
-  params = normalizeContextAuto(params);
+  // Open-ended slices retain their full range in the snapshot cursor.
+  const compactSlice = compactOpenSlice(params as unknown as Record<string, unknown>);
+  params = normalizeContextAuto(normalizeReadPaths(params));
   validateContextParams(params);
   const releaseCursorProtection = protectActiveContextCursor(params);
   try {
@@ -1084,21 +1229,74 @@ async function executeContext(
           : undefined,
       );
     if (params.action === 'symbol') {
+      const scope =
+        params.scope && params.scope !== '.' && params.scope !== '/'
+          ? normalizeSafePath(params.scope)
+          : null;
       const source = {
         repo: repoPath,
         ...(params.read_mode === 'committed' ? { read_mode: 'committed' } : {}),
       };
-      const result = params.direction
-        ? await runtime.callTool('impact', {
+      let result: unknown;
+      if (scope) {
+        const found = asRecord(
+          await runtime.callTool('context', {
             ...source,
-            direction: params.direction,
-            ...(params.symbol_uid ? { target_uid: params.symbol_uid } : { target: params.symbol }),
-          })
-        : await runtime.callTool('context', {
-            ...source,
+            scope,
             ...(params.symbol_uid ? { uid: params.symbol_uid } : { name: params.symbol }),
             include_content: false,
-          });
+          }),
+        );
+        const uid = asRecord(found?.symbol)?.uid;
+        result =
+          params.direction && typeof uid === 'string'
+            ? await runtime.callTool('impact', {
+                ...source,
+                direction: params.direction,
+                target_uid: uid,
+              })
+            : found;
+        const prune = (value: unknown): unknown => {
+          if (Array.isArray(value)) return value.map(prune).filter((item) => item !== undefined);
+          const row = asRecord(value);
+          if (!row) return value;
+          const file = row.filePath ?? row.path;
+          if (typeof file === 'string' && file !== scope && !file.startsWith(`${scope}/`))
+            return undefined;
+          return Object.fromEntries(
+            Object.entries(row)
+              .filter(
+                ([key]) =>
+                  ![
+                    'affected_processes',
+                    'affected_modules',
+                    'processes_affected',
+                    'modules_affected',
+                  ].includes(key),
+              )
+              .map(([key, item]) => [key, prune(item)]),
+          );
+        };
+        result = prune(result);
+      } else
+        result = params.direction
+          ? await runtime.callTool('impact', {
+              ...source,
+              direction: params.direction,
+              ...(params.symbol_uid
+                ? { target_uid: params.symbol_uid }
+                : { target: params.symbol }),
+            })
+          : await runtime.callTool('context', {
+              ...source,
+              ...(params.symbol_uid ? { uid: params.symbol_uid } : { name: params.symbol }),
+              include_content: false,
+            });
+      const symbolError = asRecord(result)?.error;
+      const missingSymbol =
+        symbolError === `Symbol '${params.symbol ?? params.symbol_uid}' not found` ||
+        symbolError === `Target '${params.symbol ?? params.symbol_uid}' not found`;
+      if (typeof symbolError === 'string' && !missingSymbol) throw new Error(symbolError);
       if (Buffer.byteLength(JSON.stringify(result)) > budget - 300)
         throw new Error(
           'Symbol result exceeds budget; increase budget or specify a path with action=read.',
@@ -1107,6 +1305,14 @@ async function executeContext(
         action: 'symbol',
         source: params.read_mode === 'committed' ? 'committed-index' : 'workspace-graph',
         result,
+        ...(missingSymbol
+          ? {
+              error: {
+                code: 'SYMBOL_NOT_FOUND',
+                field: params.symbol_uid ? 'symbol_uid' : 'symbol',
+              },
+            }
+          : {}),
         ...(params.direction
           ? { direction: params.direction }
           : { next: 'Use impact for change consequences.' }),
@@ -1326,41 +1532,139 @@ async function executeContext(
         repoPath,
         params,
         runtime,
-        budget,
+        compactSlice ? Math.min(budget, 4000) : budget,
         requestedBytes,
         requestedTokens,
       );
     const result =
       params.action === 'context'
-        ? await buildContext(repo, repoPath, params, runtime)
+        ? await buildContext(
+            repo,
+            repoPath,
+            params,
+            runtime,
+            params.task_id &&
+              !params.scope &&
+              params.api_version !== 1 &&
+              !params.force_read &&
+              params.read_mode !== 'committed'
+              ? options?.rankingHistory?.(
+                  repoPath,
+                  params.task_id + '\0workspace',
+                  params.query as string,
+                )
+              : undefined,
+          )
         : params.action === 'read'
           ? await buildRead(repo, repoPath, params, runtime, automaticSnapshot)
           : await buildChanges(repo, repoPath, params);
     const complete = structuredClone(result);
+    const guided = guidedDiscovery(params);
     const compact =
       params.action === 'context' &&
       params.api_version !== 1 &&
       !params.force_read &&
       options?.repackContext;
     const pack = async (nextBudget: number, copy = structuredClone(complete)) => {
-      if (compact) compactContextReasons(copy);
-      if (params.action === 'context' && params.api_version !== 1)
-        copy.navigation = {
-          unknowns: ['Evidence may be incomplete.'],
-          reserve: 'x'.repeat(Math.min(720, Math.max(0, Math.floor((nextBudget - 2048) / 5)))),
-        };
       const cursorReserve = params.action === 'context' ? 260 : 120;
-      copy.continuationCursor = `ctx-page-v2-${'0'.repeat(cursorReserve)}`;
-      const fitted = fitPackageBudget(
-        copy,
-        nextBudget,
-        requestedBytes,
-        requestedTokens,
-        compact ? 5 : 1,
-      );
+      const fit = (value: Record<string, unknown>, fileCount: number) => {
+        if (guided) limitDiscoveryRows(value);
+        if (compact) compactContextReasons(value);
+        if (params.action === 'context' && params.api_version !== 1)
+          value.navigation = {
+            unknowns: ['Evidence may be incomplete.'],
+            reserve: 'x'.repeat(Math.min(200, Math.max(0, Math.floor((nextBudget - 2048) / 5)))),
+          };
+        value.continuationCursor = `ctx-page-v2-${'0'.repeat(cursorReserve)}`;
+        return fitPackageBudget(
+          value,
+          nextBudget,
+          requestedBytes,
+          requestedTokens,
+          fileCount,
+          params.action === 'context' && params.api_version !== 1,
+        );
+      };
+      let fitted = fit(copy, compact && !guided ? 5 : 1);
+      let continuationSource = complete;
+      const originalExcerpts = Array.isArray(complete.excerpts) ? complete.excerpts : [];
+      const originalFiles = Array.isArray(complete.files) ? complete.files : [];
+      const firstPath = asRecord(originalExcerpts[0])?.path;
+      const secondPath = asRecord(originalExcerpts[1])?.path;
+      if (
+        params.action === 'context' &&
+        params.api_version !== 1 &&
+        pairedReason(asRecord(originalExcerpts[1])?.reason) &&
+        typeof firstPath === 'string' &&
+        typeof secondPath === 'string' &&
+        firstPath !== secondPath &&
+        Array.isArray(fitted.excerpts) &&
+        fitted.excerpts.length < 2 &&
+        originalFiles.some((file) => asRecord(file)?.path === firstPath) &&
+        originalFiles.some((file) => asRecord(file)?.path === secondPath)
+      ) {
+        const preferred = new Set([firstPath, secondPath]);
+        const alternative = structuredClone(complete);
+        alternative.files = [
+          ...originalFiles.filter((file) => preferred.has(String(asRecord(file)?.path))),
+          ...originalFiles.filter((file) => !preferred.has(String(asRecord(file)?.path))),
+        ];
+        try {
+          const retried = fit(structuredClone(alternative), 2);
+          if (
+            Array.isArray(retried.excerpts) &&
+            retried.excerpts.length >= 2 &&
+            Array.isArray(retried.files) &&
+            retried.files.slice(0, 2).length === 2
+          ) {
+            fitted = retried;
+            continuationSource = alternative;
+          }
+        } catch (error) {
+          if (
+            !(error instanceof Error) ||
+            !/^budget_bytes is too small to preserve gn_context diagnostics/.test(error.message)
+          )
+            throw error;
+        }
+      }
+      // If the leading source window was displaced by earlier file cards,
+      // retry with its own card first. Store that same order for continuation.
+      if (
+        params.action === 'context' &&
+        params.api_version !== 1 &&
+        typeof firstPath === 'string' &&
+        (!Array.isArray(fitted.excerpts) || fitted.excerpts.length === 0) &&
+        originalFiles.some((file) => asRecord(file)?.path === firstPath)
+      ) {
+        const alternative = structuredClone(complete);
+        alternative.files = [
+          ...originalFiles.filter((file) => asRecord(file)?.path === firstPath),
+          ...originalFiles.filter((file) => asRecord(file)?.path !== firstPath),
+        ];
+        try {
+          const retried = fit(structuredClone(alternative), 1);
+          if (Array.isArray(retried.excerpts) && retried.excerpts.length > 0) {
+            fitted = retried;
+            continuationSource = alternative;
+          }
+        } catch (error) {
+          if (
+            !(error instanceof Error) ||
+            !/^budget_bytes is too small to preserve gn_context diagnostics/.test(error.message)
+          )
+            throw error;
+        }
+      }
       updateReadRange(fitted);
-      const page = await addContinuationIfNeeded(repoPath, packageAction, complete, fitted);
-      if (params.action === 'context' && params.api_version !== 1) addPageNavigation(page);
+      const page = await addContinuationIfNeeded(
+        repoPath,
+        packageAction,
+        continuationSource,
+        fitted,
+      );
+      if (params.action === 'context' && params.api_version !== 1)
+        addPageNavigation(page, guided && params.task_id ? 180 : 0);
       return page;
     };
     // Keep diagnostics and at least one usable item. Relax only the soft target,
@@ -1375,15 +1679,24 @@ async function executeContext(
     ) {
       // Size a minimal useful page before writing any continuation. Keep the
       // soft cap for terse lookups and never exceed the actual caller limit.
+      const secondReason = asRecord(complete.excerpts[1])?.reason;
+      const companion = pairedReason(secondReason);
       const sample: Record<string, unknown> = { ...complete, topProcesses: [] };
       for (const field of ['files', 'excerpts', 'symbols', 'relationships', 'tests']) {
         const values = complete[field];
         if (Array.isArray(values))
-          sample[field] = structuredClone(values.slice(0, field === 'files' ? 3 : 1));
+          sample[field] = structuredClone(
+            values.slice(
+              0,
+              field === 'files' ? (companion ? 5 : 3) : field === 'excerpts' && companion ? 2 : 1,
+            ),
+          );
       }
       compactContextReasons(sample);
       const leaders = Buffer.byteLength(JSON.stringify(sample)) + 560; // cursor and budget counters
-      target = Math.min(ceiling, Math.max(target, Math.min(leaders, target + 1280)));
+      // A linked block also needs the navigation reserve used by pack().
+      const minimum = companion ? leaders + 200 : Math.min(leaders, target + 1280);
+      target = Math.min(ceiling, Math.max(target, minimum));
     }
     let fitted: Record<string, unknown>;
     for (;;) {
@@ -1524,7 +1837,7 @@ function protectActiveContextCursor(params: ContextParams): () => void {
   };
 }
 
-function addPageNavigation(page: Record<string, unknown>): void {
+function addPageNavigation(page: Record<string, unknown>, reserve = 0): void {
   const rows = (key: string): Record<string, unknown>[] =>
     Array.isArray(page[key])
       ? (page[key] as unknown[])
@@ -1547,7 +1860,7 @@ function addPageNavigation(page: Record<string, unknown>): void {
   const fallback = page.navigation;
   page.navigation = navigation;
   // Navigation is derived from the returned page and must never displace its evidence.
-  while (Buffer.byteLength(JSON.stringify(page), 'utf8') + 24 > budget.effectiveBytes) {
+  while (Buffer.byteLength(JSON.stringify(page), 'utf8') + 24 + reserve > budget.effectiveBytes) {
     let removable = ['unknowns', 'checks', 'paths'].find(
       (key) => Array.isArray(navigation[key]) && (navigation[key] as unknown[]).length > 1,
     );
@@ -1574,33 +1887,17 @@ async function buildContext(
   repoPath: string,
   params: ContextParams,
   runtime: ContextRuntime,
+  history?: RankingHistory,
 ): Promise<Record<string, unknown>> {
   const warnings: string[] = [];
-  let report: ExploreReport;
-  let graphFailed = false;
-  try {
-    countContext('graphCalls');
-    report = await timeContext('explore', () =>
-      gnExplore(
-        repo.id,
-        {
-          query: params.query as string,
-          depth: 'balanced',
-          includeSkeletons: false,
-          includeCitations: false,
-          profile: 'retrieval-diagnostics',
-          ...(params.read_mode ? { read_mode: params.read_mode as 'committed' } : {}),
-        },
-        'context',
-      ),
-    );
-    warnings.push(...report.warnings);
-  } catch (error) {
-    graphFailed = true;
-    warnings.push(`Graph retrieval failed: ${errorText(error)}.`);
-    report = { topSymbols: [], topProcesses: [], warnings: [] } as unknown as ExploreReport;
-  }
-
+  const scope =
+    params.scope && params.scope !== '.' && params.scope !== '/'
+      ? normalizeSafePath(params.scope)
+      : null;
+  const inScope = (value: unknown) => {
+    const file = normalizeSafePath(value);
+    return !!file && (!scope || file === scope || file.startsWith(`${scope}/`));
+  };
   let committedSource: CommittedIndexSource | undefined;
   if (params.read_mode === 'committed') {
     try {
@@ -1609,38 +1906,38 @@ async function buildContext(
       warnings.push(`Committed source excerpts unavailable: ${errorText(error)}.`);
     }
   }
+  // Git search and graph discovery are independent once the source is pinned.
+  const explore = async () => {
+    let report: ExploreReport;
 
-  const rankedSymbols = report.topSymbols;
-  const files: Array<Record<string, unknown>> = [];
-  const symbols: Array<Record<string, unknown>> = [];
-  const relationships: Array<Record<string, unknown>> = [];
-  const tests: Array<Record<string, unknown>> = [];
-  const excerpts: Array<Record<string, unknown>> = [];
-  const additionalExcerpts: Array<Record<string, unknown>> = [];
-  let omittedUnsafePaths = 0;
-  const candidateFiles = new Set(
-    rankedSymbols.map((symbol) => normalizeSafePath(symbol.filePath)).filter(Boolean),
-  );
-  const sourceSnapshots = new Map<string, ReadSnapshot>();
-  const [lexical, details] = await Promise.all([
-    timeContext('lexical', async () =>
-      params.read_mode === 'committed' && !committedSource
-        ? {
-            files: [],
-            tests: [],
-            terms: [],
-            warnings: [
-              'Independent committed search skipped because the indexed commit could not be verified.',
-            ],
-          }
-        : searchTaskFiles(
-            repoPath,
-            params.query as string,
-            committedSource?.commit,
-            (value) => normalizeSafePath(value) !== null,
-          ),
-    ),
-    timeContext('rankedSymbols', () =>
+    try {
+      countContext('graphCalls');
+      report = await timeContext('explore', () =>
+        gnExplore(
+          repo.id,
+          {
+            query: params.query as string,
+            depth: 'balanced',
+            includeSkeletons: false,
+            includeCitations: false,
+            profile: 'retrieval-diagnostics',
+            ...(params.read_mode ? { read_mode: params.read_mode as 'committed' } : {}),
+          },
+          'context',
+        ),
+      );
+      warnings.push(...report.warnings);
+    } catch (error) {
+      graphFailed = true;
+      warnings.push(`Graph retrieval failed: ${errorText(error)}.`);
+      report = { topSymbols: [], topProcesses: [], warnings: [] } as unknown as ExploreReport;
+    }
+    if (scope) {
+      report.topSymbols = report.topSymbols.filter((symbol) => inScope(symbol.filePath));
+      report.topProcesses = [];
+    }
+    const rankedSymbols = report.topSymbols;
+    const details = await timeContext('rankedSymbols', () =>
       mapLimited(rankedSymbols, 2, async (ranked) => {
         if (!normalizeSafePath(ranked.filePath)) return {};
         try {
@@ -1660,9 +1957,124 @@ async function buildContext(
           };
         }
       }),
+    );
+    return { report, details };
+  };
+  let graphFailed = false;
+  const [lexical, { report, details }] = await Promise.all([
+    timeContext('lexical', async () =>
+      params.read_mode === 'committed' && !committedSource
+        ? {
+            files: [],
+            tests: [],
+            terms: [],
+            warnings: [
+              'Independent committed search skipped because the indexed commit could not be verified.',
+            ],
+          }
+        : searchTaskFiles(
+            repoPath,
+            params.query as string,
+            committedSource?.commit,
+            inScope,
+            params.api_version !== 1,
+          ),
     ),
+    explore(),
   ]);
+  if (scope && (params.read_mode !== 'committed' || committedSource)) {
+    const known = new Set(report.topSymbols.map((item) => item.nodeId));
+    const focus = lexical.files
+      .slice(0, 5)
+      .map((item) => item.path)
+      .filter(inScope);
+    if (focus.length) {
+      try {
+        const outline = asRecord(
+          await runtime.callTool('repomap', {
+            repo: repoPath,
+            focus,
+            focus_only: true,
+            format: 'outline',
+            token_budget: 4000,
+            ...(params.read_mode === 'committed' ? { read_mode: 'committed' } : {}),
+          }),
+        );
+        if (outline?.error) throw new Error(String(outline.error));
+        for (const value of Array.isArray(outline?.symbols) ? outline.symbols : []) {
+          const item = asRecord(value);
+          if (
+            !item ||
+            typeof item.uid !== 'string' ||
+            typeof item.filePath !== 'string' ||
+            !inScope(item.filePath) ||
+            known.has(item.uid)
+          )
+            continue;
+          known.add(item.uid);
+          const ranked = {
+            nodeId: item.uid,
+            name: String(item.name ?? ''),
+            filePath: item.filePath,
+            cluster: '',
+            coChangedFiles: [],
+          };
+          report.topSymbols.push(ranked);
+          try {
+            details.push({
+              detail: asRecord(
+                await runtime.callTool('context', {
+                  repo: repoPath,
+                  uid: item.uid,
+                  include_content: false,
+                  ...(params.read_mode === 'committed' ? { read_mode: 'committed' } : {}),
+                }),
+              ),
+            });
+          } catch (error) {
+            details.push({
+              warning: `Symbol context unavailable for ${ranked.name || ranked.nodeId}: ${errorText(error)}.`,
+            });
+          }
+        }
+        if (outline?.next_focus_offset !== undefined)
+          warnings.push('Scoped graph outline was limited; use read for more symbols.');
+      } catch (error) {
+        warnings.push(`Scoped graph outline unavailable: ${errorText(error)}.`);
+      }
+    }
+  }
+  const rankedSymbols = report.topSymbols;
+  const files: Array<Record<string, unknown>> = [];
+  const symbols: Array<Record<string, unknown>> = [];
+  const relationships: Array<Record<string, unknown>> = [];
+  const tests: Array<Record<string, unknown>> = [];
+  const excerpts: Array<Record<string, unknown>> = [];
+  const additionalExcerpts: Array<Record<string, unknown>> = [];
+  const localWindows = new Set<Record<string, unknown>>();
+  const guidedSources = guidedDiscovery(params) ? new Map<string, string[]>() : undefined;
+  let omittedUnsafePaths = 0;
+  const candidateFiles = new Set(
+    rankedSymbols.map((symbol) => normalizeSafePath(symbol.filePath)).filter(Boolean),
+  );
+  const sourceSnapshots = new Map<string, ReadSnapshot>();
   warnings.push(...lexical.warnings);
+  let implementation: Record<string, unknown> | undefined;
+  let alternative: Record<string, unknown> | undefined;
+  let dependencies: Record<string, unknown> | undefined;
+  let handler: Record<string, unknown> | undefined;
+  let invocation: Record<string, unknown> | undefined;
+  const snapshotFor = async (file: string) => {
+    const current = sourceSnapshots.get(file);
+    if (current) return current;
+    const source = committedSource
+      ? await createCommittedReadSnapshot(repo, repoPath, file, runtime, committedSource)
+      : await createWorkspaceReadSnapshot(repoPath, file);
+    source.activeReaders++;
+    touchReadSnapshot(source);
+    sourceSnapshots.set(file, source);
+    return source;
+  };
 
   try {
     for (const [rankIndex, ranked] of rankedSymbols.entries()) {
@@ -1706,7 +2118,7 @@ async function buildContext(
         ...symbolBase,
         ...(startLine ? { startLine } : {}),
         ...(endLine ? { endLine } : {}),
-        calls: summarizeCallEvidence(detail),
+        ...(scope ? {} : { calls: summarizeCallEvidence(detail) }),
       });
 
       if (detail) {
@@ -1720,7 +2132,7 @@ async function buildContext(
               const related = asRecord(item);
               if (!related) continue;
               const relatedPath = normalizeSafePath(related.filePath);
-              if (!relatedPath) continue;
+              if (!relatedPath || !inScope(relatedPath)) continue;
               const row = {
                 from: ranked.name || ranked.nodeId,
                 fromUid: ranked.nodeId,
@@ -1792,12 +2204,16 @@ async function buildContext(
             // declaration alone often misses the behavior the task describes.
             const bodyEnd = Math.min(source.totalLines, endLine || startLine, startLine + 199);
             if (
-              process.env.ONTOINDEX_NAVIGATION_V2 === '1' &&
+              (params.api_version !== 1 || process.env.ONTOINDEX_NAVIGATION_V2 === '1') &&
               bodyEnd > lastLine &&
               lexical.terms.length
             ) {
               const body = await readSnapshotLines(source, startLine, bodyEnd, 1);
-              const anchor = selectContextExcerptAnchor(body.lines, lexical.terms);
+              const anchor = selectContextExcerptAnchor(
+                body.lines,
+                lexical.terms,
+                params.api_version !== 1 || process.env.ONTOINDEX_NAVIGATION_V2 === '1',
+              );
               const anchorLine = Number(anchor?.line);
               if (Number.isSafeInteger(anchorLine) && anchorLine > lastLine) {
                 const start = Math.max(startLine, anchorLine - 1);
@@ -1933,9 +2349,21 @@ async function buildContext(
     // Include direct callers and callees, resolving each identity again before
     // reading its source. Relationship rows alone do not carry trusted ranges.
     const relatedSeen = new Set(rankedSymbols.map((item) => item.nodeId));
-    let relatedAttempts = 0;
+    const selected: Array<Record<string, unknown> & { uid: string; path: string }> = [];
     const calls = relationships.filter(
       (relation) => String(relation.type).toLowerCase() === 'calls',
+    );
+    const hierarchy = relationships.filter((relation) =>
+      /^(?:extends|implements|overrides|method_overrides|method_implements)$/i.test(
+        String(relation.type),
+      ),
+    );
+    const imports = relationships.filter(
+      (relation) =>
+        String(relation.type).toLowerCase() === 'imports' &&
+        relation.direction === 'outgoing' &&
+        typeof relation.uid === 'string' &&
+        !relation.uid.startsWith('File:'),
     );
     const direct =
       params.api_version === 1
@@ -1943,10 +2371,12 @@ async function buildContext(
         : [
             calls.find((relation) => relation.direction === 'incoming'),
             calls.find((relation) => relation.direction === 'outgoing'),
+            ...hierarchy,
+            ...imports,
             ...calls,
           ];
     for (const relation of direct) {
-      if (relatedAttempts >= 3) break;
+      if (selected.length >= 3) break;
       if (
         !relation ||
         (relation.direction !== 'incoming' && relation.direction !== 'outgoing') ||
@@ -1958,7 +2388,11 @@ async function buildContext(
         continue;
       relatedSeen.add(relation.uid);
       if (params.read_mode === 'committed' && !committedSource) continue;
-      relatedAttempts++;
+      selected.push({ ...relation, uid: relation.uid, path: relation.path });
+    }
+    // Resolve in parallel, then consume in rank order so that snapshots,
+    // warnings and pagination stay deterministic.
+    const resolvedCalls = await mapLimited(selected, 2, async (relation) => {
       try {
         const detail = asRecord(
           await runtime.callTool('context', {
@@ -1969,15 +2403,34 @@ async function buildContext(
             ...(params.read_mode === 'committed' ? { read_mode: 'committed' } : {}),
           }),
         );
+        return { detail };
+      } catch (error) {
+        return {
+          warning: `Related source excerpt unavailable for ${relation.path}: ${errorText(error)}.`,
+        };
+      }
+    });
+    for (const [index, relation] of selected.entries()) {
+      const { detail, warning } = resolvedCalls[index];
+      if (warning) {
+        warnings.push(warning);
+        continue;
+      }
+      try {
         const symbol = asRecord(detail?.symbol);
         if (
           detail?.status !== 'found' ||
           symbol?.uid !== relation.uid ||
           normalizeSafePath(symbol.filePath) !== relation.path
-        )
+        ) {
+          warnings.push(`Related symbol unavailable or identity mismatch for ${relation.path}.`);
           continue;
+        }
         const start = graphSourceLine(symbol.startLine, relation.path, symbol.type ?? symbol.kind);
-        if (!start) continue;
+        if (!start) {
+          warnings.push(`Related source location unavailable for ${relation.path}.`);
+          continue;
+        }
         const indexedEnd = graphSourceLine(
           symbol.endLine,
           relation.path,
@@ -1998,8 +2451,13 @@ async function buildContext(
           touchReadSnapshot(source);
           sourceSnapshots.set(relation.path, source);
         }
-        if (source.binary || start > source.totalLines) continue;
-        const end = Math.min(source.totalLines, Math.max(start, indexedEnd ?? start), start + 7);
+        if (source.binary || start > source.totalLines) {
+          warnings.push(
+            `Related source excerpt unavailable for ${relation.path}: ${source.binary ? 'source is binary' : 'indexed location is outside source'}.`,
+          );
+          continue;
+        }
+        const end = Math.min(source.totalLines, Math.max(start, indexedEnd ?? start), start + 15);
         const excerpt = await readSnapshotLines(source, start, end, 2);
         excerpts.push({
           path: relation.path,
@@ -2008,17 +2466,150 @@ async function buildContext(
           source: source.source,
           ...(source.indexedCommit ? { indexedCommit: source.indexedCommit } : {}),
           relatedUid: relation.uid,
-          ...(relation.direction === 'outgoing'
-            ? { calledByUid: relation.fromUid }
-            : { callsUid: relation.fromUid }),
-          reason: `Direct ${relation.direction} CALLS relationship for ${relation.from}.`,
+          ...(String(relation.type).toLowerCase() !== 'calls'
+            ? {}
+            : relation.direction === 'outgoing'
+              ? { calledByUid: relation.fromUid }
+              : { callsUid: relation.fromUid }),
+          reason: `Direct ${relation.direction} ${relation.type} relationship for ${relation.from}.`,
           content: excerpt.lines.map((line) => `${line.line}: ${line.text}`).join('\n'),
           ...(excerpt.truncated ? { truncated: true } : {}),
         });
+        if (
+          String(relation.type).toLowerCase() === 'calls' &&
+          relation.direction === 'incoming' &&
+          typeof relation.from === 'string'
+        ) {
+          const endBody = Math.min(source.totalLines, indexedEnd ?? start, start + 199);
+          const body = await readSnapshotLines(source, start, endBody, 1);
+          const name = relation.from.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const call = body.lines.find(
+            (line) =>
+              !line.part &&
+              !/^\s*(?:\/\/|\*|#)/.test(String(line.text)) &&
+              new RegExp(`\\b${name}\\s*\\(`).test(String(line.text)),
+          );
+          if (call) {
+            const first = Math.max(start, Number(call.line) - 1),
+              last = Math.min(endBody, Number(call.line) + 2);
+            const usage = await readSnapshotLines(source, first, last, 1);
+            excerpts.push({
+              path: relation.path,
+              startLine: first,
+              endLine: last,
+              source: source.source,
+              ...(source.indexedCommit ? { indexedCommit: source.indexedCommit } : {}),
+              reason: `Possible call site for ${relation.from} in a graph-linked caller; verify the binding.`,
+              content: usage.lines.map((line) => `${line.line}: ${line.text}`).join('\n'),
+              ...(usage.truncated ? { truncated: true } : {}),
+            });
+          }
+        }
       } catch (error) {
         warnings.push(
           `Related source excerpt unavailable for ${relation.path}: ${errorText(error)}.`,
         );
+      }
+    }
+    // Expand a small file-import neighborhood only for dependency/API tasks.
+    // The graph edge is advisory for workspace changes; the declaration is read
+    // from the same pinned snapshot as the rest of the response.
+    if (params.api_version !== 1 && (params.read_mode !== 'committed' || committedSource)) {
+      try {
+        const { loadImportEdges } = await import('./context-imports.js');
+        const candidates = [
+          ...new Set(
+            rankedSymbols
+              .map((item) => normalizeSafePath(item.filePath))
+              .filter((item): item is string => !!item),
+          ),
+        ].slice(0, 3);
+        const seeds: string[] = [];
+        let missingImportSource = false;
+        for (const candidate of candidates) {
+          try {
+            const source = await snapshotFor(candidate);
+            if (source.binary) continue;
+            const head = await readSnapshotLines(source, 1, Math.min(source.totalLines, 150), 1);
+            if (head.lines.some((line) => !line.part && dependencyLine.test(String(line.text))))
+              seeds.push(candidate);
+          } catch {
+            if (!warnings.some((warning) => warning.includes(candidate)))
+              missingImportSource = true;
+          }
+        }
+        if (missingImportSource) warnings.push('Some import sources are unavailable.');
+        const edges = seeds.length ? await loadImportEdges(repo.id, seeds) : [];
+        const workspaceDefinitions = edges.length
+          ? (await import('./workspace-symbols.js')).workspaceDefinitions
+          : undefined;
+        const moduleCounts = new Map<string, number>();
+        for (const edge of edges) {
+          const to = normalizeSafePath(edge.to);
+          if (!to) continue;
+          const key = `${edge.from}\0${path.basename(to).replace(/\.[^.]+$/, '')}`;
+          moduleCounts.set(key, (moduleCounts.get(key) ?? 0) + 1);
+        }
+        let expanded = 0;
+        for (const edge of edges.slice(0, 6)) {
+          if (expanded >= 3) break;
+          const from = normalizeSafePath(edge.from),
+            to = normalizeSafePath(edge.to);
+          if (!from || !to || !inScope(to) || !seeds.includes(from)) continue;
+          try {
+            const origin = await snapshotFor(from),
+              target = await snapshotFor(to);
+            if (origin.binary || target.binary || target.byteLength > 1_000_000) continue;
+            const head = await readSnapshotLines(origin, 1, Math.min(origin.totalLines, 150), 1);
+            const base = path.basename(to).replace(/\.[^.]+$/, '');
+            if (!base || moduleCounts.get(`${from}\0${base}`) !== 1) continue;
+            const escapedBase = base.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const moduleName = new RegExp(`(?:^|[/\\\\])${escapedBase}(?:\\.[\\w]+)?["'\x60]`);
+            const importText = head.lines
+              .filter(
+                (line) =>
+                  !line.part &&
+                  dependencyLine.test(String(line.text)) &&
+                  moduleName.test(String(line.text)),
+              )
+              .map((line) => String(line.text))
+              .join('\n');
+            if (!importText) continue;
+            if (!workspaceDefinitions) break;
+            const definitions = await workspaceDefinitions(to, target.contentPath);
+            for (const [name, definition] of definitions) {
+              if (
+                !definition ||
+                name.length < 2 ||
+                !new RegExp(`\\b${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b`).test(importText)
+              )
+                continue;
+              const end = Math.min(
+                target.totalLines,
+                definition.endLine,
+                definition.startLine + 15,
+              );
+              const excerpt = await readSnapshotLines(target, definition.startLine, end, 2);
+              excerpts.push({
+                path: to,
+                startLine: definition.startLine,
+                endLine: end,
+                source: target.source,
+                ...(target.indexedCommit ? { indexedCommit: target.indexedCommit } : {}),
+                reason: `Definition of ${name} in an indexed import of ${from}; verify the import binding.`,
+                content: excerpt.lines.map((line) => `${line.line}: ${line.text}`).join('\n'),
+                ...(excerpt.truncated ? { truncated: true } : {}),
+              });
+              expanded++;
+              break;
+            }
+          } catch (error) {
+            warnings.push(`Imported source unavailable for ${to}: ${errorText(error)}.`);
+          }
+        }
+        if (edges.length > 6) warnings.push('Import expansion was limited to six candidate files.');
+      } catch (error) {
+        warnings.push(`Import relationships unavailable: ${errorText(error)}.`);
       }
     }
     for (const match of lexical.tests) {
@@ -2067,6 +2658,59 @@ async function buildContext(
                 : {}),
             });
           }
+          const boundary = sample.lines.find(
+            (line) =>
+              !line.part &&
+              /\b(?:it|test|describe)\s*\(\s*['"`][^'"`]*(?:empty|invalid|missing|error|fail|boundary|limit|zero|timeout|пуст|ошиб|границ|некоррект|отсутств)/iu.test(
+                String(line.text),
+              ) &&
+              (!match || Math.abs(Number(line.line) - Number(match.line)) > 8),
+          );
+          if (boundary) {
+            const start = Number(boundary.line),
+              end = Math.min(source.totalLines, start + 7);
+            const window = await readSnapshotLines(source, start, end, 1);
+            excerpts.push({
+              path: testPath,
+              startLine: start,
+              endLine: end,
+              source: source.source,
+              ...(source.indexedCommit ? { indexedCommit: source.indexedCommit } : {}),
+              reason:
+                'Potential boundary scenario in a heuristic test candidate; verify relevance.',
+              content: window.lines.map((line) => `${line.line}: ${line.text}`).join('\n'),
+              ...(window.truncated ? { truncated: true } : {}),
+            });
+          }
+          const assertion =
+            match &&
+            sample.lines.find(
+              (line) =>
+                !line.part &&
+                Number(line.line) >= Number(match.line) &&
+                Number(line.line) <= Number(match.line) + 35 &&
+                /\b(?:expect|assert(?:Equal|Equals|True|False|Throws)?)\s*\(/i.test(
+                  String(line.text),
+                ),
+            );
+          if (assertion && Number(assertion.line) > Number(match!.line) + 5) {
+            const start = Math.max(1, Number(assertion.line) - 2);
+            const end = Math.min(source.totalLines, Number(assertion.line) + 2);
+            const window = await readSnapshotLines(source, start, end, 1);
+            excerpts.push({
+              path: testPath,
+              startLine: start,
+              endLine: end,
+              source: source.source,
+              ...(source.indexedCommit ? { indexedCommit: source.indexedCommit } : {}),
+              reason:
+                'Assertion near a query match in a heuristic test candidate; verify relevance.',
+              content: window.lines.map((line) => `${line.line}: ${line.text}`).join('\n'),
+              ...(window.truncated || window.lines.some((line) => line.part)
+                ? { truncated: true }
+                : {}),
+            });
+          }
         }
       } catch (error) {
         warnings.push(`Test source excerpt unavailable for ${testPath}: ${errorText(error)}.`);
@@ -2097,15 +2741,7 @@ async function buildContext(
       (params.read_mode !== 'committed' || committedSource)
     ) {
       try {
-        let source = sourceSnapshots.get(lead);
-        if (!source) {
-          source = committedSource
-            ? await createCommittedReadSnapshot(repo, repoPath, lead, runtime, committedSource)
-            : await createWorkspaceReadSnapshot(repoPath, lead);
-          source.activeReaders += 1;
-          touchReadSnapshot(source);
-          sourceSnapshots.set(lead, source);
-        }
+        const source = await snapshotFor(lead);
         if (!source.binary && source.totalLines) {
           const sampleStart = hint && hint <= source.totalLines ? Math.max(1, hint - 8) : 1;
           const sample = await readSnapshotLines(
@@ -2114,7 +2750,11 @@ async function buildContext(
             Math.min(source.totalLines, sampleStart + (sampleStart === 1 ? 199 : 16)),
             1,
           );
-          let best = selectContextExcerptAnchor(sample.lines, lexical.terms);
+          let best = selectContextExcerptAnchor(
+            sample.lines,
+            lexical.terms,
+            params.api_version !== 1 || process.env.ONTOINDEX_NAVIGATION_V2 === '1',
+          );
           if (!best && sampleStart > 1) {
             // A grep match can lie outside the visible prefix of a long line.
             const fallback = await readSnapshotLines(
@@ -2123,7 +2763,11 @@ async function buildContext(
               Math.min(source.totalLines, 200),
               1,
             );
-            best = selectContextExcerptAnchor(fallback.lines, lexical.terms);
+            best = selectContextExcerptAnchor(
+              fallback.lines,
+              lexical.terms,
+              params.api_version !== 1 || process.env.ONTOINDEX_NAVIGATION_V2 === '1',
+            );
           }
           if (best) {
             const start = Math.max(1, Number(best.line) - 1);
@@ -2145,6 +2789,223 @@ async function buildContext(
         warnings.push(`Source excerpt unavailable for ${lead}: ${errorText(error)}.`);
       }
     }
+
+    // Search only the leading files again, against their pinned snapshots.
+    // This catches relevant blocks outside the graph symbol's initial range.
+    if (
+      params.api_version !== 1 &&
+      lexical.terms.length >= (guidedSources ? 1 : 3) &&
+      (params.read_mode !== 'committed' || committedSource)
+    ) {
+      for (const row of leadingFiles.slice(0, 5)) {
+        const file = row.path;
+        if (typeof file !== 'string' || normalizeSafePath(file) !== file) continue;
+        try {
+          const source = await snapshotFor(file);
+          if (source.binary || source.byteLength > 512 * 1024) continue;
+          const text = await fs.readFile(source.contentPath, 'utf8');
+          countContext('readBytes', source.byteLength);
+          const lower = text.toLowerCase();
+          const match = lexical.files.find((candidate) => candidate.path === file) ?? {
+            path: file,
+            contentTerms: lexical.terms.filter((term) =>
+              lower.includes(term.toLowerCase().slice(0, 6)),
+            ),
+          };
+          const sampleLines = guidedSources && sourceLines(text).slice(0, 4096);
+          if (sampleLines) guidedSources.set(file, sampleLines);
+          const hint = implementationWindow([match], lexical.terms, params.query as string, () =>
+            (sampleLines ?? sourceLines(text).slice(0, 4096)).map((line, index) => ({
+              line: index + 1,
+              text: line,
+            })),
+          );
+          if (!hint) continue;
+          const refined = await structuralWindow(
+            file,
+            text,
+            params.query as string,
+            lexical.terms,
+            hint,
+          );
+          const sample = await readSnapshotLines(
+            source,
+            refined.start,
+            Math.min(refined.end, source.totalLines),
+            6,
+          );
+          const block = verifiedWindow(refined, sample.lines);
+          if (block) {
+            const candidate = {
+              path: file,
+              ...block,
+              source: source.source,
+              ...(source.indexedCommit ? { indexedCommit: source.indexedCommit } : {}),
+              reason: WINDOW_REASON,
+            };
+            excerpts.push(candidate);
+            localWindows.add(candidate);
+            if (refined.signature) {
+              const { start, end } = refined.signature;
+              const signature = await readSnapshotLines(source, start, end, 2);
+              if (
+                !signature.truncated &&
+                signature.lines.length === end - start + 1 &&
+                signature.lines.every((line) => !line.part)
+              ) {
+                excerpts.push({
+                  path: file,
+                  startLine: start,
+                  endLine: end,
+                  source: source.source,
+                  ...(source.indexedCommit ? { indexedCommit: source.indexedCommit } : {}),
+                  reason: 'Signature of the enclosing method.',
+                  content: signature.lines.map((line) => `${line.line}: ${line.text}`).join('\n'),
+                });
+              }
+            }
+          }
+        } catch (error) {
+          warnings.push(`Source excerpt unavailable for ${file}: ${errorText(error)}.`);
+        }
+      }
+    }
+
+    // Treat search locations as hints only. Verify against the same immutable
+    // source used by the rest of the package, including committed reads.
+    if (params.api_version !== 1 && (params.read_mode !== 'committed' || committedSource)) {
+      let hint = 'window' in lexical ? lexical.window : undefined;
+      const other = 'alternative' in lexical ? lexical.alternative : undefined;
+      if (other && normalizeSafePath(other.path) === other.path) {
+        try {
+          const source = await snapshotFor(other.path);
+          if (!source.binary && other.anchor <= source.totalLines) {
+            const sample = await readSnapshotLines(
+              source,
+              Math.max(1, other.anchor - 3),
+              Math.min(source.totalLines, other.anchor + 3),
+              3,
+            );
+            const block = verifiedWindow(other, sample.lines);
+            if (block)
+              alternative = {
+                path: other.path,
+                ...block,
+                source: source.source,
+                ...(source.indexedCommit ? { indexedCommit: source.indexedCommit } : {}),
+                reason: WINDOW_REASON,
+              };
+          }
+        } catch (error) {
+          warnings.push(`Source excerpt unavailable for ${other.path}: ${errorText(error)}.`);
+        }
+      }
+      const fallback = lexical.files[0];
+      const file =
+        hint?.path ??
+        (fallback?.exactIdentifiers?.length && !fallback.anchorLine ? fallback.path : undefined);
+      if (file && normalizeSafePath(file) === file) {
+        try {
+          const source = await snapshotFor(file);
+          if (!source.binary && !hint && source.byteLength <= 512 * 1024) {
+            // Binary diagnostics or excessive grep output can leave only a
+            // file-level match. Scan one bounded snapshot for an exact name.
+            const content = await fs.readFile(source.contentPath, 'utf8');
+            countContext('readBytes', source.byteLength);
+            hint = implementationWindow([fallback], lexical.terms, params.query as string, () =>
+              sourceLines(content).map((text, index) => ({ line: index + 1, text })),
+            );
+          }
+          if (!source.binary && hint && hint.anchor <= source.totalLines) {
+            const end = Math.min(hint.end, source.totalLines);
+            const sample = await readSnapshotLines(source, hint.start, end, 6);
+            const verified = verifiedWindow(hint, sample.lines);
+            if (verified)
+              implementation = {
+                path: file,
+                ...verified,
+                source: source.source,
+                ...(source.indexedCommit ? { indexedCommit: source.indexedCommit } : {}),
+                reason: WINDOW_REASON,
+              };
+            // A missing dependency may never match the query. Inspect just
+            // the first import group on a startup or loading failure.
+            if (verified && behaviorSignals(params.query as string).checkDependencies) {
+              const prefix = await readSnapshotLines(source, 1, Math.min(source.totalLines, 80), 2);
+              const first = prefix.lines.find(
+                (l) => !l.part && dependencyLine.test(String(l.text)),
+              );
+              if (first) {
+                const start = Number(first.line);
+                const group = prefix.lines.filter(
+                  (l) => Number(l.line) >= start && Number(l.line) < start + 8,
+                );
+                const stop = group.findIndex((l) => l.part || !dependencyLine.test(String(l.text)));
+                const lines = stop < 0 ? group : group.slice(0, stop);
+                const end = start + lines.length - 1;
+                if (lines.length && end < verified.startLine) {
+                  const block = verifiedWindow(
+                    { path: file, start, end, anchor: start, text: String(first.text) },
+                    lines,
+                  );
+                  if (block)
+                    dependencies = { ...implementation, ...block, reason: DEPENDENCY_REASON };
+                }
+              }
+            }
+            const candidate = 'handler' in lexical ? lexical.handler : undefined;
+            if (
+              verified &&
+              candidate &&
+              candidate.path === file &&
+              candidate.anchor <= source.totalLines
+            ) {
+              const lines = await readSnapshotLines(
+                source,
+                candidate.start,
+                Math.min(candidate.end, source.totalLines),
+                2,
+              );
+              const block = verifiedWindow(candidate, lines.lines);
+              if (block) handler = { ...implementation, ...block, reason: HANDLER };
+            }
+            const possible = 'invocation' in lexical ? lexical.invocation : undefined;
+            if (
+              verified &&
+              possible &&
+              declaredName(verified.content) === possible.name &&
+              normalizeSafePath(possible.window.path) === possible.window.path
+            ) {
+              const where = possible.window;
+              try {
+                const caller = await snapshotFor(where.path);
+                if (!caller.binary && where.anchor <= caller.totalLines) {
+                  const lines = await readSnapshotLines(
+                    caller,
+                    where.start,
+                    Math.min(where.end, caller.totalLines),
+                    2,
+                  );
+                  const block = verifiedWindow(where, lines.lines);
+                  if (block)
+                    invocation = {
+                      path: where.path,
+                      ...block,
+                      source: caller.source,
+                      ...(caller.indexedCommit ? { indexedCommit: caller.indexedCommit } : {}),
+                      reason: POSSIBLE_CALL,
+                    };
+                }
+              } catch (error) {
+                warnings.push(`Source excerpt unavailable for ${where.path}: ${errorText(error)}.`);
+              }
+            }
+          }
+        } catch (error) {
+          warnings.push(`Source excerpt unavailable for ${file}: ${errorText(error)}.`);
+        }
+      }
+    }
   } finally {
     await Promise.all(
       [...sourceSnapshots.values()].map(async (snapshot) => {
@@ -2160,12 +3021,15 @@ async function buildContext(
     );
   const retrievalWarnings = report.retrievalDiagnostics?.warnings ?? [];
   warnings.push(...retrievalWarnings);
-  const embeddingUnavailable = [
-    ...warnings,
-    report.retrievalDiagnostics?.vectorBackend?.fallbackReason ?? '',
-  ].some((warning) =>
-    /embedding|vector.*(missing|unavailable|not populated)|no seed vectors/i.test(warning),
-  );
+  const embeddingDiagnostic = report.retrievalDiagnostics?.embeddings;
+  const embeddingUnavailable = embeddingDiagnostic
+    ? embeddingDiagnostic.status === 'unavailable'
+    : [...warnings, report.retrievalDiagnostics?.vectorBackend?.fallbackReason ?? ''].some(
+        (warning) =>
+          /embedding.*(missing|unavailable|not populated)|vector.*(missing|unavailable|not populated)|no seed vectors/i.test(
+            warning,
+          ),
+      );
   const graphStatus = graphFailed
     ? 'unavailable'
     : report.topSymbols.length > 0 || report.topProcesses.length > 0
@@ -2184,7 +3048,11 @@ async function buildContext(
       'Graph retrieval returned no symbols or processes; no ranked graph evidence is included.',
     );
   }
-  if (!embeddingUnavailable && !report.retrievalDiagnostics?.vectorBackend) {
+  if (
+    !embeddingUnavailable &&
+    !embeddingDiagnostic &&
+    !report.retrievalDiagnostics?.vectorBackend
+  ) {
     warnings.push(
       'Embedding availability was not reported; graph and lexical retrieval do not require embeddings.',
     );
@@ -2200,6 +3068,7 @@ async function buildContext(
     rankedFiles,
     params.query as string,
     relationships,
+    params.api_version === 1 ? undefined : excerpts,
   );
   const orderedRelationships = markContextChains(
     dedupeRecords(relationships, (row) => `${row.fromUid}:${row.direction}:${row.type}:${row.uid}`),
@@ -2222,7 +3091,267 @@ async function buildContext(
     (a, b) => (fileRanks.get(a.path) ?? Infinity) - (fileRanks.get(b.path) ?? Infinity),
   );
   excerpts.push(...additionalExcerpts);
-  promoteContextExcerpt(excerpts, rankedFiles, params.query as string, lexical.terms);
+  const verified = new Map<Record<string, unknown>, number>();
+  if (params.api_version !== 1) {
+    for (const window of localWindows) verified.set(window, 3);
+    for (const block of [implementation, alternative]) {
+      if (!block || !fileRanks.has(block.path)) continue;
+      // Preserve a useful block already present at the same location.
+      const existing = excerpts.find(
+        (e) =>
+          e.path === block.path &&
+          !e.part &&
+          !e.truncated &&
+          (e.content === block.content ||
+            (Number(e.startLine) <= Number(block.startLine) &&
+              Number(e.endLine) >= Number(block.endLine))),
+      );
+      if (!existing) excerpts.push(block);
+      verified.set(existing ?? block, block === implementation ? 5 : 2);
+    }
+  }
+  let selectionAdvice: Record<string, unknown> | undefined;
+  const runner = promoteContextExcerpt(
+    excerpts,
+    rankedFiles,
+    params.query as string,
+    lexical.terms,
+    params.api_version === 1
+      ? undefined
+      : {
+          verified,
+          symbols,
+          edges: relationships,
+          bias: historyBias(history, sourceSnapshots, symbols, relationships),
+          ...(process.env.ONTOINDEX_BLOCK_RANKING === '1'
+            ? {
+                assess: (best: Record<string, unknown>, score: number, gap: number | undefined) => {
+                  if (
+                    (score < 5 || (gap !== undefined && gap <= 2)) &&
+                    typeof best.path === 'string'
+                  )
+                    selectionAdvice = {
+                      confidence: 'low',
+                      advice: 'Inspect the source before relying on this candidate.',
+                      nextAction: { action: 'read', path: best.path, start_line: best.startLine },
+                    };
+                },
+              }
+            : {}),
+        },
+  );
+  if (params.api_version !== 1 && excerpts.length) {
+    const namedFiles = new Set(
+      (
+        (params.query as string).match(
+          /[\p{L}\p{N}_.-]+(?:\/[\p{L}\p{N}_.-]+)+|[\p{L}\p{N}_-]+\.[\p{L}\p{N}_-]+/gu,
+        ) ?? []
+      ).map((name) => name.replace(/^\.\//, '').toLowerCase()),
+    );
+    const explicit = excerpts.findIndex((item) => {
+      const file = String(item.path ?? '').toLowerCase();
+      return (
+        !item.part &&
+        !item.truncated &&
+        (namedFiles.has(file) || namedFiles.has(file.split('/').pop() ?? ''))
+      );
+    });
+    if (explicit > 0) excerpts.unshift(excerpts.splice(explicit, 1)[0]);
+    const first = excerpts[0];
+    const index = rankedFiles.findIndex((f) => f.path === first.path);
+    if (index < 0 && typeof first.path === 'string') {
+      rankedFiles.splice(Math.min(2, rankedFiles.length), 0, {
+        path: first.path,
+        source: first.source,
+        reason: 'Contains selected source evidence.',
+      });
+    } else if (index >= 3) {
+      rankedFiles.splice(2, 0, ...rankedFiles.splice(index, 1));
+    }
+    rankedFiles.forEach((f, i) => {
+      f.rank = i + 1;
+    });
+    if (
+      handler &&
+      first.path === handler.path &&
+      typeof first.content === 'string' &&
+      'window' in lexical &&
+      lexical.window &&
+      first.content.split('\n').includes(lexical.window.anchor + ': ' + lexical.window.text)
+    ) {
+      excerpts.splice(1, 0, handler);
+    } else {
+      const index = selectCaller(excerpts, symbols, relationships, lexical.terms);
+      const rankedFileExcerpt =
+        first.path === rankedFiles[0]?.path
+          ? -1
+          : excerpts.findIndex(
+              (item, position) =>
+                position > 0 &&
+                item.path === rankedFiles[0]?.path &&
+                !item.part &&
+                !item.truncated &&
+                typeof item.content === 'string' &&
+                item.content.trim().length > 0,
+            );
+      if (
+        invocation &&
+        (index < 0 || excerpts[index].path === first.path) &&
+        'invocation' in lexical &&
+        lexical.invocation &&
+        first.path === implementation?.path &&
+        !first.part &&
+        !first.truncated &&
+        typeof first.content === 'string' &&
+        declaredName(first.content) === lexical.invocation.name
+      ) {
+        excerpts.splice(1, 0, invocation);
+      } else if (index > 0) {
+        const caller = takeCaller(excerpts, index);
+        excerpts.splice(1, 0, caller);
+      } else if (
+        dependencies?.path === first.path &&
+        dependencies &&
+        Number(dependencies.endLine) < Number(first.startLine)
+      ) {
+        excerpts.splice(1, 0, dependencies);
+      } else if (rankedFileExcerpt > 0) {
+        const [selected] = excerpts.splice(rankedFileExcerpt, 1);
+        excerpts.splice(1, 0, {
+          ...selected,
+          ...(selected.reason ? { originalReason: selected.reason } : {}),
+          reason: RANKED_FILE_REASON,
+        });
+      } else if (
+        runner &&
+        typeof runner.content === 'string' &&
+        Buffer.byteLength(runner.content) <= 760
+      ) {
+        excerpts.splice(excerpts.indexOf(runner), 1);
+        excerpts.splice(1, 0, {
+          ...runner,
+          reason: ALTERNATIVE_REASON,
+          ...(process.env.ONTOINDEX_BLOCK_RANKING === '1'
+            ? { nextAction: { action: 'read', path: runner.path, start_line: runner.startLine } }
+            : {}),
+        });
+      }
+    }
+    const second = excerpts[1];
+    const hint = 'window' in lexical ? lexical.window : undefined;
+    const coversSymbol = (excerpt: Record<string, unknown>, symbol: Record<string, unknown>) =>
+      excerpt.path === symbol.path &&
+      Number(symbol.startLine) <= Number(excerpt.endLine) &&
+      Number(symbol.endLine) >= Number(excerpt.startLine);
+    const connectedPair =
+      second &&
+      relationships.some((edge) => {
+        if (String(edge.type).toLowerCase() !== 'calls') return false;
+        const from = symbols.find((symbol) => symbol.uid === edge.fromUid);
+        const to = symbols.find((symbol) => symbol.uid === edge.uid);
+        return (
+          from &&
+          to &&
+          ((coversSymbol(first, from) && coversSymbol(second, to)) ||
+            (coversSymbol(first, to) && coversSymbol(second, from)))
+        );
+      });
+    const protectedPair =
+      namedFiles.size > 0 ||
+      Boolean(
+        second &&
+        (connectedPair ||
+          (pairedReason(second.reason) && second.reason !== RANKED_FILE_REASON) ||
+          second.calledByUid ||
+          second.callsUid ||
+          second.relatedUid ||
+          first.calledByUid ||
+          first.callsUid ||
+          first.relatedUid),
+      );
+    const selectedLexical = selectLexicalCompanion(excerpts, implementation, hint, protectedPair);
+    const identifiers = ((params.query as string).match(/\b[A-Za-z_$][\w$]*\b/g) ?? []).filter(
+      (name) => /[a-z\d][A-Z]|_/.test(name),
+    );
+    const requestedFirst = identifiers.some(
+      (name) =>
+        String(first.content ?? '').includes(name) && !String(second?.content ?? '').includes(name),
+    );
+    if (!selectedLexical)
+      preferRuleDefinition(excerpts, lexical.terms, protectedPair || requestedFirst);
+    const changedLead = excerpts[0] !== first;
+    // Keep graph endpoints and adjacent call-site evidence intact. Choose a
+    // stronger range only after file ranking and companion selection.
+    const previous = excerpts[0];
+    if (
+      guidedSources &&
+      typeof previous.path === 'string' &&
+      !previous.part &&
+      !previous.truncated &&
+      !previous.calledByUid &&
+      !previous.callsUid &&
+      !previous.relatedUid &&
+      !connectedPair &&
+      !second?.calledByUid &&
+      !second?.callsUid &&
+      !second?.relatedUid &&
+      !isCompanion(excerpts[1]?.reason)
+    ) {
+      const sample = guidedSources.get(previous.path);
+      const block =
+        sample &&
+        Number(previous.endLine) <= sample.length &&
+        guidedWindow(
+          previous.path,
+          sample,
+          params.query as string,
+          lexical.terms,
+          symbols,
+          String(previous.content ?? ''),
+        );
+      if (block && block.content !== previous.content) {
+        const [displaced] = excerpts.splice(0, 1, {
+          path: previous.path,
+          source: previous.source,
+          ...(previous.indexedCommit ? { indexedCommit: previous.indexedCommit } : {}),
+          reason: WINDOW_REASON,
+          ...block,
+        });
+        excerpts.splice(pairedReason(excerpts[1]?.reason) ? 2 : 1, 0, displaced);
+      }
+    }
+    excerpts.splice(0, excerpts.length, ...dedupeContextExcerpts(excerpts));
+    const lead = excerpts[0];
+    if (changedLead && lead && typeof lead.path === 'string') {
+      const position = rankedFiles.findIndex((file) => file.path === lead.path);
+      if (position < 0)
+        rankedFiles.splice(Math.min(2, rankedFiles.length), 0, {
+          path: lead.path,
+          source: lead.source,
+          reason: 'Contains selected source evidence.',
+        });
+      else if (position >= 3) rankedFiles.splice(2, 0, ...rankedFiles.splice(position, 1));
+      rankedFiles.forEach((file, i) => {
+        file.rank = i + 1;
+      });
+    }
+    const companion = excerpts[1];
+    if (companion && pairedReason(companion.reason) && typeof companion.path === 'string') {
+      const position = rankedFiles.findIndex((file) => file.path === companion.path);
+      if (position < 0) {
+        rankedFiles.splice(Math.min(4, rankedFiles.length), 0, {
+          path: companion.path,
+          source: companion.source,
+          reason: 'Contains selected source evidence.',
+        });
+      } else if (position >= 5) {
+        rankedFiles.splice(4, 0, ...rankedFiles.splice(position, 1));
+      }
+      rankedFiles.forEach((file, i) => {
+        file.rank = i + 1;
+      });
+    }
+  }
   return {
     version: 1,
     action: 'context',
@@ -2245,9 +3374,33 @@ async function buildContext(
     },
     capabilities: {
       graph: graphStatus,
-      embeddings: embeddingUnavailable ? 'unavailable' : 'unknown',
+      embeddings: embeddingUnavailable ? 'unavailable' : (embeddingDiagnostic?.status ?? 'unknown'),
       embeddingsRequired: false,
+      ...(embeddingDiagnostic?.reason ? { embeddingsReason: embeddingDiagnostic.reason } : {}),
+      ...(report.retrievalDiagnostics?.lanes
+        ? {
+            retrievalSources: report.retrievalDiagnostics.lanes
+              .filter((lane) => lane.executed)
+              .map((lane) => lane.name),
+          }
+        : {}),
+      ...(params.api_version !== 1 && report.retrievalDiagnostics?.graph
+        ? {
+            retrievalGraph: {
+              status: report.retrievalDiagnostics.graph.status,
+              mergeRankingChanged: report.retrievalDiagnostics.graph.impacted,
+              nonzeroContributionCount: report.retrievalDiagnostics.graph.nonzeroContributionCount,
+            },
+          }
+        : {}),
     },
+    ...(!scope && params.api_version !== 1 && report.retrievalDiagnostics
+      ? params.force_read
+        ? { retrievalDiagnostics: report.retrievalDiagnostics }
+        : report.retrievalDiagnostics.lanes || report.retrievalDiagnostics.embeddings
+          ? { diagnosticsHint: 'Use force_read: true for retrieval diagnostics.' }
+          : {}
+      : {}),
     topProcesses: report.topProcesses.map((process, index) => ({
       name: process.name,
       rank: index + 1,
@@ -2263,6 +3416,7 @@ async function buildContext(
       rankedFiles[0]?.path,
     ),
     excerpts,
+    ...(selectionAdvice ? { selectionAdvice } : {}),
     warnings: uniqueStrings(warnings),
     truncation: {
       files: Math.max(0, candidateFiles.size - files.length),
@@ -3967,6 +5121,7 @@ async function buildBatchRead(
     format: state.format ?? 'symbol',
     results: [],
     warnings: state.warnings ?? [],
+    ...(state.partial ? { partial: true } : {}),
     truncation: {},
   };
   const results = result.results as Array<Record<string, unknown>>;
@@ -4106,8 +5261,14 @@ async function buildBatchRead(
         }
       } catch (error) {
         if (results.length && /budget_bytes|cannot fit/.test(errorText(error))) break batch;
-        if (provisional) await Promise.all([...provisional].map(removeReadSnapshot));
-        throw error;
+        if ((error as NodeJS.ErrnoException)?.code !== 'CONTEXT_FILE_NOT_FOUND') {
+          if (provisional) await Promise.all([...provisional].map(removeReadSnapshot));
+          throw error;
+        }
+        page = {
+          path: state.targets[index].path,
+          error: { code: 'FILE_NOT_FOUND', field: 'path' },
+        };
       }
       const next =
         typeof page.continuationCursor === 'string' ? page.continuationCursor : undefined;
@@ -4120,6 +5281,7 @@ async function buildBatchRead(
       delete entry.budget;
       const candidate = structuredClone(result);
       (candidate.results as Array<Record<string, unknown>>).push(entry);
+      if (entry.error) candidate.partial = true;
       if (next || index + 1 < state.targets.length)
         candidate.continuationCursor = 'ctx-batch-v1-00000000-0000-0000-0000-000000000000';
       try {
@@ -4137,6 +5299,7 @@ async function buildBatchRead(
         continue;
       }
       results.push(entry);
+      if (entry.error) result.partial = true;
       if (next) {
         childCursor = next;
         break batch;
@@ -4147,7 +5310,12 @@ async function buildBatchRead(
     }
   }
   if (index < state.targets.length)
-    result.continuationCursor = saveBatchRead({ ...state, index, childCursor });
+    result.continuationCursor = saveBatchRead({
+      ...state,
+      index,
+      childCursor,
+      partial: result.partial === true,
+    });
   return fitPackageBudget(result, budget, requestedBytes, requestedTokens);
 }
 
@@ -4356,18 +5524,22 @@ async function buildSymbolRead(
           ) ??
           {});
     } catch (error) {
+      throw error;
+    }
+    if (detail.error === `Symbol '${params.symbol ?? params.symbol_uid}' not found`) {
       return fitPackageBudget(
         {
           ...common,
-          status: 'unavailable',
+          status: 'not_found',
           lines: [],
-          warnings: [`Symbol location unavailable: ${errorText(error)}.`],
+          error: { code: 'SYMBOL_NOT_FOUND', field: params.symbol_uid ? 'symbol_uid' : 'symbol' },
         },
         budget,
         requestedBytes,
         requestedTokens,
       );
     }
+    if (typeof detail.error === 'string') throw new Error(detail.error);
     const symbol = asRecord(detail.symbol);
     if (params.symbol_uid && detail.status === 'found' && symbol?.uid !== params.symbol_uid) {
       return fitPackageBudget(
@@ -4796,12 +5968,29 @@ async function createWorkspaceReadSnapshot(
 ): Promise<ReadSnapshot> {
   const relativePath = normalizeSafePath(rawPath);
   if (!relativePath) throw new Error(`Unsafe or sensitive repository path: ${rawPath}`);
-  const absolutePath = await resolveContainedRepoPath(repoPath, relativePath);
-  if (!absolutePath)
-    throw new Error(`Path is outside the repository or does not exist: ${relativePath}`);
+  let absolutePath: string;
+  try {
+    absolutePath = await resolveContainedRealPath(repoPath, relativePath);
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith('Path escapes repository:')) {
+      throw Object.assign(
+        new Error(`Path is outside the repository or does not exist: ${relativePath}`),
+        { code: 'CONTEXT_ACCESS_DENIED' },
+      );
+    }
+    throw error;
+  }
 
   const noFollow = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
-  const inputHandle = await fs.open(absolutePath, fsConstants.O_RDONLY | noFollow);
+  let inputHandle: FileHandle;
+  try {
+    inputHandle = await fs.open(absolutePath, fsConstants.O_RDONLY | noFollow);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      throw Object.assign(error as Error, { code: 'CONTEXT_FILE_NOT_FOUND' });
+    }
+    throw error;
+  }
   let inputStream: ReturnType<FileHandle['createReadStream']> | undefined;
   try {
     const before = await inputHandle.stat({ bigint: true });
@@ -4926,6 +6115,18 @@ async function createCommittedReadSnapshot(
   const gitRoot = (await git(repoPath, ['rev-parse', '--show-toplevel'])).trim();
   if (path.resolve(gitRoot) !== path.resolve(repoPath))
     throw new Error('Committed source reads require the exact repository worktree root.');
+  const treeEntry = await git(repoPath, [
+    'ls-tree',
+    '-z',
+    source.commit,
+    '--',
+    `:(literal)${relativePath}`,
+  ]);
+  if (!treeEntry) {
+    throw Object.assign(new Error(`File not found: ${relativePath}`), {
+      code: 'CONTEXT_FILE_NOT_FOUND',
+    });
+  }
   const objectName = `${source.commit}:${relativePath}`;
   const sizeText = (await git(repoPath, ['cat-file', '-s', objectName])).trim();
   const size = Number(sizeText);
@@ -5560,6 +6761,21 @@ function decodePackageCursor(cursor: string): PackageCursorState {
     offsets[keys[index]] = offset;
   }
   return { spoolId: parsed[0], offsets };
+}
+
+/** Check a saved discovery cursor without extending its lifetime. */
+export function isContextPackageCursorAvailable(repoPath: string, cursor: string): boolean {
+  try {
+    const spool = packageSpools.get(decodePackageCursor(cursor).spoolId);
+    return Boolean(
+      spool &&
+      spool.repoPath === repoPath &&
+      spool.action === 'context' &&
+      (spool.activeReaders > 0 || spool.lastAccessAt >= Date.now() - SNAPSHOT_TTL_MS),
+    );
+  } catch {
+    return false;
+  }
 }
 
 function encodeReadPageCursor(state: ReadPageCursorState): string {
@@ -6676,6 +7892,7 @@ function fitPackageBudget(
   requestedBytes = budget,
   requestedTokens = Math.ceil(budget / 4),
   preferredFiles = 1,
+  alignContextFiles = false,
 ): Record<string, unknown> {
   const truncation = asRecord(result.truncation) ?? {};
   if (result.action === 'read') {
@@ -6719,16 +7936,85 @@ function fitPackageBudget(
     'topProcesses',
   ] as const;
   let serializedBytes = Buffer.byteLength(JSON.stringify(result), 'utf8');
+  const adaptiveSizes =
+    result.action === 'context' && process.env.ONTOINDEX_ADAPTIVE_BUDGET === '1'
+      ? new Map<unknown[], number>()
+      : undefined;
+  if (adaptiveSizes) {
+    for (const key of arrays) {
+      const value = result[key];
+      if (Array.isArray(value))
+        adaptiveSizes.set(value, Buffer.byteLength(JSON.stringify(value), 'utf8'));
+    }
+  }
   const pop = (value: unknown[]): Record<string, unknown> | undefined => {
     const item = value[value.length - 1];
     const itemBytes = Buffer.byteLength(JSON.stringify(item), 'utf8');
     value.pop();
     serializedBytes -= itemBytes + (value.length > 0 ? 1 : 0);
+    const size = adaptiveSizes?.get(value);
+    if (size !== undefined) adaptiveSizes!.set(value, size - itemBytes - (value.length ? 1 : 0));
     return asRecord(item);
   };
+  // Keep the original leader beside a complementary implementation when
+  // both fit. Sacrifice the extra window before any other category leader.
+  const paired =
+    result.action === 'context' &&
+    Array.isArray(result.excerpts) &&
+    (asRecord(result.excerpts[0])?.reason === WINDOW_REASON ||
+      pairedReason(asRecord(result.excerpts[1])?.reason));
   const removeArrayItem = (preserveContextLeaders = false): boolean => {
+    const files = Array.isArray(result.files) ? result.files : [];
+    const source = Array.isArray(result.excerpts) ? result.excerpts : [];
+    const paths =
+      alignContextFiles && source.length
+        ? [
+            asRecord(source[0])?.path,
+            ...(pairedReason(asRecord(source[1])?.reason) ? [asRecord(source[1])?.path] : []),
+          ]
+        : [];
+    const requiredFiles = Math.max(
+      preferredFiles,
+      ...paths.map((path) => {
+        const index = files.findIndex((file) => asRecord(file)?.path === path);
+        return index < 0 ? 0 : index + 1;
+      }),
+    );
     if (preserveContextLeaders && result.action === 'context') {
-      const key = contextTrimCategory(result, preferredFiles);
+      const key =
+        process.env.ONTOINDEX_ADAPTIVE_BUDGET === '1'
+          ? [
+              { keys: ['excerpts'], weight: 0.45 },
+              { keys: ['symbols', 'relationships'], weight: 0.2 },
+              { keys: ['files'], weight: 0.15 },
+              { keys: ['tests'], weight: 0.1 },
+              { keys: ['topProcesses'], weight: 0.1 },
+            ]
+              .map((group) => {
+                const candidates = group.keys.filter((name) => {
+                  const rows = result[name];
+                  const minimum =
+                    name === 'files'
+                      ? requiredFiles
+                      : name === 'excerpts'
+                        ? paired
+                          ? 2
+                          : 1
+                        : name === 'topProcesses'
+                          ? 0
+                          : 1;
+                  return Array.isArray(rows) && rows.length > minimum;
+                });
+                const size = (name: string) => adaptiveSizes?.get(result[name] as unknown[]) ?? 0;
+                candidates.sort((a, b) => size(b) - size(a));
+                return {
+                  key: candidates[0],
+                  ratio: group.keys.reduce((sum, name) => sum + size(name), 0) / group.weight,
+                };
+              })
+              .filter((group) => group.key)
+              .sort((a, b) => b.ratio - a.ratio)[0]?.key
+          : contextTrimCategory(result, requiredFiles, paired ? 2 : 1);
       if (key) {
         pop(result[key] as unknown[]);
         truncation[key] =
@@ -6763,6 +8049,8 @@ function fitPackageBudget(
         continue;
       const value = result[key];
       if (!Array.isArray(value) || value.length === 0) continue;
+      if (alignContextFiles && key === 'files' && source.length && value.length <= requiredFiles)
+        continue;
       if (
         !preserveContextLeaders &&
         result.action === 'context' &&
@@ -6776,7 +8064,7 @@ function fitPackageBudget(
         preserveContextLeaders &&
         result.action === 'context' &&
         ['files', 'symbols', 'relationships', 'tests', 'excerpts'].includes(key) &&
-        value.length <= (key === 'files' ? preferredFiles : 1)
+        value.length <= (key === 'files' ? requiredFiles : 1)
       )
         continue;
       const popped = pop(value);

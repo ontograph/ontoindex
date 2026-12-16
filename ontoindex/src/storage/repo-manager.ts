@@ -99,6 +99,8 @@ export interface RepoMeta {
   /** Hugging Face revision used for local embeddings; absent on legacy indexes. */
   embedding_revision?: string;
   embeddingVectorIndexDigest?: string;
+  /** Present only when every expected embedding chunk was checked at publication. */
+  embeddingCompletenessVersion?: 1;
   stats?: {
     files?: number;
     nodes?: number;

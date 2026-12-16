@@ -93,6 +93,8 @@ export interface EnsureFreshReport {
     count: number;
     required: boolean;
     status: EmbeddingDriftStatus;
+    /** Legacy metadata cannot prove that all expected chunks were published. */
+    completeness?: 'verified' | 'legacy-unverified' | 'invalid' | 'unknown';
     reason?: string;
     repairCommand?: string;
     prerequisites?: {
@@ -302,6 +304,7 @@ function emptyReport(
       count: 0,
       required: false,
       status: 'metadata-unavailable',
+      completeness: 'unknown',
       reason: 'repo metadata is unavailable',
       repairCommand: 'ontoindex analyze',
     },
@@ -390,16 +393,38 @@ function resolveEmbeddingsStatus(input: {
   currentEmbeddingModelHash: string | undefined;
   isStale: boolean;
   withEmbeddings: boolean | undefined;
+  explicitlyRequested: boolean;
 }): EnsureFreshReport['embeddingsStatus'] {
-  const count = input.repoMeta?.stats?.embeddings ?? 0;
-  const metadataHash = input.repoMeta?.model_hash?.trim() || undefined;
+  const rawCount = input.repoMeta?.stats?.embeddings;
+  const countValid = Number.isSafeInteger(rawCount) && (rawCount as number) >= 0;
+  const count = countValid ? (rawCount as number) : 0;
+  const metadataHash =
+    typeof input.repoMeta?.model_hash === 'string'
+      ? input.repoMeta.model_hash.trim() || undefined
+      : undefined;
   const currentHash = input.currentEmbeddingModelHash?.trim() || undefined;
   const requested = input.withEmbeddings === true;
   const requestedRepairCommand = `ontoindex analyze${input.isStale ? '' : ' --force'} --embeddings`;
+  const version = input.repoMeta?.embeddingCompletenessVersion;
+  const digest = input.repoMeta?.embeddingVectorIndexDigest;
+  const completeness: NonNullable<EnsureFreshReport['embeddingsStatus']['completeness']> =
+    !input.repoMeta
+      ? 'unknown'
+      : version === undefined
+        ? 'legacy-unverified'
+        : version === 1 &&
+            countValid &&
+            count > 0 &&
+            metadataHash &&
+            typeof digest === 'string' &&
+            /^sha256:[a-f0-9]{64}$/.test(digest)
+          ? 'verified'
+          : 'invalid';
 
   if (!input.repoMeta) {
     return {
       count,
+      completeness,
       required: requested,
       status: 'metadata-unavailable',
       reason: 'repo meta.json is unavailable',
@@ -408,9 +433,21 @@ function resolveEmbeddingsStatus(input: {
     };
   }
 
+  if (rawCount !== undefined && !countValid) {
+    return {
+      count,
+      completeness: 'invalid',
+      required: input.explicitlyRequested,
+      status: 'metadata-unavailable',
+      reason: 'embedding count in repo metadata is invalid',
+      repairCommand: requestedRepairCommand,
+    };
+  }
+
   if (count === 0) {
     return {
       count,
+      completeness,
       required: requested,
       status: 'missing',
       reason: 'embeddings are not populated in repo metadata',
@@ -420,10 +457,24 @@ function resolveEmbeddingsStatus(input: {
     };
   }
 
+  if (completeness === 'invalid') {
+    return {
+      count,
+      completeness,
+      required: input.explicitlyRequested,
+      status: 'metadata-unavailable',
+      reason: 'embedding completeness metadata is invalid or incomplete',
+      repairCommand: requestedRepairCommand,
+      ...(currentHash ? { expectedModelHash: currentHash } : {}),
+      ...(metadataHash ? { actualModelHash: metadataHash } : {}),
+    };
+  }
+
   if (!metadataHash || !currentHash) {
-    if (metadataHash && !currentHash) {
+    if (metadataHash && !currentHash && !input.explicitlyRequested) {
       return {
         count,
+        completeness,
         required: false,
         status: 'ok',
         reason: 'runtime embedding model hash is not set; drift check skipped',
@@ -432,6 +483,7 @@ function resolveEmbeddingsStatus(input: {
     }
     return {
       count,
+      completeness,
       required: requested,
       status: 'metadata-unavailable',
       reason: !metadataHash
@@ -446,6 +498,7 @@ function resolveEmbeddingsStatus(input: {
   if (metadataHash !== currentHash) {
     return {
       count,
+      completeness,
       required: requested,
       status: 'drifted',
       reason: `embedding model hash mismatch: meta.json has "${metadataHash}" but the current environment has "${currentHash}"`,
@@ -457,6 +510,7 @@ function resolveEmbeddingsStatus(input: {
 
   return {
     count,
+    completeness,
     required: false,
     status: 'ok',
     expectedModelHash: currentHash,
@@ -586,7 +640,8 @@ export async function gnEnsureFresh(
     status:
       report.analysisSubmission.status === 'failed'
         ? 'error'
-        : report.analysisSubmission.status === 'blocked'
+        : report.analysisSubmission.status === 'blocked' ||
+            (report.embeddingsStatus.required && report.embeddingsStatus.status !== 'ok')
           ? 'degraded'
           : report.analysisJob
             ? report.analysisJob.status
@@ -898,62 +953,68 @@ async function buildEnsureFreshReport(
   // ---- 5. Embeddings status -----------------------------------------------
   const indexedEmbeddingCount = repoMeta?.stats?.embeddings ?? 0;
   const indexedEmbeddingCountKnown = typeof repoMeta?.stats?.embeddings === 'number';
-  const hasEmbeddingIdentity = Boolean(repoMeta?.model_hash?.trim() || repoMeta?.embedding_revision);
+  const hasEmbeddingIdentity = Boolean(
+    (typeof repoMeta?.model_hash === 'string' && repoMeta.model_hash.trim()) ||
+    repoMeta?.embedding_revision,
+  );
   const indexedEmbeddingsKnown =
     indexedEmbeddingCount > 0 || (!indexedEmbeddingCountKnown && hasEmbeddingIdentity);
   const withManagedEmbeddings =
     params.withEmbeddings === true ||
     (params.withEmbeddings === undefined && indexedEmbeddingsKnown);
   const configuredEmbeddingHash = process.env.ONTOINDEX_EMBEDDING_MODEL_HASH?.trim() || undefined;
-  const indexedEmbeddingHash = repoMeta?.model_hash?.trim() || undefined;
+  const indexedEmbeddingHash =
+    typeof repoMeta?.model_hash === 'string' ? repoMeta.model_hash.trim() || undefined : undefined;
   const configuredRevision = getConfiguredEmbeddingRevision();
+  const pinnedModelHash = configuredRevision
+    ? `${getConfiguredEmbeddingModelId()}@${configuredRevision}`
+    : undefined;
+  const runtimeModelHash = configuredEmbeddingHash ?? pinnedModelHash;
   const verifiedIndexedEmbeddingHash =
     configuredEmbeddingHash ??
-    (configuredRevision &&
-    indexedEmbeddingHash === `${getConfiguredEmbeddingModelId()}@${configuredRevision}`
+    (pinnedModelHash && indexedEmbeddingHash === pinnedModelHash
       ? indexedEmbeddingHash
       : undefined);
   const indexedSourceManifest = repoMeta?.sourceManifest;
   const analysisScope = params.scope ?? {
     includePaths: indexedSourceManifest?.includePaths ?? repoMeta?.includePaths ?? [],
-    pipelineProfile: (
+    pipelineProfile:
       indexedSourceManifest?.pipelineProfile === 'symbols' ||
       indexedSourceManifest?.pipelineProfile === 'huge-repo-symbols' ||
       repoMeta?.pipelineProfile === 'symbols' ||
       repoMeta?.pipelineProfile === 'huge-repo-symbols' ||
       repoMeta?.indexMode === 'symbols-only'
         ? ('symbols' as const)
-        : ('full' as const)
-    ),
+        : ('full' as const),
   };
   const indexedManifestMatchesRequestedScope = Boolean(
     indexedSourceManifest &&
-      Array.isArray(indexedSourceManifest.includePaths) &&
-      (indexedSourceManifest.pipelineProfile === analysisScope.pipelineProfile ||
-        (analysisScope.pipelineProfile === 'symbols' &&
-          indexedSourceManifest.pipelineProfile === 'huge-repo-symbols')) &&
-      indexedSourceManifest.includePaths.length === analysisScope.includePaths.length &&
-      indexedSourceManifest.includePaths.every(
-        (includePath, index) => includePath === analysisScope.includePaths[index],
-      ),
+    Array.isArray(indexedSourceManifest.includePaths) &&
+    (indexedSourceManifest.pipelineProfile === analysisScope.pipelineProfile ||
+      (analysisScope.pipelineProfile === 'symbols' &&
+        indexedSourceManifest.pipelineProfile === 'huge-repo-symbols')) &&
+    indexedSourceManifest.includePaths.length === analysisScope.includePaths.length &&
+    indexedSourceManifest.includePaths.every(
+      (includePath, index) => includePath === analysisScope.includePaths[index],
+    ),
   );
   const preflightConfirmsIndexedManifest =
     params.autoAnalyze !== true ||
     Boolean(
       preflightTargetContext?.status === 'ok' &&
-        preflightTargetContext.graphAuthority?.state === 'authoritative' &&
-        preflightTargetContext.graphAuthority.coverage === 'complete' &&
-        preflightTargetContext.graphAuthority.generationId === repoMeta?.generationId &&
-        indexedSourceManifest &&
-        preflightTargetContext.graphAuthority.manifestDigest?.toLowerCase() ===
-          sourceManifestDigest(indexedSourceManifest).toLowerCase(),
+      preflightTargetContext.graphAuthority?.state === 'authoritative' &&
+      preflightTargetContext.graphAuthority.coverage === 'complete' &&
+      preflightTargetContext.graphAuthority.generationId === repoMeta?.generationId &&
+      indexedSourceManifest &&
+      preflightTargetContext.graphAuthority.manifestDigest?.toLowerCase() ===
+        sourceManifestDigest(indexedSourceManifest).toLowerCase(),
     );
   const indexedSourceManifestMatchesCurrentWorktree = Boolean(
     !sourceManifestStale &&
-      indexedSourceManifest?.coverage === 'complete' &&
-      indexedManifestMatchesRequestedScope &&
-      runtimeHealth.freshnessState === 'clean' &&
-      preflightConfirmsIndexedManifest,
+    indexedSourceManifest?.coverage === 'complete' &&
+    indexedManifestMatchesRequestedScope &&
+    runtimeHealth.freshnessState === 'clean' &&
+    preflightConfirmsIndexedManifest,
   );
   if (dirtyFileCount > 0) {
     if (indexedSourceManifestMatchesCurrentWorktree) {
@@ -965,8 +1026,7 @@ async function buildEnsureFreshReport(
       const untrackedCount = dirtyWorktree.untrackedCount;
       const trackedLabel =
         `${trackedChangedCount} tracked change` + (trackedChangedCount === 1 ? '' : 's');
-      const untrackedLabel =
-        `${untrackedCount} untracked file` + (untrackedCount === 1 ? '' : 's');
+      const untrackedLabel = `${untrackedCount} untracked file` + (untrackedCount === 1 ? '' : 's');
       warnings.push(
         `${trackedLabel} and ${untrackedLabel} are present; the indexed manifest does not confirm this worktree, so graph coverage is unconfirmed.`,
       );
@@ -974,15 +1034,16 @@ async function buildEnsureFreshReport(
   }
   const embeddingsStatus = resolveEmbeddingsStatus({
     repoMeta,
-    currentEmbeddingModelHash: process.env.ONTOINDEX_EMBEDDING_MODEL_HASH,
+    currentEmbeddingModelHash: runtimeModelHash,
     isStale,
     withEmbeddings: withManagedEmbeddings,
+    explicitlyRequested: params.withEmbeddings === true,
   });
   const embeddingsRepairRequired = embeddingsStatus.required && embeddingsStatus.status !== 'ok';
   if (embeddingsRepairRequired) {
     const urlConfigured = Boolean(process.env.ONTOINDEX_EMBEDDING_URL?.trim());
     const modelConfigured = Boolean(process.env.ONTOINDEX_EMBEDDING_MODEL?.trim());
-    const modelHashConfigured = Boolean(process.env.ONTOINDEX_EMBEDDING_MODEL_HASH?.trim());
+    const modelHashConfigured = Boolean(runtimeModelHash);
     const unset = [
       !urlConfigured && 'ONTOINDEX_EMBEDDING_URL',
       !modelConfigured && 'ONTOINDEX_EMBEDDING_MODEL',
@@ -1004,7 +1065,9 @@ async function buildEnsureFreshReport(
     isStale ||
     // Uncommitted edits are absent from a commit-scoped graph, so a dirty tree
     // is refreshable work even when HEAD already matches the indexed commit.
-    (dirtyFileCount !== null && dirtyFileCount > 0 && !indexedSourceManifestMatchesCurrentWorktree) ||
+    (dirtyFileCount !== null &&
+      dirtyFileCount > 0 &&
+      !indexedSourceManifestMatchesCurrentWorktree) ||
     (!currentHeadAvailable && indexedCommit !== '') ||
     embeddingsRepairRequired ||
     runtimeHealth.analyzeLock.state === 'stale' ||
@@ -1050,15 +1113,15 @@ async function buildEnsureFreshReport(
     refreshWorkNeeded &&
     withManagedEmbeddings &&
     indexedEmbeddingsKnown &&
-    configuredEmbeddingHash &&
+    runtimeModelHash &&
     indexedEmbeddingHash &&
-    configuredEmbeddingHash !== indexedEmbeddingHash
+    runtimeModelHash !== indexedEmbeddingHash
   ) {
     analysisSubmission = {
       status: 'blocked',
       reasonCode: 'EMBEDDING_MODEL_IDENTITY_MISMATCH',
       message:
-        `Indexed vectors use model identity "${indexedEmbeddingHash}" but this runtime uses "${configuredEmbeddingHash}". ` +
+        `Indexed vectors use model identity "${indexedEmbeddingHash}" but this runtime uses "${runtimeModelHash}". ` +
         'Managed refresh cannot preserve vectors across model identities.',
     };
   } else if (
@@ -1071,7 +1134,7 @@ async function buildEnsureFreshReport(
       status: 'blocked',
       reasonCode: 'EMBEDDING_MODEL_IDENTITY_UNAVAILABLE',
       message:
-        'ONTOINDEX_EMBEDDING_MODEL_HASH must be set to a non-empty model identity before requesting managed embedding analysis.',
+        'Set ONTOINDEX_EMBEDDING_MODEL_HASH or configure a pinned model revision matching the indexed model identity before requesting managed embedding analysis.',
     };
   } else if (
     params.autoAnalyze === true &&

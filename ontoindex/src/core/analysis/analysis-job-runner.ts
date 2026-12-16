@@ -1,6 +1,8 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
 import { analysisTimeoutMs } from './analysis-timeout.js';
+import { waitForAnalysisSlot } from './analysis-capacity.js';
+import { getGlobalDir } from '../../storage/repo-manager.js';
 
 import {
   claimAnalysisJobRunner,
@@ -61,6 +63,22 @@ async function main(): Promise<void> {
   process.once('SIGTERM', () => cancel());
   process.once('SIGINT', () => cancel());
 
+  // Claim the runner first so polls, cancellation and per-repository deduplication
+  // continue to work while the analyzer is waiting for memory.
+  const slot = await waitForAnalysisSlot(getGlobalDir(), JOB_TIMEOUT_MS, () => cancelling);
+  if (!slot || cancelling) {
+    slot?.release();
+    await completeAnalysisJob(
+      jobFile,
+      { status: 'cancelled', completedAt: new Date().toISOString(), error: job.error },
+      expectedRunner,
+    );
+    process.exitCode = 143;
+    return;
+  }
+  // Also released by the OS on abnormal exit. Keep the handle alive until
+  // analyzer shutdown, including process-group cleanup after cancellation.
+  process.once('exit', () => slot.release());
   child = spawn(job.command, job.args, {
     cwd: job.repoPath,
     detached: process.platform !== 'win32',
@@ -68,7 +86,10 @@ async function main(): Promise<void> {
     env: managedAnalysisEnvironment(job),
   });
   if (cancelling) stopChild();
-  const timeout = setTimeout(() => cancel(`Analysis timed out (${JOB_TIMEOUT_MS} ms limit)`), JOB_TIMEOUT_MS);
+  const timeout = setTimeout(
+    () => cancel(`Analysis timed out (${JOB_TIMEOUT_MS} ms limit)`),
+    JOB_TIMEOUT_MS,
+  );
   timeout.unref?.();
   child.stdout?.on('data', (chunk: Buffer) => void append(chunk));
   child.stderr?.on('data', (chunk: Buffer) => void append(chunk));

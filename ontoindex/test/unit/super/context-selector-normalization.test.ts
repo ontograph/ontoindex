@@ -3,6 +3,33 @@ import { normalizeContextAuto } from '../../../src/mcp/super/context-auto.js';
 import { gnContext, validateContextParams } from '../../../src/mcp/super/context.js';
 
 describe('context selector normalization', () => {
+  it('removes only exact modern duplicate selectors', () => {
+    expect(
+      normalizeContextAuto({ action: 'find', query: 'x', patterns: ['y', 'x'], regex: true }),
+    ).toEqual({ action: 'find', patterns: ['y', 'x'], regex: true });
+    expect(
+      normalizeContextAuto({ action: 'read', symbol: 'f', targets: [{ path: 'a', symbol: 'f' }] }),
+    ).toEqual({ action: 'read', format: 'symbol', targets: [{ path: 'a', symbol: 'f' }] });
+    for (const params of [
+      { action: 'find', query: 'X', patterns: ['x'] },
+      { action: 'find', api_version: 1, query: 'x', patterns: ['x'] },
+      { action: 'find', api_version: 2, query: 'x', patterns: ['x'] },
+      { action: 'find', query: 'x', patterns: ['x'], literal: 'x' },
+      { action: 'read', symbol: 'f', targets: [{ path: 'a', symbol: 'g' }] },
+      { action: 'read', api_version: 1, symbol: 'f', targets: [{ path: 'a', symbol: 'f' }] },
+      { action: 'read', api_version: 2, symbol: 'f', targets: [{ path: 'a', symbol: 'f' }] },
+      {
+        action: 'read',
+        symbol: 'f',
+        targets: [
+          { path: 'a', symbol: 'f' },
+          { path: 'b', symbol: 'f' },
+        ],
+      },
+      { action: 'find', cursor: 'c', query: 'x', patterns: ['x'] },
+    ])
+      expect(() => validateContextParams(params as any)).toThrow();
+  });
   it('accepts explicit find aliases and root scopes without relaxing path safety', () => {
     expect(normalizeContextAuto({ action: 'find', query: 'needle', path: 'src/' })).toEqual({
       action: 'find',

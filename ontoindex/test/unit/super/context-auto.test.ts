@@ -277,7 +277,7 @@ it('includes only verified direct-call source evidence with source provenance', 
   roots.push(root);
   await fs.writeFile(
     path.join(root, 'sample.ts'),
-    'function seed() {}\nfunction called() {}\nfunction unrelated() {}\n',
+    'function seed() {}\nfunction called() {}\nclass Parent {}\nfunction imported(arg: string) {}\nfunction unrelated() {}\n',
   );
   explore.mockResolvedValue({
     topSymbols: [{ nodeId: 'seed', name: 'seed', filePath: 'sample.ts' }],
@@ -304,6 +304,8 @@ it('includes only verified direct-call source evidence with source provenance', 
               { uid: 'called', name: 'called', filePath: 'sample.ts' },
               { uid: 'bad', filePath: '../unsafe' },
             ],
+            EXTENDS: [{ uid: 'parent', name: 'Parent', filePath: 'sample.ts' }],
+            IMPORTS: [{ uid: 'imported', name: 'imported', filePath: 'sample.ts' }],
             OTHER: [{ uid: 'unrelated', filePath: 'sample.ts' }],
           },
         };
@@ -314,8 +316,8 @@ it('includes only verified direct-call source evidence with source provenance', 
           name: uid,
           kind: 'Function',
           filePath: 'sample.ts',
-          startLine: 1,
-          endLine: 1,
+          startLine: uid === 'parent' ? 2 : uid === 'imported' ? 3 : 1,
+          endLine: uid === 'parent' ? 2 : uid === 'imported' ? 3 : 1,
         },
       };
     },
@@ -329,6 +331,14 @@ it('includes only verified direct-call source evidence with source provenance', 
         path: 'sample.ts',
         source: 'working-tree',
         content: expect.stringContaining('function called()'),
+      }),
+      expect.objectContaining({
+        relatedUid: 'parent',
+        content: expect.stringContaining('class Parent'),
+      }),
+      expect.objectContaining({
+        relatedUid: 'imported',
+        content: expect.stringContaining('imported(arg: string)'),
       }),
     ]),
   );

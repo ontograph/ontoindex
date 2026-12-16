@@ -7,11 +7,13 @@ describe('JobManager', () => {
   let manager: JobManager;
 
   beforeEach(() => {
+    vi.spyOn(process, 'availableMemory').mockReturnValue(8 * 1024 ** 3);
     manager = new JobManager();
   });
 
   afterEach(async () => {
     await manager.dispose();
+    vi.restoreAllMocks();
   });
 
   it('creates a job with queued status', () => {
@@ -29,6 +31,15 @@ describe('JobManager', () => {
 
   it('returns undefined for unknown job id', () => {
     expect(manager.getJob('nonexistent')).toBeUndefined();
+  });
+
+  it('reduces new admissions under pressure but preserves deduplication', () => {
+    const first = manager.createJob({ repoPath: '/one' });
+    vi.mocked(process.availableMemory).mockReturnValue(1024 ** 3);
+    expect(manager.createJob({ repoPath: '/one' }).id).toBe(first.id);
+    expect(() => manager.createJob({ repoPath: '/two' })).toThrow('capacity reached');
+    vi.mocked(process.availableMemory).mockReturnValue(8 * 1024 ** 3);
+    expect(manager.createJob({ repoPath: '/two' }).status).toBe('queued');
   });
 
   it('allows multi-repo concurrency', () => {

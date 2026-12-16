@@ -82,15 +82,22 @@ export const MIN_VEC_POOL_SIZE: number = (() => {
  * partial or full weight overrides keyed by intent label.  On parse error the
  * override is silently ignored and the table defaults apply.
  */
-function resolveWeights(intent: IntentLabel, confidence?: number): EnsembleWeights {
+function resolveWeights(
+  intent: IntentLabel,
+  confidence?: number,
+  defaultGraphWeight?: number,
+  bm25Ratio?: number,
+): EnsembleWeights {
   const effectiveIntent: IntentLabel =
     confidence !== undefined && confidence < 0.7 ? 'ambiguous' : intent;
 
   // Start from the built-in table.
   const base: EnsembleWeights = { ...INTENT_WEIGHTS[effectiveIntent] };
+  if (defaultGraphWeight !== undefined) base.graph = defaultGraphWeight;
 
   // Apply env-level overlay (for W1c weight sweeps without recompilation).
   const overrideJson = process.env.ONTOINDEX_INTENT_WEIGHTS_JSON;
+  let lexicalWeightsExplicit = false;
   if (overrideJson) {
     try {
       const overlay = JSON.parse(overrideJson) as Partial<
@@ -98,6 +105,8 @@ function resolveWeights(intent: IntentLabel, confidence?: number): EnsembleWeigh
       >;
       const intentOverride = overlay[effectiveIntent];
       if (intentOverride && typeof intentOverride === 'object') {
+        lexicalWeightsExplicit =
+          typeof intentOverride.bm25 === 'number' || typeof intentOverride.vec === 'number';
         if (typeof intentOverride.bm25 === 'number') base.bm25 = intentOverride.bm25;
         if (typeof intentOverride.vec === 'number') base.vec = intentOverride.vec;
         if (typeof intentOverride.graph === 'number') base.graph = intentOverride.graph;
@@ -106,6 +115,12 @@ function resolveWeights(intent: IntentLabel, confidence?: number): EnsembleWeigh
     } catch {
       // silently ignore malformed JSON
     }
+  }
+
+  if (bm25Ratio !== undefined && !lexicalWeightsExplicit) {
+    const total = base.bm25 + base.vec;
+    base.bm25 = total * bm25Ratio;
+    base.vec = total * (1 - bm25Ratio);
   }
 
   return base;
@@ -177,9 +192,9 @@ export function applyEnsemble(
   graphResults: EnrichedSymbolRow[] = [],
   ceScores: number[] = [],
   ceResults: EnrichedSymbolRow[] = [],
-  options: { includeTrace?: boolean } = {},
+  options: { includeTrace?: boolean; graphWeight?: number; bm25Ratio?: number } = {},
 ): Array<[string, { score: number; data: EnrichedSymbolRow; trace?: RRFTraceEntry[] }]> {
-  const weights = resolveWeights(intent, confidence);
+  const weights = resolveWeights(intent, confidence, options.graphWeight, options.bm25Ratio);
   const includeTrace = options.includeTrace === true;
 
   const scoreMap = new Map<
@@ -236,7 +251,7 @@ export function applyEnsemble(
   }
 
   // --- Graph leg (step-2; no-op in step-1 because graphResults=[]) ---
-  for (let i = 0; i < graphResults.length; i++) {
+  for (let i = 0; weights.graph !== 0 && i < graphResults.length; i++) {
     const result = graphResults[i];
     const key = result.nodeId || result.filePath;
     const rrfScore = weights.graph * (1 / (60 + i + 1));

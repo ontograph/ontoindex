@@ -1,10 +1,11 @@
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import fs from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
 import { promisify } from 'node:util';
+import { Minimatch } from 'minimatch';
 import type { ContextParams, ContextRuntime } from './context.js';
 import { sourceLine } from '../shared/response-source-lines.js';
 import { countContext } from './context-perf.js';
@@ -14,6 +15,80 @@ const exec: typeof execFileAsync = ((...args: Parameters<typeof execFileAsync>) 
   if (args[0] === 'git') countContext('git');
   return execFileAsync(...args);
 }) as typeof execFileAsync;
+
+async function runGitBatch(
+  root: string,
+  objects: string[],
+  timeout: number,
+  mode: '--batch' | '--batch-check',
+  limit: number,
+): Promise<Buffer> {
+  countContext('git');
+  const child = spawn('git', ['cat-file', mode], {
+    cwd: root,
+    stdio: ['pipe', 'pipe', 'ignore'],
+  });
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  const timer = setTimeout(() => child.kill(), Math.max(1, Math.min(10_000, timeout)));
+  try {
+    const finished = new Promise<void>((resolve, reject) => {
+      child.on('error', reject);
+      child.on('close', (code) => (code === 0 ? resolve() : reject(new Error('Git batch failed'))));
+      child.stdout.on('data', (chunk: Buffer) => {
+        bytes += chunk.length;
+        if (bytes > limit) child.kill();
+        else chunks.push(chunk);
+      });
+      child.stdin.on('error', () => {});
+    });
+    child.stdin.end(objects.join('\n') + '\n');
+    await finished;
+    return Buffer.concat(chunks);
+  } finally {
+    clearTimeout(timer);
+    child.kill();
+  }
+}
+
+async function readGitBatch(root: string, objects: string[], timeout: number): Promise<Buffer[]> {
+  const output = await runGitBatch(root, objects, timeout, '--batch', 4_100_000);
+  const result: Buffer[] = [];
+  let offset = 0;
+  for (const object of objects) {
+    const end = output.indexOf(10, offset);
+    if (end < 0) throw new Error('Invalid Git batch header');
+    const match = /^([0-9a-f]+) blob (\d+)$/.exec(output.toString('ascii', offset, end));
+    if (!match || match[1] !== object) throw new Error('Invalid Git batch object');
+    const size = Number(match[2]);
+    offset = end + 1;
+    if (
+      !Number.isSafeInteger(size) ||
+      size > 2_000_000 ||
+      offset + size >= output.length ||
+      output[offset + size] !== 10
+    )
+      throw new Error('Invalid Git batch content');
+    result.push(output.subarray(offset, offset + size));
+    offset += size + 1;
+  }
+  if (offset !== output.length) throw new Error('Unexpected Git batch output');
+  return result;
+}
+
+async function gitSizes(
+  root: string,
+  objects: string[],
+  timeout: number,
+): Promise<Map<string, number>> {
+  const output = await runGitBatch(root, objects, timeout, '--batch-check', 1_000_000);
+  const sizes = new Map<string, number>();
+  for (const line of output.toString('ascii').split('\n')) {
+    const match = /^([0-9a-f]+) blob (\d+)$/.exec(line);
+    if (match) sizes.set(match[1], Number(match[2]));
+  }
+  return sizes;
+}
 interface Snapshot {
   repo: string;
   matches: Record<string, unknown>[];
@@ -84,6 +159,9 @@ const safe = (p: string) =>
 export const isSafeFindScope = (value: unknown): value is string =>
   typeof value === 'string' && value.length <= 1024 && safe(value);
 
+export const isFileListing = (params: ContextParams): boolean =>
+  params.file_glob !== undefined && params.pattern === undefined && params.patterns === undefined;
+
 async function readSafe(root: string, file: string): Promise<string | null> {
   let current = root;
   for (const part of file.split('/')) {
@@ -145,7 +223,7 @@ function page(
       ...state.warnings,
       ...(state.skipped.length
         ? [
-            'Some large, binary, unsafe or unreadable files were skipped; inspect the listed paths separately.',
+            'Some files were skipped because they are unavailable, unsafe, unreadable or unsupported; inspect the listed paths separately.',
           ]
         : []),
     ],
@@ -198,6 +276,45 @@ function page(
         !more && !input.offset && !input.skippedOffset ? async () => remove(state) : undefined,
     },
   });
+}
+
+function saveFindSnapshot(
+  root: string,
+  matches: Record<string, unknown>[],
+  skipped: string[],
+  warnings: string[],
+  committed: { commit: string; generationId: string | null } | undefined,
+  budget: number,
+  requestedBytes: number,
+  requestedTokens: number,
+): Record<string, unknown> {
+  prune();
+  const bytes = Buffer.byteLength(JSON.stringify({ matches, skipped, warnings })) * 4 + 4096;
+  if (
+    bytes > MAX_SNAPSHOT_BYTES ||
+    snapshots.size >= 100 ||
+    [...snapshots].reduce((sum, item) => sum + item.bytes, 0) + bytes > MAX_RETAINED_BYTES
+  )
+    throw new Error('Find snapshot capacity reached; narrow scope or retry after cursors expire.');
+  const state: Snapshot = {
+    repo: root,
+    matches,
+    skipped,
+    expires: Date.now() + 30 * 60_000,
+    source: committed ? 'committed-index' : 'working-tree',
+    indexedCommit: committed?.commit,
+    generationId: committed?.generationId,
+    warnings,
+    bytes,
+    positions: new Map(),
+  };
+  snapshots.add(state);
+  try {
+    return page(root, position(state, 0, 0), budget, requestedBytes, requestedTokens);
+  } catch (error) {
+    remove(state);
+    throw error;
+  }
 }
 
 export async function findContext(
@@ -270,30 +387,136 @@ export async function findContext(
       { cwd: root, timeout: 30000, maxBuffer: 8_000_000 },
     )
   ).stdout;
+  const gitObjects = new Map<string, { hash: string; size: number }>();
   const entries = committed
     ? raw
         .split('\0')
-        .map((s) => s.match(/^100(?:644|755) blob [0-9a-f]+\t([\s\S]+)$/)?.[1])
+        .map((s) => {
+          const match = /^100(?:644|755) blob ([0-9a-f]+)\t([\s\S]+)$/.exec(s);
+          if (!match) return undefined;
+          gitObjects.set(match[2], { hash: match[1], size: NaN });
+          return match[2];
+        })
         .filter((s): s is string => !!s)
     : raw.split('\0');
   // --exclude-standard already excludes ignored untracked files. Workspace ignore rules cannot hide tracked blobs.
   const scopes = params.paths ?? (scope ? [scope] : undefined);
-  const files = [...new Set(entries.filter(safe))].filter(
-    (f) =>
-      (!scopes || scopes.some((s) => f === s || f.startsWith(s + '/'))) &&
-      (!symbol || f === symbol.filePath) &&
-      (!params.extensions ||
-        params.extensions.some((e) => f.endsWith(e.startsWith('.') ? e : '.' + e))) &&
-      (!params.filenames || params.filenames.includes(path.posix.basename(f))),
-  );
-  if (files.length > 10000) throw new Error('Search exceeds 10000 files; narrow scope.');
+  const listing = isFileListing(params);
+  const matcher =
+    params.file_glob === undefined
+      ? undefined
+      : new Minimatch(params.file_glob, { dot: true, nobrace: true, noext: true });
+  const deadline = Date.now() + 30_000;
+  const files: string[] = [];
+  for (const file of new Set(entries.filter(safe))) {
+    if (scopes && !scopes.some((s) => file === s || file.startsWith(s + '/'))) continue;
+    if (symbol && file !== symbol.filePath) continue;
+    if (
+      params.extensions &&
+      !params.extensions.some((e) => file.endsWith(e.startsWith('.') ? e : '.' + e))
+    )
+      continue;
+    if (params.filenames && !params.filenames.includes(path.posix.basename(file))) continue;
+    if (Date.now() > deadline)
+      throw new Error(
+        listing
+          ? 'File listing timed out; narrow scope.'
+          : 'Search exceeded 30 seconds; narrow scope.',
+      );
+    if (matcher && !matcher.match(file)) continue;
+    files.push(file);
+    if (files.length > 10000)
+      throw new Error(`${listing ? 'File listing' : 'Search'} exceeds 10000 files; narrow scope.`);
+  }
+  if (listing) {
+    const entries = new Map<string, 'file' | 'directory'>();
+    const skipped: string[] = [];
+    for (const file of files) {
+      if (Date.now() > deadline) throw new Error('File listing timed out; narrow scope.');
+      if (!committed) {
+        // Git may report deleted tracked paths and symlinks. Do not follow any component.
+        let current = root;
+        let usable = true;
+        try {
+          const parts = file.split('/');
+          for (let i = 0; i < parts.length; i++) {
+            current = path.join(current, parts[i]);
+            const stat = await fs.lstat(current);
+            if (
+              stat.isSymbolicLink() ||
+              (i === parts.length - 1 ? !stat.isFile() : !stat.isDirectory())
+            ) {
+              usable = false;
+              break;
+            }
+          }
+        } catch {
+          usable = false;
+        }
+        if (!usable) {
+          skipped.push(file);
+          continue;
+        }
+      }
+      if (params.depth === undefined) {
+        entries.set(file, 'file');
+        continue;
+      }
+      const inScope = !!scope && file.startsWith(scope + '/');
+      const relative = inScope ? file.slice(scope!.length + 1) : file;
+      const components = relative.split('/');
+      const prefix = inScope ? scope + '/' : '';
+      for (let i = 1; i < Math.min(components.length, params.depth + 1); i++)
+        entries.set(prefix + components.slice(0, i).join('/'), 'directory');
+      if (components.length <= params.depth) entries.set(file, 'file');
+    }
+    const matches = [...entries]
+      .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+      .map(([path, type]) => ({ path, type }));
+    return saveFindSnapshot(
+      root,
+      matches,
+      skipped,
+      [],
+      committed,
+      budget,
+      requestedBytes,
+      requestedTokens,
+    );
+  }
   const patterns = params.patterns ?? [params.pattern!];
   const matches: Record<string, unknown>[] = [];
   const skipped: string[] = [];
   let scannedBytes = 0;
   let retainedBytes = 0;
   const warnings: string[] = [];
-  const deadline = Date.now() + 30_000;
+  if ((params.context_lines ?? 0) > 10) {
+    warnings.push('find context_lines limited to 10. Use read for wider ranges.');
+  }
+  if (committed && files.length) {
+    try {
+      const sizes = await gitSizes(
+        root,
+        files.map((file) => gitObjects.get(file)!.hash),
+        deadline - Date.now(),
+      );
+      for (const file of files) {
+        const object = gitObjects.get(file)!;
+        object.size = sizes.get(object.hash) ?? NaN;
+      }
+    } catch {
+      for (const file of files) {
+        if (Date.now() > deadline) break;
+        const object = gitObjects.get(file)!;
+        try {
+          const sizes = await gitSizes(root, [object.hash], deadline - Date.now());
+          object.size = sizes.get(object.hash) ?? NaN;
+        } catch {
+          /* Missing metadata is reported as skipped. */
+        }
+      }
+    }
+  }
   async function* readBatches(): AsyncGenerator<{
     file: string;
     content: string;
@@ -356,27 +579,56 @@ export async function findContext(
         await flush(items.slice(middle));
       }
     };
-    for (const file of files) {
+    let prefetched = new Map<string, Buffer>();
+    let fetchedThrough = 0;
+    for (let fileIndex = 0; fileIndex < files.length; fileIndex++) {
+      const file = files[fileIndex];
       if (Date.now() > deadline) throw new Error('Search exceeded 30 seconds; narrow scope.');
       let content: string | null;
       try {
         if (committed) {
-          const object = `${committed.commit}:${file}`;
-          const size = Number(
-            (
-              await exec('git', ['cat-file', '-s', object], { cwd: root, timeout: 10000 })
-            ).stdout.trim(),
-          );
-          if (!Number.isSafeInteger(size) || size > 2_000_000) content = null;
+          const object = gitObjects.get(file)!;
+          if (!Number.isSafeInteger(object.size) || object.size > 2_000_000) content = null;
           else {
-            const data = (
-              await exec('git', ['show', object], {
-                cwd: root,
-                timeout: 10000,
-                maxBuffer: 2_100_000,
-                encoding: 'buffer',
-              })
-            ).stdout;
+            if (fileIndex >= fetchedThrough) {
+              prefetched = new Map();
+              const selected: string[] = [];
+              let size = 0;
+              let end = fileIndex;
+              for (; end < files.length && selected.length < 32; end++) {
+                const next = gitObjects.get(files[end])!;
+                if (!Number.isSafeInteger(next.size) || next.size > 2_000_000) continue;
+                if (selected.length && size + next.size > 4_000_000) break;
+                selected.push(files[end]);
+                size += next.size;
+              }
+              fetchedThrough = end;
+              try {
+                const buffers = await readGitBatch(
+                  root,
+                  selected.map((f) => gitObjects.get(f)!.hash),
+                  deadline - Date.now(),
+                );
+                selected.forEach((f, index) => prefetched.set(f, buffers[index]));
+              } catch {
+                for (const candidate of selected) {
+                  if (Date.now() > deadline) break;
+                  try {
+                    const [data] = await readGitBatch(
+                      root,
+                      [gitObjects.get(candidate)!.hash],
+                      deadline - Date.now(),
+                    );
+                    prefetched.set(candidate, data);
+                  } catch {
+                    /* Treat unreadable objects as skipped. */
+                  }
+                }
+              }
+            }
+            const data = prefetched.get(file);
+            if (!data) throw new Error('Git object unavailable');
+            prefetched.delete(file);
             countContext('readBytes', data.length);
             content = data.includes(0)
               ? null
@@ -420,7 +672,7 @@ export async function findContext(
         continue;
       if (!(regexLines ? regexLines.has(line) : patterns.some((p) => lines[i].includes(p))))
         continue;
-      const around = params.context_lines ?? 1;
+      const around = Math.min(10, params.context_lines ?? 1);
       const start = Math.max(1, line - around, symbol ? (symbol.startLine as number) : 1);
       const end = Math.min(
         lines.length,
@@ -510,32 +762,14 @@ export async function findContext(
       warnings.push('Symbol context omitted for workspace text search.');
     }
   }
-  prune();
-  // Account for symbol enrichment, skipped paths, and allocation overhead conservatively.
-  const bytes = Buffer.byteLength(JSON.stringify({ matches, skipped, warnings })) * 4 + 4096;
-  if (
-    bytes > MAX_SNAPSHOT_BYTES ||
-    snapshots.size >= 100 ||
-    [...snapshots].reduce((sum, item) => sum + item.bytes, 0) + bytes > MAX_RETAINED_BYTES
-  )
-    throw new Error('Find snapshot capacity reached; narrow scope or retry after cursors expire.');
-  const state: Snapshot = {
-    repo: root,
+  return saveFindSnapshot(
+    root,
     matches,
     skipped,
-    expires: Date.now() + 30 * 60_000,
-    source: committed ? 'committed-index' : 'working-tree',
-    indexedCommit: committed?.commit,
-    generationId: committed?.generationId,
     warnings,
-    bytes,
-    positions: new Map(),
-  };
-  snapshots.add(state);
-  try {
-    return page(root, position(state, 0, 0), budget, requestedBytes, requestedTokens);
-  } catch (error) {
-    remove(state);
-    throw error;
-  }
+    committed,
+    budget,
+    requestedBytes,
+    requestedTokens,
+  );
 }

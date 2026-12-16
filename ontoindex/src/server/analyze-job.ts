@@ -3,7 +3,7 @@
  *
  * Tracks server-side analysis jobs with:
  * - In-memory Map storage
- * - Single-slot concurrency (one active job at a time)
+ * - Memory-aware concurrency across different repositories
  * - Same-repo deduplication (returns existing job)
  * - Progress event emission for SSE relay
  * - 1-hour TTL cleanup for completed/failed jobs
@@ -14,6 +14,7 @@ import { EventEmitter } from 'events';
 import type { ChildProcess } from 'child_process';
 import fs from 'fs/promises';
 import path from 'path';
+import { analysisCapacity } from '../core/analysis/analysis-capacity.js';
 
 export interface AnalyzeJobProgress {
   phase: string;
@@ -175,9 +176,7 @@ export class JobManager {
       }
     }
 
-    const configured = Number(process.env.ONTOINDEX_MAX_ACTIVE_ANALYZE_JOBS ?? '2');
-    const limit =
-      Number.isInteger(configured) && configured >= 1 && configured <= 8 ? configured : 2;
+    const limit = analysisCapacity();
     if (
       Array.from(this.jobs.values()).filter((job) => !this.isTerminal(job.status)).length >= limit
     ) {

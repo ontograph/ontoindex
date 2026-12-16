@@ -1,0 +1,9 @@
+# Comparison helpers
+
+`exportSnapshot(source, revision, destination)` exports all regular files from a pinned Git object into a new directory, checks the tree ID and creates a single synthetic commit. Symlinks and submodules are rejected. The caller must provision dependencies separately. This helper is not wired into the OpenCode runner.
+
+`summarizeAttempts(rows)` groups engine-independent attempts by arm and cohort. Each row supplies `accepted` and `partial` as booleans or null, plus nonnegative `tokens`, `cost`, `calls`, and `errors` or null. Unknown measurements stay null; all attempts contribute to cost per accepted solution. This helper is not wired into the OpenCode runner.
+
+`runLifecycle({run, publicQA, hiddenQA})` orchestrates one initial attempt and at most one feedback attempt. `run({phase, feedback})` returns an object containing a saved `patch` string; `publicQA({attempt})` returns `{passed, feedback}`. After all visible attempts, `hiddenQA({attempt, result})` receives each saved attempt. The caller must isolate hidden tests from the agent, restore the corresponding patch for each hidden check, and supply actual usage for each attempt. The return value contains `attempts`, `publicChecks`, and `hiddenChecks`. This helper does not launch agents and is not yet wired into the OpenCode runner.
+
+`runComparisonTask({source, revision, destination, arm, cohort, run, publicQA, hiddenQA})` combines these helpers. Agent and public QA callbacks receive `repo` and `snapshot`. Hidden QA receives the saved attempt and snapshot metadata. The return includes `first`, `final`, `totals`, and the complete lifecycle results. Attempt results supply `patch`, `partial`, `tokens`, `cost`, `calls`, and `errors`; missing measurements are null. The caller supplies the adapter, isolates hidden QA from the agent, and restores each saved patch for its hidden check.

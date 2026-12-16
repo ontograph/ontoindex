@@ -119,6 +119,9 @@ describe('context ranking and allocation', () => {
       );
       const excerpts = result.excerpts as Array<{ path: string; content: string }>;
       expect((result.files as Array<{ path: string }>)[0].path).toBe('src/dispatcher.ts');
+      expect((result.files as Array<{ path: string }>).map((file) => file.path)).toContain(
+        'src/retry-policy.ts',
+      );
       expect(excerpts[0].path).toBe('src/retry-policy.ts');
       expect(excerpts[0].content).toContain('function resolveRetryPolicy');
       expect(Buffer.byteLength(JSON.stringify(result))).toBeLessThanOrEqual(6000);

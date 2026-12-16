@@ -81,6 +81,7 @@ describe('JobManager disposal', () => {
   it('isolates throwing abort handlers and waits for work finally cleanup', async () => {
     vi.useFakeTimers();
     const manager = new JobManager();
+    vi.spyOn(process, 'availableMemory').mockReturnValue(8 * 1024 ** 3);
     const first = manager.createJob({ repoPath: '/first' });
     const second = manager.createJob({ repoPath: '/second' });
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});

@@ -1,8 +1,10 @@
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import fs from 'node:fs/promises';
+import { constants } from 'node:fs';
 import path from 'node:path';
 import { promisify } from 'node:util';
+import { compactContextChecks } from '../shared/context-wire.js';
 
 type Row = Record<string, unknown>;
 type Evidence = { path: string; fingerprint: string };
@@ -27,11 +29,36 @@ type Task = {
   guidancePaths: Set<string>;
   guidanceSymbols: Set<string>;
   checks: Array<{ path: string; exitCode?: number; signal?: string; source: 'client-reported' }>;
+  behaviorChecks: Array<{
+    kind: string;
+    path: string;
+    line: number;
+    text: string;
+    fingerprint?: string;
+  }>;
+  behaviorReports: string[];
+  behaviorObserved: number;
+  behaviorPaths: string[];
   decisions: string[];
   openIssues: string[];
   generation?: string;
   contextReceipts: ContextReceipt[];
   pageReceipt?: { digest: string; files: Evidence[] };
+  dedupPages: Array<{
+    request: string;
+    digest: string;
+    evidenceDigest: string;
+    files: Evidence[];
+    cursor?: string;
+    generation?: string;
+    inputDigest?: string;
+    counts: Record<string, number>;
+    truncation: unknown;
+    warnings: unknown[];
+    navigation?: Row;
+    guidance?: Row;
+  }>;
+  dedupFinds: Array<{ request: string; digest: string; files: Evidence[] }>;
   usage: {
     bytes: number;
     bytesBySource: Record<string, number>;
@@ -178,13 +205,99 @@ const evidenceKeys = [
 ] as const;
 // Hash only what was delivered, not a cursor or a retry's transport counters.
 // Never acknowledge a page that already contains substituted or partial records.
-function pageDigest(row: Row): string | undefined {
+function queryIdentity(query: string): string {
+  // Free prose only. Keep quoted text, paths and code-like selectors literal.
+  if (!/^[\p{L}\p{N}\s,?!]+$/u.test(query)) return query;
+  const terms = query.toLowerCase().match(/[\p{L}\p{N}]+/gu);
+  return terms?.length ? JSON.stringify(terms.sort()) : query;
+}
+
+function filterIdentity(value: unknown): unknown {
+  return Array.isArray(value) ? [...new Set(value)].sort() : (value ?? null);
+}
+
+function requestIdentity(args: Row): string {
+  // The server can reduce transport budgets between calls. They do not change
+  // the selector, but every other request option remains significant.
+  const ignored = new Set([
+    'budget_bytes',
+    'token_budget',
+    'response_budget_bytes',
+    'task_budget_tokens',
+  ]);
+  return JSON.stringify(
+    Object.entries(args)
+      .filter(([key]) => !ignored.has(key))
+      .sort(([a], [b]) => a.localeCompare(b)),
+  );
+}
+
+function hasDiagnostics(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(hasDiagnostics);
+  const row = record(value);
+  if (!row) return false;
+  return Object.entries(row).some(
+    ([key, item]) =>
+      (/warn|error|limit|unknown|diagnostic/i.test(key) &&
+        item != null &&
+        item !== false &&
+        (!Array.isArray(item) || item.length > 0)) ||
+      hasDiagnostics(item),
+  );
+}
+
+function canonicalValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(canonicalValue);
+  const row = record(value);
+  if (!row) return value;
+  return Object.fromEntries(
+    Object.keys(row)
+      .sort()
+      .map((key) => [key, canonicalValue(row[key])]),
+  );
+}
+
+// Compare all disclosed evidence and state, ignoring only transport fields and
+// ranking order. Changed diagnostics, content, capabilities or navigation
+// prevent a no-new-evidence acknowledgement.
+function contextEvidenceDigest(row: Row): string {
+  const deliveredShape = record(compactContextChecks(row)) ?? row;
+  const ignored = new Set([
+    'repoLabel',
+    'repoPath',
+    'version',
+    'action',
+    'query',
+    'budget',
+    'captureSession',
+    'continuationCursor',
+    'guidance',
+  ]);
+  const identity: Row = {};
+  for (const [key, value] of Object.entries(deliveredShape)) {
+    if (ignored.has(key)) continue;
+    if ((evidenceKeys as readonly string[]).includes(key) && Array.isArray(value)) {
+      identity[key] = value
+        .map((item) => {
+          const entry = record(item);
+          return JSON.stringify(canonicalValue(entry ? receiptIdentity(key, entry) : item));
+        })
+        .sort();
+    } else identity[key] = canonicalValue(value);
+  }
+  return createHash('sha256')
+    .update(JSON.stringify(canonicalValue(identity)))
+    .digest('hex');
+}
+
+function pageDigest(row: Row, requestQuery?: unknown): string | undefined {
   const generation = contextGeneration(row);
+  const query = typeof row.query === 'string' ? row.query : requestQuery;
   if (
     !generation ||
     record(row.graph)?.status !== 'available' ||
     row.repeatedEvidence ||
-    typeof row.query !== 'string' ||
+    typeof query !== 'string' ||
     !list(row.files).length ||
     !list(row.excerpts).length
   )
@@ -201,7 +314,8 @@ function pageDigest(row: Row): string | undefined {
           item.warnings ||
           item.error ||
           item.limitations ||
-          item.part,
+          item.part ||
+          (process.env.ONTOINDEX_TASK_DEDUP === '1' && item.truncated),
       )
   )
     return;
@@ -209,7 +323,14 @@ function pageDigest(row: Row): string | undefined {
   // afresh with its new cursor, even when the visible evidence is identical.
   return createHash('sha256')
     .update(
-      JSON.stringify([row.query, generation, row.graph, row.capabilities, row.warnings, groups]),
+      JSON.stringify([
+        queryIdentity(query),
+        generation,
+        row.graph,
+        row.capabilities,
+        row.warnings,
+        groups,
+      ]),
     )
     .digest('hex');
 }
@@ -232,6 +353,173 @@ async function fingerprint(root: string, value: unknown): Promise<Evidence | und
   } catch {
     return;
   }
+}
+
+async function safeBehaviorFile(
+  root: string,
+  value: string,
+): Promise<{ text: string; mtime: number } | undefined> {
+  if (path.isAbsolute(value) || !path.resolve(root, value).startsWith(`${root}${path.sep}`)) return;
+  let handle: fs.FileHandle | undefined;
+  try {
+    const real = await fs.realpath(path.resolve(root, value));
+    if (!real.startsWith(`${root}${path.sep}`)) return;
+    handle = await fs.open(real, constants.O_RDONLY | constants.O_NOFOLLOW);
+    const stat = await handle.stat();
+    const again = await fs.realpath(path.resolve(root, value));
+    const current = await fs.stat(again);
+    if (
+      again !== real ||
+      !again.startsWith(`${root}${path.sep}`) ||
+      stat.ino !== current.ino ||
+      stat.dev !== current.dev ||
+      !stat.isFile() ||
+      stat.size > MAX_FILE_BYTES
+    )
+      return;
+    return { text: await handle.readFile('utf8'), mtime: stat.mtimeMs };
+  } catch {
+    return;
+  } finally {
+    await handle?.close();
+  }
+}
+
+async function compareBehaviorChecks(
+  root: string,
+  checks: Task['behaviorChecks'],
+  reports: string[],
+  observed: number,
+  paths: string[],
+): Promise<Row[]> {
+  const cache = new Map<string, Awaited<ReturnType<typeof safeBehaviorFile>>>();
+  let bytes = 0;
+  const load = async (file: string) => {
+    if (!cache.has(file)) {
+      const data = bytes < 2_000_000 ? await safeBehaviorFile(root, file) : undefined;
+      bytes += data ? Buffer.byteLength(data.text) : 0;
+      cache.set(file, bytes <= 2_000_000 ? data : undefined);
+    }
+    return cache.get(file);
+  };
+  const outcomes: Array<{
+    path: string;
+    title: string;
+    status: string;
+    report: string;
+    time: number;
+  }> = [];
+  let incompleteReport = false;
+  let latestReport = 0;
+  for (const report of reports) {
+    try {
+      const data = await load(report);
+      if (!data) {
+        incompleteReport = true;
+        continue;
+      }
+      const time = data.mtime;
+      const json = JSON.parse(data.text);
+      if (!Array.isArray(json.testResults)) {
+        incompleteReport = true;
+        continue;
+      }
+      latestReport = Math.max(latestReport, time);
+      for (const suite of Array.isArray(json.testResults) ? json.testResults : []) {
+        if (typeof suite.name !== 'string') continue;
+        const testPath = path.isAbsolute(suite.name) ? path.relative(root, suite.name) : suite.name;
+        for (const test of Array.isArray(suite.assertionResults) ? suite.assertionResults : []) {
+          if (outcomes.length >= 1000) {
+            incompleteReport = true;
+            break;
+          }
+          if (typeof test.title === 'string' && typeof test.status === 'string')
+            outcomes.push({ path: testPath, title: test.title, status: test.status, report, time });
+        }
+      }
+    } catch {
+      incompleteReport = true;
+    }
+  }
+  let latestChange = observed;
+  for (const file of new Set([...checks.map((check) => check.path), ...paths])) {
+    try {
+      const data = await load(file);
+      if (!data) {
+        latestChange = Infinity;
+        break;
+      }
+      latestChange = Math.max(latestChange, data.mtime);
+    } catch {
+      latestChange = Infinity;
+      break;
+    }
+  }
+  for (const file of new Set(checks.map((check) => check.path))) await load(file);
+  return Promise.all(
+    checks.map(async (check) => {
+      let sourceStatus = 'unavailable';
+      try {
+        const data = await load(check.path);
+        if (data) {
+          const lines = data.text.split('\n');
+          const matches = lines
+            .map((line, index) => ({ line: line.trim(), index }))
+            .filter((entry) => entry.line === check.text);
+          sourceStatus =
+            check.text.length >= 180
+              ? 'ambiguous'
+              : matches.length === 1
+                ? matches[0].index + 1 === check.line
+                  ? 'present'
+                  : 'moved'
+                : matches.length > 1
+                  ? 'ambiguous'
+                  : 'changed_or_missing';
+        }
+      } catch {
+        /* Missing or unreadable evidence is not verification. */
+      }
+      const title = /\b(?:it|test)\s*\(\s*(['"`])([^'"`]+)\1/.exec(check.text)?.[2];
+      const candidates =
+        title && !incompleteReport
+          ? outcomes.filter(
+              (outcome) =>
+                outcome.path === check.path &&
+                outcome.title === title &&
+                outcome.time >= latestChange,
+            )
+          : [];
+      const matched = candidates.filter((candidate) => candidate.time === latestReport);
+      const current = await load(check.path);
+      const testUnchanged =
+        !!check.fingerprint &&
+        !!current &&
+        createHash('sha256').update(current.text).digest('hex') === check.fingerprint;
+      const result =
+        matched.length === 1 && testUnchanged && ['present', 'moved'].includes(sourceStatus)
+          ? matched[0]
+          : undefined;
+      const verification =
+        result &&
+        ['passed', 'failed', 'pending', 'skipped', 'todo', 'disabled'].includes(result.status)
+          ? result.status === 'passed'
+            ? 'passed'
+            : result.status === 'failed'
+              ? 'failed'
+              : 'skipped'
+          : 'unverified';
+      const { fingerprint: _fingerprint, ...visible } = check;
+      return {
+        ...visible,
+        sourceStatus,
+        verification,
+        ...(result && verification !== 'unverified'
+          ? { report: result.report, resultSource: 'client-provided-report' }
+          : {}),
+      };
+    }),
+  );
 }
 
 function words(query: string): Set<string> {
@@ -343,9 +631,15 @@ export class TaskMemory {
         guidancePaths: new Set(),
         guidanceSymbols: new Set(),
         checks: [],
+        behaviorChecks: [],
+        behaviorReports: [],
+        behaviorObserved: 0,
+        behaviorPaths: [],
         decisions: [],
         openIssues: [],
         contextReceipts: [],
+        dedupPages: [],
+        dedupFinds: [],
         touched: now,
         usage: {
           bytes: 0,
@@ -567,6 +861,17 @@ export class TaskMemory {
       reads: task.reads.map((x) => x.path),
       changes: task.changes.map((x) => x.path),
       checks: task.checks,
+      ...(task.behaviorChecks.length
+        ? {
+            behaviorChecks: await compareBehaviorChecks(
+              root,
+              task.behaviorChecks,
+              task.behaviorReports,
+              task.behaviorObserved,
+              task.behaviorPaths,
+            ),
+          }
+        : {}),
       decisions: decisions?.slice(-MAX_NOTES) ?? task.decisions,
       openIssues: issues?.slice(-MAX_NOTES) ?? task.openIssues,
       statistics: this.statistics(root, id),
@@ -705,14 +1010,17 @@ export class TaskMemory {
         ? JSON.stringify([
             tool,
             'find',
-            findPatterns,
+            filterIdentity(findPatterns),
             args.scope ?? null,
+            filterIdentity(args.paths),
             args.regex ?? false,
-            args.extensions ?? null,
-            args.filenames ?? null,
+            filterIdentity(args.extensions),
+            filterIdentity(args.filenames),
             args.within_symbol ?? null,
+            args.context_lines ?? 1,
+            args.read_mode ?? 'workspace',
           ])
-        : JSON.stringify([tool, args.action, query]);
+        : JSON.stringify([tool, args.action, queryIdentity(query), args.read_mode ?? 'workspace']);
       if (u.queries.has(key)) u.repeatedSearches++;
       else if (u.queries.size < 1000) u.queries.add(key);
       const r = record(result);
@@ -728,6 +1036,17 @@ export class TaskMemory {
     const task = this.get(root, id, true)!;
     if (decisions) task.decisions = decisions.slice(-MAX_NOTES);
     if (issues) task.openIssues = issues.slice(-MAX_NOTES);
+  }
+
+  // Never restore ranking evidence from a checkpoint. Only confirmed reads
+  // from a related task query participate; the ranker checks snapshot hashes.
+  rankingHistory(root: string, id: string, query: string) {
+    const task = this.get(root, id, false);
+    if (!task?.query || (!task.completedReads.length && !task.changes.length)) return;
+    const previous = words(task.query);
+    const shared = [...words(query)].filter((w) => previous.has(w));
+    if (shared.length < 2 && !shared.some((w) => w.length >= 5)) return;
+    return { reads: task.completedReads.slice(-8), changes: task.changes.slice(-8) };
   }
 
   async rerank(root: string, id: string, query: string, result: unknown): Promise<void> {
@@ -751,6 +1070,31 @@ export class TaskMemory {
         token.replace(/^\.\//, '').replace(/\.+$/, ''),
       ),
     );
+    // A verified method read only affects that method. Do not mark the file
+    // complete or conflate overloads with the same name.
+    const symbols = list(row.symbols);
+    const studied = (symbol: Row) =>
+      typeof symbol.name === 'string' &&
+      !selectors.has(symbol.name) &&
+      symbols.filter((s) => s.name === symbol.name && s.path === symbol.path).length === 1 &&
+      task.completedReads.some((read) => read.path === symbol.path && read.symbol === symbol.name);
+    if (
+      task.completedReads.length &&
+      symbols.length > 1 &&
+      symbols.length === (row.symbols as unknown[]).length
+    ) {
+      for (let i = 1; i < symbols.length; i++) {
+        const previous = symbols[i - 1];
+        const current = symbols[i];
+        if (previous.path === current.path && studied(previous) && !studied(current))
+          [symbols[i - 1], symbols[i]] = [current, previous];
+      }
+      // Continuation pages may begin above rank 1. Keep ranks with slots.
+      const slots = row.symbols as Row[];
+      row.symbols = symbols.map((symbol, index) =>
+        symbol === slots[index] ? symbol : { ...symbol, rank: slots[index].rank },
+      );
+    }
     const priority = (file: Row) => {
       const name = String(file.path);
       if (selectors.has(name) || selectors.has(path.basename(name))) return 2;
@@ -785,6 +1129,7 @@ export class TaskMemory {
       item.truncated ||
       item.part ||
       item.repeatedEvidence ||
+      (process.env.ONTOINDEX_TASK_DEDUP === '1' && hasDiagnostics(item)) ||
       typeof item.path !== 'string'
     )
       return;
@@ -826,6 +1171,7 @@ export class TaskMemory {
     id: string,
     result: unknown,
     args: Row = {},
+    cursorAvailable?: (cursor: string) => boolean,
   ): Promise<unknown> {
     const task = this.get(root, id, false);
     const row = record(result);
@@ -839,21 +1185,92 @@ export class TaskMemory {
     )
       return result;
     const output = { ...row };
-    const previous = task.pageReceipt;
-    if (previous && pageDigest(row) === previous.digest) {
+    // The request-aware protocol requires both the original selector and a
+    // cursor validator. Direct callers without them keep the legacy contract.
+    const dedup =
+      process.env.ONTOINDEX_TASK_DEDUP === '1' &&
+      typeof args.query === 'string' &&
+      typeof cursorAvailable === 'function';
+    const previous = dedup
+      ? task.dedupPages.find((item) => item.request === requestIdentity(args))
+      : task.pageReceipt;
+    const saved =
+      dedup && previous && 'request' in previous
+        ? task.dedupPages.find((item) => item.request === requestIdentity(args))
+        : undefined;
+    const readContext = record(row.readContext);
+    const partialEvidence = evidenceKeys.some((key) =>
+      list(row[key]).some((item) => item.part || item.truncated),
+    );
+    const sameEvidence =
+      saved &&
+      contextGeneration(row) === saved.generation &&
+      (!saved.inputDigest ||
+        (readContext?.mode === 'workspace' && readContext.inputDigest === saved.inputDigest)) &&
+      record(row.graph)?.status === 'available' &&
+      !row.error &&
+      contextEvidenceDigest(row) === saved.evidenceDigest &&
+      !evidenceKeys.some((key) => hasDiagnostics(row[key]));
+    const usableCursor = !saved?.cursor || cursorAvailable?.(saved.cursor) === true;
+    if (
+      previous &&
+      usableCursor &&
+      (!dedup || !partialEvidence) &&
+      (!dedup || !evidenceKeys.some((key) => hasDiagnostics(row[key]))) &&
+      (dedup ? sameEvidence : pageDigest(row) === previous.digest)
+    ) {
       const current = await Promise.all(previous.files.map((file) => fingerprint(root, file.path)));
       if (current.every((file, i) => file && file.fingerprint === previous.files[i].fingerprint)) {
-        const counts = Object.fromEntries(evidenceKeys.map((key) => [key, list(row[key]).length]));
+        const originalCursor = dedup
+          ? task.dedupPages.find((item) => item.request === requestIdentity(args))?.cursor
+          : undefined;
+        const counts =
+          saved?.counts ??
+          Object.fromEntries(evidenceKeys.map((key) => [key, list(row[key]).length]));
         for (const key of evidenceKeys) output[key] = [];
-        output.files = list(row.files).map(({ path, rank }) => ({ path, rank }));
+        output.files = saved ? [] : list(row.files).map(({ path, rank }) => ({ path, rank }));
         const navigation = record(output.navigation);
-        if (navigation && Array.isArray(navigation.checks))
+        if (!dedup && navigation && Array.isArray(navigation.checks))
           output.navigation = { ...navigation, checks: [] };
+        if (dedup) {
+          for (const field of ['navigation', 'guidance'] as const) {
+            const currentField = record(output[field]);
+            const originalField = saved?.[field];
+            if (!currentField || !originalField) continue;
+            const compact = { ...currentField };
+            for (const [key, value] of Object.entries(currentField)) {
+              if (
+                Array.isArray(value) &&
+                !hasDiagnostics({ [key]: value }) &&
+                JSON.stringify(value) === JSON.stringify(originalField[key])
+              )
+                delete compact[key];
+            }
+            output[field] = compact;
+          }
+          if (saved?.warnings.length || Array.isArray(row.warnings))
+            output.warnings = [
+              ...new Set([
+                ...(saved?.warnings ?? []),
+                ...(Array.isArray(row.warnings) ? row.warnings : []),
+              ]),
+            ];
+          if (originalCursor) output.continuationCursor = originalCursor;
+          else delete output.continuationCursor;
+          if (saved?.truncation === undefined) delete output.truncation;
+          else output.truncation = saved.truncation;
+        }
         output.repeatedEvidence = {
           noNewEvidence: true,
           counts,
           force_read: true,
-          next: row.continuationCursor ? 'Follow continuationCursor.' : 'Read a path or symbol.',
+          next: dedup
+            ? originalCursor
+              ? 'The original page is available with force_read: true; continue with continuationCursor.'
+              : 'The original page is available with force_read: true.'
+            : row.continuationCursor
+              ? 'Follow continuationCursor.'
+              : 'Read a path or symbol.',
         };
         return output;
       }
@@ -932,12 +1349,15 @@ export class TaskMemory {
     return output;
   }
 
-  async recordContext(root: string, id: string, result: unknown): Promise<void> {
+  async recordContext(root: string, id: string, result: unknown, args: Row = {}): Promise<void> {
     const row = record(result);
     if (!row || row.action !== 'context') return;
     const task = this.get(root, id, true)!;
     if (!row.repeatedEvidence) {
-      const digest = pageDigest(row);
+      const digest = pageDigest(
+        row,
+        process.env.ONTOINDEX_TASK_DEDUP === '1' ? args.query : undefined,
+      );
       task.pageReceipt = undefined;
       if (digest) {
         const paths = [
@@ -946,13 +1366,52 @@ export class TaskMemory {
           ),
         ];
         if (paths.length && paths.length <= 24) {
-          const known = [...task.files, ...task.tests];
+          const known =
+            process.env.ONTOINDEX_TASK_DEDUP === '1' ? [] : [...task.files, ...task.tests];
           const files = await Promise.all(
             paths.map(
               (file) => known.find((item) => item.path === file) ?? fingerprint(root, file),
             ),
           );
-          if (files.every((file): file is Evidence => !!file)) task.pageReceipt = { digest, files };
+          if (files.every((file): file is Evidence => !!file)) {
+            task.pageReceipt = { digest, files };
+            if (
+              process.env.ONTOINDEX_TASK_DEDUP === '1' &&
+              typeof args.query === 'string' &&
+              !args.cursor &&
+              !args.force_read
+            ) {
+              const request = requestIdentity(args);
+              task.dedupPages = [
+                ...task.dedupPages.filter((old) => old.request !== request),
+                {
+                  request,
+                  digest,
+                  evidenceDigest: contextEvidenceDigest(row),
+                  files,
+                  ...(typeof row.continuationCursor === 'string'
+                    ? { cursor: row.continuationCursor }
+                    : {}),
+                  generation: contextGeneration(row),
+                  inputDigest:
+                    typeof record(row.readContext)?.inputDigest === 'string'
+                      ? (record(row.readContext)!.inputDigest as string)
+                      : undefined,
+                  counts: Object.fromEntries(
+                    evidenceKeys.map((key) => [key, list(row[key]).length]),
+                  ),
+                  truncation: row.truncation,
+                  warnings: Array.isArray(row.warnings) ? row.warnings : [],
+                  navigation: record(row.navigation)
+                    ? structuredClone(record(row.navigation))
+                    : undefined,
+                  guidance: record(row.guidance)
+                    ? structuredClone(record(row.guidance))
+                    : undefined,
+                },
+              ].slice(-32);
+            }
+          }
         }
       }
     }
@@ -966,6 +1425,76 @@ export class TaskMemory {
         ].slice(-256);
       }
     }
+  }
+
+  private findDigest(row: Row): string | undefined {
+    if (
+      row.action !== 'find' ||
+      row.continuationCursor ||
+      row.error ||
+      containsReuse(row) ||
+      !Array.isArray(row.matches) ||
+      !row.matches.length ||
+      hasDiagnostics(row.matches)
+    )
+      return;
+    if (list(row.matches).some((item) => item.error || item.warning || item.warnings || item.part))
+      return;
+    // Transport metadata and capture handles can change between identical
+    // searches; only matches are omitted, so all other fields remain current.
+    return createHash('sha256').update(JSON.stringify(row.matches)).digest('hex');
+  }
+
+  async suppressFind(root: string, id: string, args: Row, result: unknown): Promise<unknown> {
+    if (
+      process.env.ONTOINDEX_TASK_DEDUP !== '1' ||
+      args.force_read ||
+      args.cursor ||
+      args.read_mode === 'committed'
+    )
+      return result;
+    const row = record(result);
+    const task = this.get(root, id, false);
+    if (!row || !task) return result;
+    const digest = this.findDigest(row);
+    const previous = task.dedupFinds.find(
+      (entry) => entry.request === requestIdentity(args) && entry.digest === digest,
+    );
+    if (!previous) return result;
+    const current = await Promise.all(previous.files.map((file) => fingerprint(root, file.path)));
+    if (!current.every((file, i) => file && file.fingerprint === previous.files[i].fingerprint))
+      return result;
+    return {
+      ...row,
+      matches: [],
+      repeatedSearch: {
+        count: (row.matches as unknown[]).length,
+        instruction: 'Previously delivered results are available with force_read: true.',
+      },
+    };
+  }
+
+  async recordFind(root: string, id: string, args: Row, result: unknown): Promise<void> {
+    if (
+      process.env.ONTOINDEX_TASK_DEDUP !== '1' ||
+      args.force_read ||
+      args.cursor ||
+      args.read_mode === 'committed'
+    )
+      return;
+    const row = record(result);
+    const digest = row && this.findDigest(row);
+    if (!row || !digest) return;
+    const paths = [...new Set(list(row.matches).map((item) => item.path))];
+    if (!paths.length || paths.length > 64 || paths.some((p) => typeof p !== 'string')) return;
+    const files = await Promise.all(paths.map((file) => fingerprint(root, file)));
+    if (!files.every((file): file is Evidence => !!file)) return;
+    const task = this.get(root, id, true)!;
+    const request = requestIdentity(args);
+    task.dedupFinds = [
+      ...task.dedupFinds.filter((entry) => entry.request !== request),
+      { request, digest, files },
+    ].slice(-32);
   }
 
   async delivered(root: string, id: string, args: Row, result: unknown): Promise<void> {
@@ -985,6 +1514,8 @@ export class TaskMemory {
         task.guidancePaths.clear();
         task.guidanceSymbols.clear();
         task.contextReceipts = [];
+        task.dedupPages = [];
+        task.dedupFinds = [];
       }
       task.generation = generation;
     }
@@ -1005,6 +1536,8 @@ export class TaskMemory {
       typeof args.path === 'string' &&
       (Number.isSafeInteger(exitCode) || typeof signal === 'string')
     ) {
+      if (!captured && typeof args.path === 'string' && args.path.endsWith('.json'))
+        task.behaviorReports = [...new Set([...task.behaviorReports, args.path])].slice(-MAX_ITEMS);
       task.checks.push({
         path: args.path.slice(0, 256),
         ...(Number.isSafeInteger(exitCode) ? { exitCode: exitCode as number } : {}),
@@ -1020,7 +1553,89 @@ export class TaskMemory {
         task.query = args.query.slice(0, 512);
       return;
     }
+    if (args.action === 'read') {
+      const readPaths = [
+        args.path,
+        ...(Array.isArray(args.paths) ? args.paths : []),
+        ...list(args.targets).map((target) => target.path),
+      ].filter((value): value is string => typeof value === 'string');
+      const paths = [...new Set([...task.behaviorPaths, ...readPaths])];
+      task.behaviorPaths = paths.length > 32 ? [...paths.slice(0, 32), ''] : paths;
+    }
+    if (args.action === 'changes') {
+      const paths = [
+        ...new Set([
+          ...task.behaviorPaths,
+          ...list(row.files)
+            .map((file) => file.path)
+            .filter((value): value is string => typeof value === 'string'),
+        ]),
+      ];
+      task.behaviorPaths = paths.length > 32 ? [...paths.slice(0, 32), ''] : paths;
+    }
     if (args.action === 'context') {
+      {
+        const navigation = record(row.navigation);
+        const nextChecks = list(navigation?.checks)
+          .map((check) => {
+            if (typeof check.text === 'string' || !check.textFromExcerpt) return check;
+            for (const excerpt of list(row.excerpts)) {
+              if (excerpt.path !== check.path || typeof excerpt.content !== 'string') continue;
+              const start = Number(excerpt.startLine);
+              const line = excerpt.content
+                .split('\n')
+                .map((text, index) => {
+                  const numbered = /^\s*(\d+):\s?(.*)$/.exec(text);
+                  return {
+                    number: numbered ? Number(numbered[1]) : start + index,
+                    text: (numbered ? numbered[2] : text).trim(),
+                  };
+                })
+                .find((item) => item.number === check.line);
+              if (line?.text) return { ...check, text: line.text };
+            }
+            return check;
+          })
+          .filter(
+            (check) =>
+              typeof check.path === 'string' &&
+              typeof check.text === 'string' &&
+              typeof check.kind === 'string' &&
+              Number.isSafeInteger(check.line) &&
+              Number(check.line) > 0,
+          )
+          .slice(0, MAX_ITEMS)
+          .map((check) => ({
+            path: String(check.path),
+            text: String(check.text).slice(0, 180),
+            kind: String(check.kind),
+            line: Number(check.line),
+          }));
+        for (const check of nextChecks) {
+          if (check.kind === 'scenario') {
+            const evidence = await fingerprint(root, check.path);
+            if (evidence) Object.assign(check, { fingerprint: evidence.fingerprint });
+          }
+        }
+        if (!task.behaviorChecks.length && nextChecks.length) task.behaviorObserved = Date.now();
+        task.behaviorChecks = [
+          ...new Map(
+            [...nextChecks, ...task.behaviorChecks].map((check) => [
+              `${check.path}\0${check.line}\0${check.text}`,
+              check,
+            ]),
+          ).values(),
+        ].slice(0, 32);
+        const paths = [
+          ...new Set([
+            ...task.behaviorPaths,
+            ...list(row.files)
+              .map((file) => file.path)
+              .filter((value): value is string => typeof value === 'string'),
+          ]),
+        ];
+        task.behaviorPaths = paths.length > 32 ? [...paths.slice(0, 32), ''] : paths;
+      }
       if (
         typeof args.query === 'string' &&
         task.query &&

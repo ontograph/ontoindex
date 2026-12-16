@@ -83,7 +83,19 @@ it('pages implementation, verified direct callers and callees without exceeding 
       topSymbols: [{ nodeId: 'core', name: 'calculateWidget', filePath: 'src/core.ts' }],
       topProcesses: [],
       warnings: [],
-      retrievalDiagnostics: { warnings: [] },
+      retrievalDiagnostics: {
+        warnings: [],
+        lanes: [
+          { name: 'graph', executed: true, candidateCount: 1, emittedCount: 1, warnings: [] },
+        ],
+        graph: {
+          status: 'completed',
+          impacted: true,
+          seedCount: 1,
+          nonzeroContributionCount: 1,
+          candidates: [],
+        },
+      },
     });
     const runtime: ContextRuntime = {
       resolveRepo: async (id) => ({ id, repoPath: root }),
@@ -137,6 +149,7 @@ it('pages implementation, verified direct callers and callees without exceeding 
       runtime,
     );
     expect(legacy.navigation).toBeUndefined();
+    expect((legacy.capabilities as Record<string, unknown>).retrievalGraph).toBeUndefined();
     const compact = await gnContext(
       'fixture',
       {
@@ -151,6 +164,20 @@ it('pages implementation, verified direct callers and callees without exceeding 
     expect(compact.relationships).toEqual(
       expect.arrayContaining([expect.objectContaining({ fromUid: 'core' })]),
     );
+    expect(compact.diagnosticsHint).toContain('force_read');
+    expect(compact.retrievalDiagnostics).toBeUndefined();
+    expect(compact.searchTerms).toBeUndefined();
+    expect(compact.capabilities).toMatchObject({
+      retrievalSources: ['graph'],
+      retrievalGraph: {
+        status: 'completed',
+        mergeRankingChanged: true,
+        nonzeroContributionCount: 1,
+      },
+    });
+    expect(compact.excerpts).toEqual(
+      expect.arrayContaining([expect.objectContaining({ path: 'src/core.ts' })]),
+    );
     expect((compact.navigation as { paths: unknown[] }).paths.length).toBeGreaterThan(0);
     expect(Buffer.byteLength(JSON.stringify(compact))).toBeLessThanOrEqual(8000);
     const wide = await gnContext(
@@ -164,6 +191,8 @@ it('pages implementation, verified direct callers and callees without exceeding 
       },
       runtime,
     );
+    expect(wide.retrievalDiagnostics).toMatchObject({ graph: { seedCount: 1, candidates: [] } });
+    expect(wide.searchTerms).toBeDefined();
     expect((wide.navigation as { paths: unknown[] }).paths.length).toBeGreaterThan(0);
     let page = await gnContext(
       'fixture',
@@ -200,7 +229,19 @@ it('keeps navigation in the serialized task-scoped MCP response', async () => {
       topSymbols: [{ nodeId: 'widget', name: 'widget', filePath: 'widget.ts' }],
       topProcesses: [],
       warnings: [],
-      retrievalDiagnostics: { warnings: [] },
+      retrievalDiagnostics: {
+        warnings: [],
+        lanes: [
+          { name: 'graph', executed: true, candidateCount: 1, emittedCount: 1, warnings: [] },
+        ],
+        graph: {
+          status: 'completed',
+          impacted: false,
+          seedCount: 1,
+          nonzeroContributionCount: 1,
+          candidates: [],
+        },
+      },
     });
     const backend = {
       resolveRepo: async () => ({ id: 'fixture', name: 'fixture', repoPath: root }),
@@ -228,6 +269,8 @@ it('keeps navigation in the serialized task-scoped MCP response', async () => {
     const handler = registrations.mock.calls.find(
       ([schema]) => schema === CallToolRequestSchema,
     )![1] as any;
+    const query =
+      'Inspect the widget implementation and explain the error handling, including the condition that prevents execution when readiness is missing.';
     const response = await handler({
       params: {
         name: 'gn_context',
@@ -235,16 +278,53 @@ it('keeps navigation in the serialized task-scoped MCP response', async () => {
           repo: 'fixture',
           task_id: 'navigation-wire',
           action: 'context',
-          query: 'inspect widget',
+          query,
+          budget_bytes: 16000,
+          token_budget: 4000,
         },
       },
     });
     expect(response.isError, JSON.stringify(response)).toBeFalsy();
-    expect(Buffer.byteLength(JSON.stringify(response))).toBeLessThanOrEqual(8000);
+    expect(Buffer.byteLength(JSON.stringify(response))).toBeLessThanOrEqual(16000);
     const page = JSON.parse(response.content[0].text);
     expect(page.navigation).toBeDefined();
     expect(page.navigation.unknowns.length).toBeGreaterThan(0);
     expect(page.excerpts[0].content).toContain('if (!ready)');
+    expect(page.query).toBeUndefined();
+    expect(page.diagnosticsHint).toContain('force_read');
+    expect(page.capabilities.retrievalGraph.status).toBe('completed');
+    const forced = await handler({
+      params: {
+        name: 'gn_context',
+        arguments: {
+          repo: 'fixture',
+          task_id: 'navigation-wire-forced',
+          action: 'context',
+          query,
+          budget_bytes: 16000,
+          token_budget: 4000,
+          force_read: true,
+        },
+      },
+    });
+    expect(forced.isError, JSON.stringify(forced)).toBeFalsy();
+    const full = JSON.parse(forced.content[0].text);
+    expect(full.query).toBe(query);
+    expect(full.retrievalDiagnostics.graph).toMatchObject({
+      status: 'completed',
+      seedCount: 1,
+      candidates: [],
+    });
+    expect(page.excerpts.map((item: { content: string }) => item.content)).toEqual(
+      full.excerpts.map((item: { content: string }) => item.content),
+    );
+    // Measure against the old wire shape without the newly exposed diagnostics.
+    const baseline = structuredClone(full);
+    delete baseline.retrievalDiagnostics;
+    delete baseline.capabilities.retrievalGraph;
+    expect(Buffer.byteLength(JSON.stringify(page))).toBeLessThan(
+      Buffer.byteLength(JSON.stringify(baseline)),
+    );
     await server.close();
   } finally {
     registrations.mockRestore();

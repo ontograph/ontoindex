@@ -27,6 +27,7 @@ async function listContextSpools(): Promise<string[]> {
 interface ContextHandlerResponse {
   isError?: boolean;
   content: Array<{ text: string }>;
+  structuredContent?: Record<string, unknown>;
 }
 
 async function createGitRoot(): Promise<string> {
@@ -60,9 +61,10 @@ async function createContextCall(
     ...backendOverrides,
   };
   createMCPServer(backend as never);
-  const handler = registrations.mock.calls.find(
-    ([schema]) => schema === CallToolRequestSchema,
-  )?.[1] as
+  const handler = registrations.mock.calls
+    .slice()
+    .reverse()
+    .find(([schema]) => schema === CallToolRequestSchema)?.[1] as
     | ((request: {
         params: { name: string; arguments: Record<string, unknown> };
       }) => Promise<ContextHandlerResponse>)
@@ -362,6 +364,37 @@ describe('gn_context MCP dispatch for Git changes', () => {
       { action: 'find', pattern: 'x', targets: [{ path: 'src/sample.ts' }] },
       { action: 'find', pattern: 'x', scope: '/etc/' },
       { action: 'find', pattern: 'x', scope: '../' },
+      { action: 'read', path: 'src/sample.ts', format: 'full', start_line: 1 },
+      {
+        action: 'read',
+        targets: [
+          { path: 'src/sample.ts', symbol: 'test', format: 'full', start_line: 1, end_line: 2 },
+        ],
+      },
+      {
+        action: 'read',
+        api_version: 1,
+        path: 'src/sample.ts',
+        format: 'full',
+        start_line: 1,
+        end_line: 2,
+      },
+      { action: 'find', pattern: 'x', context_lines: 101 },
+    ])
+      expect((await callContext(invalid)).isError, JSON.stringify(invalid)).toBe(true);
+    const limited = parseResponse(
+      await callContext({
+        action: 'find',
+        path: 'src/sample.ts',
+        pattern: 'two',
+        format: 'focus',
+        context_lines: 12,
+      }),
+    );
+    expect(limited.warnings).toContain(
+      'find context_lines limited to 10. Use read for wider ranges.',
+    );
+    for (const corrected of [
       {
         action: 'read',
         format: 'full',
@@ -380,9 +413,51 @@ describe('gn_context MCP dispatch for Git changes', () => {
         start_line: 1,
         end_line: 2,
       },
-    ])
-      expect((await callContext(invalid)).isError, JSON.stringify(invalid)).toBe(true);
+    ]) {
+      const result = parseResponse(await callContext({ ...corrected, force_read: true }));
+      expect(result.results[0].linesText).toBe('1|one\n2|two');
+    }
+    const single = parseResponse(
+      await callContext({
+        action: 'read',
+        path: 'src/sample.ts',
+        format: 'full',
+        start_line: 1,
+        end_line: 2,
+        force_read: true,
+      }),
+    );
+    expect(single.linesText).toBe('1|one\n2|two');
   });
+  it('returns a smaller edit with an explicit baseline and preserves forced disclosure', async () => {
+    const root = await createGitRoot();
+    const file = path.join(root, 'demo.ts');
+    const before = Array.from({ length: 40 }, (_, i) => 'const item' + i + ' = ' + i + ';');
+    await fs.writeFile(file, before.join('\n'));
+    const call = await createContextCall(root);
+    const args = { action: 'read', path: 'demo.ts', format: 'full', task_id: 'edit' };
+    const first = parseResponse(await call(args));
+    expect(first.linesText).toContain('1|const item0');
+    const after = before.slice();
+    after.splice(20, 0, '// inserted');
+    await fs.writeFile(file, after.join('\n'));
+    const delta = parseResponse(await call(args));
+    expect(delta).toMatchObject({
+      linesText: '21|// inserted',
+      repeatedSource: {
+        baseSha256: (first.provenance as Record<string, unknown>).sha256,
+        unchangedPrefix: 20,
+        unchangedSuffix: 20,
+        removedLines: 0,
+      },
+    });
+    const full = parseResponse(await call({ ...args, force_read: true }));
+    expect(full.linesText).toContain('41|const item39');
+    expect(full.repeatedSource).toBeUndefined();
+    await fs.writeFile(file, before.join('\n'));
+    expect(parseResponse(await call(args))).toMatchObject({ repeatedSource: { removedLines: 1 } });
+  });
+
   it('accepts mixed read targets over MCP and reports invalid target selectors', async () => {
     const root = await createGitRoot();
     await fs.writeFile(path.join(root, 'sample.ts'), 'one\ntwo\nthree\n');
@@ -409,6 +484,106 @@ describe('gn_context MCP dispatch for Git changes', () => {
       const error = await callContext({ action: 'read', targets: [target] });
       expect(error.isError).toBe(true);
       expect(error.content[0].text).toMatch(/target|line range/i);
+    }
+  });
+  it('accepts paths as batch read targets and rejects conflicting selectors', async () => {
+    const root = await createGitRoot();
+    await fs.writeFile(path.join(root, 'sample.ts'), 'one\n');
+    const call = await createContextCall(root);
+    const page = parseResponse(await call({ action: 'read', paths: ['sample.ts'] }));
+    expect(page).toMatchObject({
+      action: 'read',
+      results: [{ targetIndex: 0, linesText: '1|one' }],
+    });
+    const conflict = await call({
+      action: 'read',
+      paths: ['sample.ts'],
+      targets: [{ path: 'sample.ts' }],
+    });
+    expect(conflict.isError).toBe(true);
+  });
+  it('returns available batch reads with an indexed missing-file error', async () => {
+    const root = await createGitRoot();
+    await fs.writeFile(path.join(root, 'sample.ts'), 'one\n');
+    const call = await createContextCall(root);
+    const page = parseResponse(await call({ action: 'read', paths: ['missing.ts', 'sample.ts'] }));
+    expect(page).toMatchObject({
+      partial: true,
+      results: [
+        { targetIndex: 0, error: { code: 'FILE_NOT_FOUND', field: 'path' } },
+        { targetIndex: 1, linesText: '1|one' },
+      ],
+    });
+  });
+  it('retains the partial marker on batch continuation pages', async () => {
+    const root = await createGitRoot();
+    await fs.writeFile(
+      path.join(root, 'sample.ts'),
+      Array.from({ length: 300 }, (_, i) => `line ${i}`).join('\n'),
+    );
+    const call = await createContextCall(root);
+    const first = parseResponse(
+      await call({ action: 'read', paths: ['missing.ts', 'sample.ts'], budget_bytes: 2048 }),
+    );
+    expect(first.partial).toBe(true);
+    expect(first.continuationCursor).toBeTruthy();
+    const next = parseResponse(
+      await call({ action: 'read', cursor: first.continuationCursor, budget_bytes: 2048 }),
+    );
+    expect(next.partial).toBe(true);
+  });
+  it('returns structured diagnostics for incompatible selectors and missing files', async () => {
+    const root = await createGitRoot();
+    const call = await createContextCall(root);
+    for (const [args, field] of [
+      [{ action: 'symbol', symbol: 'name', depth: 2 }, 'depth'],
+      [{ action: 'find', pattern: 'a', literal: 'b' }, 'literal'],
+    ] as const) {
+      const response = await call(args);
+      expect(response.isError).toBe(true);
+      expect(response.structuredContent).toMatchObject({
+        code: 'INVALID_ARGUMENT',
+        field,
+        nextRequest: expect.any(Object),
+      });
+    }
+    const missing = await call({ action: 'read', path: 'missing.ts' });
+    expect(missing.structuredContent).toMatchObject({ code: 'FILE_NOT_FOUND', field: 'path' });
+  });
+  it('identifies the invalid field in scoped context requests', async () => {
+    const root = await createGitRoot();
+    const call = await createContextCall(root);
+    for (const [args, field] of [
+      [{ action: 'context', scope: 'src' }, 'query'],
+      [{ action: 'context', query: 'service', scope: '../outside' }, 'scope'],
+    ] as const) {
+      const response = await call(args);
+      expect(response.isError).toBe(true);
+      expect(response.structuredContent).toMatchObject({
+        code: 'INVALID_ARGUMENT',
+        field,
+        nextRequest: { action: 'context', query: 'describe the task' },
+      });
+    }
+  });
+  it('distinguishes access failures from internal failures', async () => {
+    const root = await createGitRoot();
+    for (const [error, code] of [
+      [Object.assign(new Error('denied'), { code: 'EACCES' }), 'PERMISSION_DENIED'],
+      [new Error('broken'), 'INTERNAL_ERROR'],
+      [
+        Object.assign(new Error('workspace failed'), { code: 'workspace_build_failed' }),
+        'workspace_build_failed',
+      ],
+    ] as const) {
+      const call = await createContextCall(root, 'fixture', {
+        resolveRepo: async () => {
+          throw error;
+        },
+      });
+      const response = await call({ action: 'read', path: 'sample.ts' });
+      expect(response.isError).toBe(true);
+      expect(response.structuredContent).toMatchObject({ code });
     }
   });
   it('recovers all targets on a forced repeat without rebuilding the workspace graph', async () => {

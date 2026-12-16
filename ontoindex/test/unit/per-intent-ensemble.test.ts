@@ -28,6 +28,57 @@ function makeSemanticResults(): EnrichedSymbolRow[] {
   ];
 }
 
+it('applies and traces an explicit graph weight for low-confidence natural queries', () => {
+  const bm25 = makeBm25Results();
+  const semantic = makeSemanticResults();
+  const before = applyEnsemble('nl-conceptual', bm25, semantic, 20, 0.5);
+  const after = applyEnsemble('nl-conceptual', bm25, semantic, 20, 0.5, [bm25[1]], [], [], {
+    includeTrace: true,
+    graphWeight: 0.15,
+  });
+  expect(after.findIndex(([id]) => id === 'n2')).toBeLessThan(
+    before.findIndex(([id]) => id === 'n2'),
+  );
+  expect(after.find(([id]) => id === 'n2')?.[1].trace).toContainEqual(
+    expect.objectContaining({ source: 'graph', weight: 0.15, contribution: expect.any(Number) }),
+  );
+  const zero = applyEnsemble('nl-conceptual', bm25, semantic, 20, 0.5, [bm25[1]], [], [], {
+    includeTrace: true,
+  });
+  expect(
+    zero.find(([id]) => id === 'n2')?.[1].trace?.some((entry) => entry.source === 'graph'),
+  ).toBe(false);
+});
+
+it('honors an explicit configured graph weight including zero over the adaptive default', () => {
+  const previous = process.env.ONTOINDEX_INTENT_WEIGHTS_JSON;
+  try {
+    for (const weight of [0, 0.4]) {
+      process.env.ONTOINDEX_INTENT_WEIGHTS_JSON = JSON.stringify({ ambiguous: { graph: weight } });
+      const result = applyEnsemble(
+        'nl-conceptual',
+        makeBm25Results(),
+        [],
+        20,
+        0.5,
+        [makeBm25Results()[0]],
+        [],
+        [],
+        { includeTrace: true, graphWeight: 0.15 },
+      );
+      const trace = result[0][1].trace?.find((entry) => entry.source === 'graph');
+      if (weight === 0) expect(trace).toBeUndefined();
+      else {
+        expect(trace?.weight).toBe(weight);
+        expect(trace?.contribution).toBeCloseTo(weight / 61);
+      }
+    }
+  } finally {
+    if (previous === undefined) delete process.env.ONTOINDEX_INTENT_WEIGHTS_JSON;
+    else process.env.ONTOINDEX_INTENT_WEIGHTS_JSON = previous;
+  }
+});
+
 // ─── Test 1: ambiguous row byte-identity ──────────────────────────────────────
 //
 // Given identical inputs, applyEnsemble('ambiguous', ...) must return the same

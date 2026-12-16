@@ -215,11 +215,16 @@ export interface AnalyzeOptions {
 
 export type EmbeddingLifecycleMode = 'off' | 'preserve' | 'refresh';
 export type EmbeddingLifecycleState =
-  'available' | 'preserved' | 'refreshed' | 'skipped' | 'absent';
+  | 'available'
+  | 'preserved'
+  | 'refreshed'
+  | 'skipped'
+  | 'absent';
 
 export interface EmbeddingLifecycleSummary {
   mode: EmbeddingLifecycleMode;
   state: EmbeddingLifecycleState;
+  completeness?: 'verified' | 'legacy-unverified';
 }
 
 export interface AnalyzeResult {
@@ -1442,9 +1447,9 @@ export async function runFullAnalysis(
   const existingMeta = await loadMeta(storagePath);
   const sourceContentUnchanged = Boolean(
     existingMeta?.sourceManifest?.coverage === 'complete' &&
-      persistedPipelineProfile(existingMeta) === requestedProfile &&
-      sameStringList(existingMeta.includePaths, includePaths) &&
-      manifestsMatch(existingMeta.sourceManifest, inputManifest),
+    persistedPipelineProfile(existingMeta) === requestedProfile &&
+    sameStringList(existingMeta.includePaths, includePaths) &&
+    manifestsMatch(existingMeta.sourceManifest, inputManifest),
   );
   let embeddingVectorIndexDigest = existingMeta?.embeddingVectorIndexDigest;
   const embeddingRevision = getConfiguredEmbeddingRevision();
@@ -1459,16 +1464,13 @@ export async function runFullAnalysis(
   const metadataVectorCountKnown = typeof existingMeta?.stats?.embeddings === 'number';
   const metadataRecordsEmbeddings =
     metadataVectorCount > 0 ||
-    (!metadataVectorCountKnown && Boolean(existingMeta?.model_hash || existingMeta?.embedding_revision));
+    (!metadataVectorCountKnown &&
+      Boolean(existingMeta?.model_hash || existingMeta?.embedding_revision));
   if (embeddingsEnabledForRun && metadataRecordsEmbeddings && embeddingRevisionMismatch) {
     gcTelemetry?.stop();
     throw new Error(embeddingRevisionMismatch);
   }
-  if (
-    embeddingsEnabledForRun &&
-    metadataVectorCount > 0 &&
-    !existingMeta?.model_hash?.trim()
-  ) {
+  if (embeddingsEnabledForRun && metadataVectorCount > 0 && !existingMeta?.model_hash?.trim()) {
     gcTelemetry?.stop();
     throw new Error(
       'Embedding model identity is missing from index metadata; refusing to reuse vectors with an unverified model.',
@@ -1513,24 +1515,61 @@ export async function runFullAnalysis(
     sameStringList(existingMeta.includePaths, includePaths) &&
     manifestsMatch(existingMeta.sourceManifest, inputManifest) &&
     isValidParserEvidence(existingMeta.parserEvidence) &&
-    existingMeta.sourceManifest?.coverage === 'complete'
+    existingMeta.sourceManifest?.coverage === 'complete' &&
+    (!embeddingsEnabledForRun ||
+      (metadataVectorCount > 0 && Boolean(existingMeta.embeddingVectorIndexDigest)))
   ) {
     // Non-git folders have currentCommit = '' — always rebuild since we can't detect changes
     if (currentCommit !== '') {
-      const projectName = await registerRepo(repoPath, existingMeta, {
-        name: options.registryName,
-      });
-      gcTelemetry?.stop();
-      return {
-        repoName: projectName,
-        repoPath,
-        stats: existingMeta.stats ?? {},
-        embeddingLifecycle: {
-          mode: embeddingLifecycleMode,
-          state: (existingMeta.stats?.embeddings ?? 0) > 0 ? 'available' : 'absent',
-        },
-        alreadyUpToDate: true,
-      };
+      let embeddingRowsValid = true;
+      if (embeddingsEnabledForRun) {
+        try {
+          await initLbug(activeLbugPath);
+          const { verifyPersistedEmbeddingRows } =
+            await import('./embeddings/embedding-pipeline.js');
+          await verifyPersistedEmbeddingRows(
+            executeQuery,
+            metadataVectorCount,
+            existingMeta.embeddingVectorIndexDigest!,
+          );
+        } catch (error) {
+          embeddingRowsValid = false;
+          log(
+            `Embedding rows could not be verified; rebuilding: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        } finally {
+          await closeLbug({ strict: true });
+        }
+      }
+      if (embeddingRowsValid) {
+        if (embeddingsEnabledForRun && existingMeta.embeddingCompletenessVersion !== 1) {
+          log(
+            'Embedding row digest matches, but this legacy index has no proof that every expected chunk was published.',
+          );
+        }
+        const projectName = await registerRepo(repoPath, existingMeta, {
+          name: options.registryName,
+        });
+        gcTelemetry?.stop();
+        return {
+          repoName: projectName,
+          repoPath,
+          stats: existingMeta.stats ?? {},
+          embeddingLifecycle: {
+            mode: embeddingLifecycleMode,
+            state: (existingMeta.stats?.embeddings ?? 0) > 0 ? 'available' : 'absent',
+            ...(embeddingsEnabledForRun
+              ? {
+                  completeness:
+                    existingMeta.embeddingCompletenessVersion === 1
+                      ? ('verified' as const)
+                      : ('legacy-unverified' as const),
+                }
+              : {}),
+          },
+          alreadyUpToDate: true,
+        };
+      }
     }
   }
 
@@ -1544,7 +1583,7 @@ export async function runFullAnalysis(
   }
 
   // ── Cache embeddings from existing index before rebuild ────────────
-  let cachedEmbeddingNodeIds = new Set<string>();
+  const cachedEmbeddingNodeIds = new Set<string>();
   let cachedEmbeddingCount = 0;
   let cachedEmbeddingSpoolDir: string | undefined;
   let cachedEmbeddingSpoolPath: string | undefined;
@@ -1559,10 +1598,7 @@ export async function runFullAnalysis(
     await fs.rm(spoolDir, { recursive: true, force: true });
   };
 
-  if (
-    metadataVectorCount > 0 &&
-    (!embeddingsEnabledForRun || !fsSync.existsSync(activeLbugPath))
-  ) {
+  if (metadataVectorCount > 0 && (!embeddingsEnabledForRun || !fsSync.existsSync(activeLbugPath))) {
     gcTelemetry?.stop();
     throw new Error(
       'Cannot preserve the indexed vectors: embedding analysis is disabled or the source vector database is missing.',
@@ -1986,6 +2022,7 @@ export async function runFullAnalysis(
     // ── Phase 4: Embeddings (90–98%) ──────────────────────────────────
     const stats = await getLbugStats();
     let embeddingSkipped = true;
+    let embeddingCompletenessVerified = false;
 
     if (embeddingsEnabledForRun) {
       const embeddableNodeCount = await countEmbeddableGraphNodes();
@@ -2043,6 +2080,10 @@ export async function runFullAnalysis(
         embeddingTextVersion: EMBEDDING_TEXT_VERSION,
         modelHash: process.env.ONTOINDEX_EMBEDDING_MODEL_HASH ?? existingMeta?.model_hash ?? '',
         headCommit: currentCommit,
+        repoPath,
+        modelId: getConfiguredEmbeddingModelId(),
+        revision: embeddingRevision,
+        verifyCompleteness: true,
       };
       const embeddingPipelineResult = await runEmbeddingPipeline(
         executeQuery,
@@ -2078,6 +2119,7 @@ export async function runFullAnalysis(
       if (embeddingPipelineResult?.vectorIndexDigest) {
         embeddingVectorIndexDigest = embeddingPipelineResult.vectorIndexDigest;
       }
+      embeddingCompletenessVerified = embeddingPipelineResult?.completenessVerified === true;
     }
 
     // ── Phase 5: Finalize (98–100%) ───────────────────────────────────
@@ -2204,8 +2246,13 @@ export async function runFullAnalysis(
                 mode: embeddingLifecycleMode,
                 state: 'available',
               };
+    if (embeddingCompletenessVerified) embeddingLifecycle.completeness = 'verified';
     const persistedModelHash =
-      process.env.ONTOINDEX_EMBEDDING_MODEL_HASH?.trim() || existingMeta?.model_hash?.trim();
+      process.env.ONTOINDEX_EMBEDDING_MODEL_HASH?.trim() ||
+      existingMeta?.model_hash?.trim() ||
+      (embeddingsEnabledForRun
+        ? `${getConfiguredEmbeddingModelId()}${embeddingRevision ? `@${embeddingRevision}` : ''}`
+        : undefined);
     // Single bounded pass over existing relationships; retains aggregate maps
     // only, never per-edge provenance. Reuses classifyGraphFactProvenance via
     // summarizeRelationshipDistributions with only relationType and confidence.
@@ -2299,6 +2346,7 @@ export async function runFullAnalysis(
       ...(persistedModelHash ? { model_hash: persistedModelHash } : {}),
       ...(embeddingCount > 0 && embeddingRevision ? { embedding_revision: embeddingRevision } : {}),
       ...(embeddingVectorIndexDigest !== undefined ? { embeddingVectorIndexDigest } : {}),
+      ...(embeddingCompletenessVerified ? { embeddingCompletenessVersion: 1 as const } : {}),
       ...(degradedFiles.size > 0
         ? (() => {
             const allEntries = [...degradedFiles.entries()].map(([filePath, data]) => ({

@@ -19,7 +19,7 @@ vi.mock('../../src/core/search/per-intent-ensemble.js', () => ({
 }));
 
 vi.mock('../../src/core/search/graph-traversal-rank.js', () => ({
-  graphTraversalRank: vi.fn(),
+  graphTraversalRankWithDiagnostics: vi.fn(),
 }));
 
 vi.mock('../../src/mcp/local/query-log.js', () => ({
@@ -71,7 +71,7 @@ import { bm25Search, semanticSearch } from '../../src/mcp/local/backend-query.js
 import { mergeSymbolsWithRRF } from '../../src/core/search/symbol-merge.js';
 import type { EnrichedSymbolRow } from '../../src/core/search/symbol-merge.js';
 import { applyEnsemble } from '../../src/core/search/per-intent-ensemble.js';
-import { graphTraversalRank } from '../../src/core/search/graph-traversal-rank.js';
+import { graphTraversalRankWithDiagnostics } from '../../src/core/search/graph-traversal-rank.js';
 import { getFileSkeleton } from '../../src/core/search/skeleton.js';
 import { appendQueryLog, queryLogEnabled } from '../../src/mcp/local/query-log.js';
 import { resolveTargetContext } from '../../src/mcp/shared/target-context.js';
@@ -92,7 +92,7 @@ const mockBm25Search = vi.mocked(bm25Search);
 const mockSemanticSearch = vi.mocked(semanticSearch);
 const mockMergeSymbolsWithRRF = vi.mocked(mergeSymbolsWithRRF);
 const mockApplyEnsemble = vi.mocked(applyEnsemble);
-const mockGraphTraversalRank = vi.mocked(graphTraversalRank);
+const mockGraphTraversalRank = vi.mocked(graphTraversalRankWithDiagnostics);
 const mockGetFileSkeleton = vi.mocked(getFileSkeleton);
 const mockAppendQueryLog = vi.mocked(appendQueryLog);
 const mockQueryLogEnabled = vi.mocked(queryLogEnabled);
@@ -167,7 +167,10 @@ describe('backend-search typed input', () => {
     mockExecuteParameterized.mockResolvedValue([]);
     mockBm25Search.mockResolvedValue({ results: [], ftsUsed: true });
     mockSemanticSearch.mockResolvedValue([]);
-    mockGraphTraversalRank.mockResolvedValue([]);
+    mockGraphTraversalRank.mockResolvedValue({
+      rows: [],
+      report: { queriesSucceeded: 1, queriesFailed: 0 },
+    } as any);
     mockMergeSymbolsWithRRF.mockImplementation((bm25Results, semanticResults, limit) =>
       mergedRows(
         [...(bm25Results as EnrichedSymbolRow[]), ...(semanticResults as EnrichedSymbolRow[])],
@@ -205,6 +208,8 @@ describe('backend-search typed input', () => {
 
   afterEach(() => {
     delete process.env.ONTOINDEX_VECTOR_BACKEND;
+    delete process.env.ONTOINDEX_GRAPH_RERANK;
+    delete process.env.ONTOINDEX_INTENT_WEIGHTS_JSON;
   });
 
   it.each([
@@ -256,6 +261,363 @@ describe('backend-search typed input', () => {
     expect(result).not.toHaveProperty('retrieval_diagnostics');
     expect(mockLoadAnnNeighborEdges).not.toHaveBeenCalled();
     expect(mockEmbedQuery).not.toHaveBeenCalled();
+  });
+
+  it('prioritizes an exact identifier and skips vector search only after finding it', async () => {
+    mockBm25Search.mockResolvedValue({ results: [symbolRow()], ftsUsed: true });
+    const result = (await query({ id: 'repo-1', repoPath: '/repo', lastCommit: 'abc123' } as any, {
+      query: 'CacheStore',
+      include_skeleton: false,
+      retrieval_diagnostics: true,
+    })) as any;
+    expect(mockSemanticSearch).not.toHaveBeenCalled();
+    expect(result.definitions[0].name).toBe('CacheStore');
+    expect(result.retrieval_diagnostics.embeddings).toMatchObject({
+      status: 'unknown',
+      reason: expect.stringContaining('skipped'),
+    });
+    expect(result.retrieval_diagnostics.lanes).toContainEqual(
+      expect.objectContaining({ name: 'vector', executed: false }),
+    );
+  });
+
+  it.each([
+    {
+      query: 'downstream',
+      intent: 'cross-file-impact' as const,
+      confidence: 0.85,
+      policy: undefined,
+      edges: ['IMPORTS', 'CALLS'],
+    },
+    {
+      query: 'downstream',
+      intent: 'cross-file-impact' as const,
+      confidence: 0.85,
+      policy: 'symbol-neighborhood',
+      edges: ['IMPORTS', 'CALLS'],
+    },
+    {
+      query: 'invokes',
+      intent: 'calls-of' as const,
+      confidence: 0.9,
+      policy: undefined,
+      edges: ['CALLS'],
+    },
+    {
+      query: 'invokes',
+      intent: 'calls-of' as const,
+      confidence: 0.9,
+      policy: 'symbol-neighborhood',
+      edges: ['CALLS'],
+    },
+  ])(
+    'runs an explicit single-word graph intent: $query',
+    async ({ query: text, intent, confidence, policy, edges }) => {
+      const seed = symbolRow();
+      mockClassifyIntent.mockReturnValue({ intent, confidence, matchedKeywords: [text] });
+      mockBm25Search.mockResolvedValue({ results: [seed], ftsUsed: true });
+      await query({ id: 'repo-1', repoPath: '/repo', lastCommit: 'abc123' } as any, {
+        query: text,
+        retrieval_policy: policy,
+        intent_ensemble: true,
+        include_skeleton: false,
+        retrieval_diagnostics: true,
+      });
+      expect(mockGraphTraversalRank).toHaveBeenCalledWith('repo-1', [seed], edges, 2, 50);
+    },
+  );
+
+  it('keeps an exact lexical match locked even when the classifier signals graph intent', async () => {
+    const seed = symbolRow({ name: 'downstream' });
+    mockClassifyIntent.mockReturnValue({
+      intent: 'cross-file-impact',
+      confidence: 0.85,
+      matchedKeywords: ['downstream'],
+    });
+    mockBm25Search.mockResolvedValue({ results: [seed], ftsUsed: true });
+    const result = (await query({ id: 'repo-1', repoPath: '/repo', lastCommit: 'abc123' } as any, {
+      query: 'downstream',
+      intent_ensemble: true,
+      include_skeleton: false,
+      retrieval_diagnostics: true,
+    })) as any;
+    expect(mockGraphTraversalRank).not.toHaveBeenCalled();
+    expect(result.definitions[0].name).toBe('downstream');
+    expect(result.retrieval_diagnostics.graph.status).toBe('skipped');
+  });
+
+  it('uses bounded graph traversal for agreed lexical and vector candidates regardless of language', async () => {
+    const seed = symbolRow();
+    mockClassifyIntent.mockReturnValue({
+      intent: 'nl-conceptual',
+      confidence: 0.5,
+      matchedKeywords: [],
+    });
+    mockBm25Search.mockResolvedValue({ results: [seed], ftsUsed: true });
+    mockSemanticSearch.mockResolvedValue([seed] as any);
+    await query({ id: 'repo-1', repoPath: '/repo', lastCommit: 'abc123' } as any, {
+      query: 'Как устроено хранение данных?',
+      intent_ensemble: true,
+      include_skeleton: false,
+      retrieval_diagnostics: true,
+    });
+    expect(mockGraphTraversalRank).toHaveBeenCalledWith(
+      'repo-1',
+      [seed],
+      ['IMPORTS', 'CALLS'],
+      1,
+      20,
+    );
+  });
+
+  it('distinguishes no reliable seeds, empty traversal and failed traversal', async () => {
+    mockClassifyIntent.mockReturnValue({
+      intent: 'nl-conceptual',
+      confidence: 0.5,
+      matchedKeywords: [],
+    });
+    const seed = symbolRow();
+    mockBm25Search.mockResolvedValue({ results: [seed], ftsUsed: true });
+    const params = {
+      query: 'explain CacheStore behavior',
+      intent_ensemble: true,
+      include_skeleton: false,
+      retrieval_diagnostics: true,
+    };
+    const repo = { id: 'repo-1', repoPath: '/repo', lastCommit: 'abc123' } as any;
+    const empty = (await query(repo, params)) as any;
+    expect(empty.retrieval_diagnostics.graph.status).toBe('empty');
+    mockGraphTraversalRank.mockResolvedValueOnce({
+      rows: [],
+      report: { queriesSucceeded: 0, queriesFailed: 1 },
+    } as any);
+    const failed = (await query(repo, params)) as any;
+    expect(failed.retrieval_diagnostics.graph.status).toBe('failed');
+    const noSeeds = (await query(repo, {
+      ...params,
+      query: 'unrelated natural language description',
+    })) as any;
+    expect(noSeeds.retrieval_diagnostics.graph.status).toBe('no-seeds');
+    expect(
+      noSeeds.retrieval_diagnostics.lanes.find((lane: any) => lane.name === 'graph').executed,
+    ).toBe(false);
+  });
+
+  it('does not use a nameless lexical result as a fallback graph seed', async () => {
+    mockClassifyIntent.mockReturnValue({
+      intent: 'nl-conceptual',
+      confidence: 0.5,
+      matchedKeywords: [],
+    });
+    mockBm25Search.mockResolvedValue({
+      results: [symbolRow({ name: undefined as any })],
+      ftsUsed: true,
+    });
+    const result = (await query({ id: 'repo-1', repoPath: '/repo', lastCommit: 'abc123' } as any, {
+      query: 'describe the process',
+      intent_ensemble: true,
+      include_skeleton: false,
+      retrieval_diagnostics: true,
+    })) as any;
+    expect(result.retrieval_diagnostics.graph.status).toBe('no-seeds');
+    expect(mockGraphTraversalRank).not.toHaveBeenCalled();
+  });
+
+  it('reports the graph contribution and changed merge positions', async () => {
+    const actual = await vi.importActual<
+      typeof import('../../src/core/search/per-intent-ensemble.js')
+    >('../../src/core/search/per-intent-ensemble.js');
+    mockApplyEnsemble.mockImplementation(actual.applyEnsemble);
+    mockClassifyIntent.mockReturnValue({
+      intent: 'nl-conceptual',
+      confidence: 0.5,
+      matchedKeywords: [],
+    });
+    const seed = symbolRow();
+    const other = symbolRow({ nodeId: 'n2', name: 'Other', filePath: 'src/other.ts' });
+    mockBm25Search.mockResolvedValue({ results: [seed, other], ftsUsed: true });
+    mockSemanticSearch.mockResolvedValue([seed, other] as any);
+    mockGraphTraversalRank.mockResolvedValue({
+      rows: [other],
+      report: { queriesSucceeded: 1, queriesFailed: 0 },
+    } as any);
+    const result = (await query({ id: 'repo-1', repoPath: '/repo', lastCommit: 'abc123' } as any, {
+      query: 'describe the process flow',
+      intent_ensemble: true,
+      include_skeleton: false,
+      retrieval_diagnostics: true,
+    })) as any;
+    expect(result.retrieval_diagnostics.graph).toMatchObject({
+      status: 'completed',
+      impacted: true,
+      nonzeroContributionCount: 1,
+    });
+    expect(result.retrieval_diagnostics.graph.candidates).toContainEqual({
+      id: 'n2',
+      contribution: expect.any(Number),
+      before: 2,
+      after: 1,
+    });
+  });
+
+  it('only reranks under the graph flag and reports the changed positions', async () => {
+    const seed = symbolRow({ nodeId: 'seed', name: 'Seed' });
+    const other = symbolRow({ nodeId: 'other', name: 'Other', filePath: 'src/other.ts' });
+    mockClassifyIntent.mockReturnValue({
+      intent: 'nl-conceptual',
+      confidence: 0.8,
+      matchedKeywords: [],
+    });
+    mockBm25Search.mockResolvedValue({ results: [seed, other], ftsUsed: true });
+    mockSemanticSearch.mockResolvedValue([seed, other] as any);
+    mockExecuteParameterized.mockImplementation(async (_repo, sql) =>
+      sql.includes('AS fromId') && sql.includes('WHERE n.id IN')
+        ? [{ fromId: 'seed', toId: 'other', edgeType: 'CALLS' }]
+        : [],
+    );
+    const repo = { id: 'repo-1', repoPath: '/repo', lastCommit: 'abc123' } as any;
+    const params = {
+      query: 'how does the feature work',
+      include_skeleton: false,
+      retrieval_diagnostics: true,
+    };
+    const baseline = (await query(repo, params)) as any;
+    expect(baseline.definitions[0].name).toBe('Seed');
+    expect(mockExecuteParameterized.mock.calls.some(([, sql]) => sql.includes('AS fromId'))).toBe(
+      false,
+    );
+    process.env.ONTOINDEX_GRAPH_RERANK = '1';
+    const result = (await query(repo, params)) as any;
+    expect(result.definitions[0].name).toBe('Other');
+    expect(result.retrieval_diagnostics.graph).toMatchObject({
+      status: 'completed',
+      impacted: true,
+    });
+    expect(result.retrieval_diagnostics.graph.candidates).toContainEqual(
+      expect.objectContaining({ id: 'other', before: 2, after: 1 }),
+    );
+  });
+
+  it('does not attribute an unreturned tail to graph reranking', async () => {
+    const actual = await vi.importActual<
+      typeof import('../../src/core/search/per-intent-ensemble.js')
+    >('../../src/core/search/per-intent-ensemble.js');
+    mockApplyEnsemble.mockImplementation(actual.applyEnsemble);
+    const rows = ['one', 'two', 'three', 'four'].map((name) =>
+      symbolRow({ nodeId: name, name, filePath: `src/${name}.ts` }),
+    );
+    mockClassifyIntent.mockReturnValue({
+      intent: 'calls-of',
+      confidence: 0.9,
+      matchedKeywords: ['who calls'],
+    });
+    mockBm25Search.mockResolvedValue({ results: rows, ftsUsed: true });
+    mockSemanticSearch.mockResolvedValue(rows as any);
+    mockGraphTraversalRank.mockResolvedValue({
+      rows: [rows[1]],
+      report: { queriesSucceeded: 1, queriesFailed: 0 },
+    } as any);
+    process.env.ONTOINDEX_GRAPH_RERANK = '1';
+    const result = (await query({ id: 'repo-1', repoPath: '/repo', lastCommit: 'abc123' } as any, {
+      query: 'who calls one',
+      intent_ensemble: true,
+      limit: 1,
+      max_symbols: 2,
+      include_skeleton: false,
+      retrieval_diagnostics: true,
+    })) as any;
+    expect(
+      result.retrieval_diagnostics.graph.candidates.every(
+        (candidate: any) => candidate.before !== 3 && candidate.before !== 4,
+      ),
+    ).toBe(true);
+  });
+
+  it('respects an explicit zero graph weight', async () => {
+    const seed = symbolRow({ nodeId: 'seed', name: 'Seed' });
+    mockClassifyIntent.mockReturnValue({
+      intent: 'calls-of',
+      confidence: 0.9,
+      matchedKeywords: ['who calls'],
+    });
+    mockBm25Search.mockResolvedValue({ results: [seed], ftsUsed: true });
+    process.env.ONTOINDEX_GRAPH_RERANK = '1';
+    process.env.ONTOINDEX_INTENT_WEIGHTS_JSON = JSON.stringify({ 'calls-of': { graph: 0 } });
+    await query({ id: 'repo-1', repoPath: '/repo', lastCommit: 'abc123' } as any, {
+      query: 'who calls seed',
+      intent_ensemble: true,
+      include_skeleton: false,
+      retrieval_diagnostics: true,
+    });
+    expect(mockExecuteParameterized.mock.calls.some(([, sql]) => sql.includes('AS fromId'))).toBe(
+      false,
+    );
+  });
+
+  it.each([false, true])(
+    'warns without diagnostics when graph reranking fails (partial=%s)',
+    async (partial) => {
+      const seed = symbolRow({ nodeId: 'cache', name: 'cache' });
+      mockClassifyIntent.mockReturnValue({
+        intent: 'nl-conceptual',
+        confidence: 0.8,
+        matchedKeywords: [],
+      });
+      mockBm25Search.mockResolvedValue({ results: [seed], ftsUsed: true });
+      mockSemanticSearch.mockResolvedValue([seed] as any);
+      mockExecuteParameterized.mockImplementation(async (_repo, sql) => {
+        if (sql.includes('AS fromId') && (!partial || sql.includes('WHERE n.id IN'))) {
+          throw new Error('private database details /private/path');
+        }
+        return [];
+      });
+      const repo = { id: 'repo-1', repoPath: '/repo', lastCommit: 'abc123' } as any;
+      const params = {
+        query: 'how does cache work',
+        include_skeleton: false,
+        intent_ensemble: false,
+      };
+      const baseline = (await query(repo, params)) as any;
+      expect(baseline.warning ?? '').not.toContain('Graph reranking');
+      process.env.ONTOINDEX_GRAPH_RERANK = '1';
+      const result = (await query(repo, params)) as any;
+      expect(result.definitions.map((item: any) => item.name)).toEqual(
+        baseline.definitions.map((item: any) => item.name),
+      );
+      expect(result.warning).toContain(
+        partial ? 'Graph reranking partially unavailable' : 'Graph reranking unavailable',
+      );
+      expect(result.warning).not.toContain('private');
+      expect(result).not.toHaveProperty('retrieval_diagnostics');
+    },
+  );
+
+  it('falls back to vector search when an exact query has no exact lexical hit', async () => {
+    mockBm25Search.mockResolvedValue({ results: [symbolRow({ name: 'Another' })], ftsUsed: true });
+    mockSemanticSearch.mockImplementation(async (_repo, _query, _limit, _model, report) => {
+      report?.({ status: 'available' });
+      return [];
+    });
+    const result = (await query({ id: 'repo-1', repoPath: '/repo', lastCommit: 'abc123' } as any, {
+      query: 'CacheStore',
+      include_skeleton: false,
+      retrieval_diagnostics: true,
+    })) as any;
+    expect(mockSemanticSearch).toHaveBeenCalledOnce();
+    expect(result.retrieval_diagnostics.embeddings.status).toBe('available');
+    expect(result.retrieval_diagnostics.lanes).toContainEqual(
+      expect.objectContaining({ name: 'vector', executed: true }),
+    );
+  });
+
+  it('does not treat an excluded exact match as a reason to skip vector search', async () => {
+    mockBm25Search.mockResolvedValue({ results: [symbolRow()], ftsUsed: true });
+    await query({ id: 'repo-1', repoPath: '/repo', lastCommit: 'abc123' } as any, {
+      query: 'CacheStore',
+      include_skeleton: false,
+      exclude_paths: ['src/core'],
+    });
+    expect(mockSemanticSearch).toHaveBeenCalledOnce();
   });
 
   it('surfaces embedding revision mismatches through the public search path', async () => {
@@ -607,7 +969,10 @@ describe('backend-search typed input', () => {
       matchedKeywords: [],
     });
     mockBm25Search.mockResolvedValue({ results: [seedRow], ftsUsed: true });
-    mockGraphTraversalRank.mockResolvedValue([graphHit]);
+    mockGraphTraversalRank.mockResolvedValue({
+      rows: [graphHit],
+      report: { queriesSucceeded: 1, queriesFailed: 0 },
+    } as any);
 
     const result = await query({ id: 'repo-1', repoPath: '/repo', lastCommit: 'abc123' } as any, {
       typedQuery: {
@@ -636,7 +1001,10 @@ describe('backend-search typed input', () => {
       matchedKeywords: [],
     });
     mockBm25Search.mockResolvedValue({ results: [seedRow], ftsUsed: true });
-    mockGraphTraversalRank.mockResolvedValue([]);
+    mockGraphTraversalRank.mockResolvedValue({
+      rows: [],
+      report: { queriesSucceeded: 1, queriesFailed: 0 },
+    } as any);
 
     const result = await query({ id: 'repo-1', repoPath: '/repo', lastCommit: 'abc123' } as any, {
       typedQuery: {

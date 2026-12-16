@@ -334,6 +334,10 @@ export async function semanticSearch(
   query: string,
   limit: number,
   intentModelOverride?: string,
+  onStatus?: (status: {
+    status: 'available' | 'unavailable' | 'degraded';
+    reason?: string;
+  }) => void,
 ): Promise<SymbolSearchResult[]> {
   try {
     // Check if embedding table exists before loading the model. Use an existence
@@ -342,7 +346,10 @@ export async function semanticSearch(
       repo.id,
       `MATCH (e:${EMBEDDING_TABLE_NAME}) RETURN e.nodeId AS nodeId LIMIT 1`,
     );
-    if (!tableCheck.length) return [];
+    if (!tableCheck.length) {
+      onStatus?.({ status: 'unavailable', reason: 'No indexed embeddings.' });
+      return [];
+    }
 
     const { loadMeta } = await import('../../storage/repo-manager.js');
     const meta = await loadMeta(repo.storagePath ?? repo.id);
@@ -409,6 +416,8 @@ export async function semanticSearch(
       vectorPlan.fetchRows as Parameters<typeof collectBestChunks>[1],
     );
 
+    onStatus?.({ status: 'available' });
+
     if (bestChunks.size === 0) return [];
 
     const results: SymbolSearchResult[] = [];
@@ -445,6 +454,10 @@ export async function semanticSearch(
     return results;
   } catch (err) {
     if (err instanceof EmbeddingRevisionMismatchError) throw err;
+    onStatus?.({
+      status: isExpectedEmbeddingUnavailableError(err) ? 'unavailable' : 'degraded',
+      reason: err instanceof Error ? err.message : String(err),
+    });
     // Expected when embeddings are disabled — fall back to BM25-only.
     // Unexpected vector/DB/model errors are logged so degraded search is visible.
     if (!isExpectedEmbeddingUnavailableError(err)) {

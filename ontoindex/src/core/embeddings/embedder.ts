@@ -17,6 +17,7 @@ if (!process.env.ORT_LOG_LEVEL) {
 import { DEFAULT_EMBEDDING_CONFIG, type EmbeddingConfig, type ModelProgress } from './types.js';
 import { isHttpMode, getHttpDimensions, httpEmbed } from './http-client.js';
 import { isCudaAvailable } from './cuda-probe.js';
+import { createRequire } from 'node:module';
 
 interface FeatureExtractionPipeline {
   (
@@ -33,7 +34,28 @@ interface FeatureExtractionPipeline {
 let embedderInstance: FeatureExtractionPipeline | null = null;
 let isInitializing = false;
 let initPromise: Promise<FeatureExtractionPipeline> | null = null;
-let currentDevice: 'dml' | 'cuda' | 'cpu' | 'wasm' | null = null;
+type Device = 'dml' | 'cuda' | 'coreml' | 'cpu' | 'wasm';
+let currentDevice: Device | null = null;
+let activeIdentity: string | null = null;
+let activeConfig: EmbeddingConfig | null = null;
+
+function hasCoreMLProvider(): boolean {
+  if (process.platform !== 'darwin') return false;
+  try {
+    const require = createRequire(import.meta.url);
+    const transformerRequire = createRequire(require.resolve('@huggingface/transformers'));
+    const ort = transformerRequire('onnxruntime-node') as {
+      listSupportedBackends?: () => Array<{ name: string; bundled: boolean }>;
+    };
+    return (
+      ort
+        .listSupportedBackends?.()
+        .some((backend) => backend.name === 'coreml' && backend.bundled) ?? false
+    );
+  } catch {
+    return false;
+  }
+}
 
 /**
  * Progress callback type for model loading
@@ -44,7 +66,7 @@ type FeatureExtractionPipelineFactory = (
   task: 'feature-extraction',
   model: string,
   options: {
-    device: 'dml' | 'cuda' | 'cpu' | 'wasm';
+    device: Device;
     dtype: 'fp32';
     revision?: string;
     progress_callback?: (data: unknown) => void;
@@ -95,7 +117,7 @@ const optionalNumber = (value: unknown): number | undefined =>
 /**
  * Get the current device being used for inference
  */
-const getCurrentDevice = (): 'dml' | 'cuda' | 'cpu' | 'wasm' | null => currentDevice;
+const getCurrentDevice = (): Device | null => currentDevice;
 
 /**
  * Initialize the embedding model
@@ -109,7 +131,7 @@ const getCurrentDevice = (): 'dml' | 'cuda' | 'cpu' | 'wasm' | null => currentDe
 export const initEmbedder = async (
   onProgress?: ModelProgressCallback,
   config: Partial<EmbeddingConfig> = {},
-  forceDevice?: 'dml' | 'cuda' | 'cpu' | 'wasm',
+  forceDevice?: Device,
 ): Promise<FeatureExtractionPipeline> => {
   if (isHttpMode()) {
     throw new Error(
@@ -118,6 +140,17 @@ export const initEmbedder = async (
     );
   }
 
+  const finalConfig = { ...DEFAULT_EMBEDDING_CONFIG, ...config };
+  const identity = JSON.stringify([
+    finalConfig.modelId,
+    process.env.ONTOINDEX_EMBEDDING_REVISION ?? '',
+    finalConfig.dimensions,
+  ]);
+  if ((embedderInstance || isInitializing) && activeIdentity !== identity) {
+    throw new Error(
+      'Embedding model identity differs from the initialized model; dispose it before changing model or revision.',
+    );
+  }
   // Return existing instance if available
   if (embedderInstance) {
     return embedderInstance;
@@ -129,14 +162,21 @@ export const initEmbedder = async (
   }
 
   isInitializing = true;
+  activeIdentity = identity;
+  activeConfig = finalConfig;
 
-  const finalConfig = { ...DEFAULT_EMBEDDING_CONFIG, ...config };
   // On Windows, use DirectML for GPU acceleration (via DirectX12)
   // CUDA is only available on Linux x64 with onnxruntime-node
   // Probe for CUDA first — ONNX Runtime crashes (uncatchable native error)
   // if we attempt CUDA without the required shared libraries
   const isWindows = process.platform === 'win32';
-  const gpuDevice = isWindows ? 'dml' : isCudaAvailable() ? 'cuda' : 'cpu';
+  const gpuDevice = isWindows
+    ? 'dml'
+    : hasCoreMLProvider()
+      ? 'coreml'
+      : isCudaAvailable()
+        ? 'cuda'
+        : 'cpu';
   const requestedDevice =
     forceDevice || (finalConfig.device === 'auto' ? gpuDevice : finalConfig.device);
 
@@ -174,8 +214,8 @@ export const initEmbedder = async (
 
       // Try GPU first if auto, fall back to CPU
       // Windows: dml (DirectML/DirectX12), Linux: cuda
-      const devicesToTry: Array<'dml' | 'cuda' | 'cpu' | 'wasm'> =
-        requestedDevice === 'dml' || requestedDevice === 'cuda'
+      const devicesToTry: Device[] =
+        requestedDevice === 'dml' || requestedDevice === 'cuda' || requestedDevice === 'coreml'
           ? [requestedDevice, 'cpu']
           : [requestedDevice as 'cpu' | 'wasm'];
 
@@ -191,17 +231,37 @@ export const initEmbedder = async (
             console.log('🔧 Using WASM backend (slower)...');
           }
 
-          embedderInstance = await createFeatureExtractionPipeline(
+          const candidate = await createFeatureExtractionPipeline(
             'feature-extraction',
             finalConfig.modelId,
             {
               device: device,
               dtype: 'fp32',
-              ...(process.env.ONTOINDEX_EMBEDDING_REVISION ? { revision: process.env.ONTOINDEX_EMBEDDING_REVISION } : {}),
+              ...(process.env.ONTOINDEX_EMBEDDING_REVISION
+                ? { revision: process.env.ONTOINDEX_EMBEDDING_REVISION }
+                : {}),
               progress_callback: progressCallback,
               session_options: { logSeverityLevel: 3 },
             },
           );
+          try {
+            if (device !== 'cpu' && device !== 'wasm') {
+              const probe = await candidate('embedding provider check', {
+                pooling: 'mean',
+                normalize: true,
+              });
+              if (
+                probe.data.length !== finalConfig.dimensions ||
+                !Array.from(probe.data).every(Number.isFinite)
+              ) {
+                throw new Error('Embedding provider returned an invalid probe vector');
+              }
+            }
+          } catch (error) {
+            await candidate.dispose?.();
+            throw error;
+          }
+          embedderInstance = candidate;
           currentDevice = device;
 
           if (isDev) {
@@ -233,6 +293,8 @@ export const initEmbedder = async (
       isInitializing = false;
       initPromise = null;
       embedderInstance = null;
+      activeIdentity = null;
+      activeConfig = null;
       throw error;
     } finally {
       isInitializing = false;
@@ -287,12 +349,7 @@ export const embedText = async (text: string): Promise<Float32Array> => {
     return vec;
   }
 
-  const embedder = getEmbedder();
-
-  const result = await embedder(text, {
-    pooling: 'mean',
-    normalize: true,
-  });
+  const result = await runInference(text);
 
   // Result is a Tensor, convert to Float32Array
   return new Float32Array(result.data as ArrayLike<number>);
@@ -314,18 +371,15 @@ export const embedBatch = async (texts: string[]): Promise<Float32Array[]> => {
     return httpEmbed(texts);
   }
 
-  const embedder = getEmbedder();
-
-  // Process batch
-  const result = await embedder(texts, {
-    pooling: 'mean',
-    normalize: true,
-  });
+  const result = await runInference(texts);
 
   // Result shape is [batch_size, dimensions]
   // Need to split into individual vectors
   const data = result.data as ArrayLike<number>;
-  const dimensions = DEFAULT_EMBEDDING_CONFIG.dimensions;
+  const dimensions = activeConfig?.dimensions ?? DEFAULT_EMBEDDING_CONFIG.dimensions;
+  if (data.length !== texts.length * dimensions || !Array.from(data).every(Number.isFinite)) {
+    throw new Error('Embedding model returned an invalid batch');
+  }
   const embeddings: Float32Array[] = [];
 
   for (let i = 0; i < texts.length; i++) {
@@ -360,5 +414,41 @@ export const disposeEmbedder = async (): Promise<void> => {
     }
     embedderInstance = null;
     initPromise = null;
+    currentDevice = null;
+    activeIdentity = null;
+    activeConfig = null;
   }
 };
+
+async function runInference(input: string | string[]): Promise<{ data: ArrayLike<number> }> {
+  const run = async (pipeline: FeatureExtractionPipeline) => {
+    const result = await pipeline(input, { pooling: 'mean', normalize: true });
+    const count = Array.isArray(input) ? input.length : 1;
+    const dimensions = activeConfig?.dimensions ?? DEFAULT_EMBEDDING_CONFIG.dimensions;
+    if (
+      result.data.length !== count * dimensions ||
+      !Array.from(result.data).every(Number.isFinite)
+    ) {
+      throw new Error('Embedding model returned an invalid batch');
+    }
+    return result;
+  };
+  try {
+    return await run(getEmbedder());
+  } catch (error) {
+    if (!currentDevice || currentDevice === 'cpu' || currentDevice === 'wasm' || !activeConfig)
+      throw error;
+    const config = activeConfig;
+    const identity = JSON.stringify([
+      config.modelId,
+      process.env.ONTOINDEX_EMBEDDING_REVISION ?? '',
+      config.dimensions,
+    ]);
+    if (identity !== activeIdentity)
+      throw new Error('Embedding model identity changed before CPU fallback.', { cause: error });
+    console.warn(`Embedding ${currentDevice} inference failed; retrying on CPU.`);
+    await disposeEmbedder();
+    const cpu = await initEmbedder(undefined, config, 'cpu');
+    return run(cpu);
+  }
+}

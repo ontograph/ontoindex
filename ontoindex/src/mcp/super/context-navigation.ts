@@ -13,10 +13,12 @@ type Intent = 'bugfix' | 'feature' | 'refactor' | 'review' | 'diagnostic' | 'unk
 type Node = { uid: string; name?: string; path?: string; line?: number };
 type Edge = { from: Node; to: Node; type: string };
 type Check = {
-  kind: 'condition' | 'alternative' | 'error';
+  kind: 'condition' | 'alternative' | 'error' | 'scenario';
   path: string;
   line: number;
   text: string;
+  verification?: 'unverified';
+  source?: 'caller';
 };
 
 const str = (v: unknown): string => (typeof v === 'string' ? v : '');
@@ -25,7 +27,7 @@ const positiveLine = (v: unknown): number | undefined =>
 const record = (v: unknown): Item | undefined =>
   v !== null && typeof v === 'object' && !Array.isArray(v) ? (v as Item) : undefined;
 
-function taskIntent(query: string): Intent {
+export function taskIntent(query: string): Intent {
   const q = query.toLowerCase();
   const words = q.match(/[\p{L}\p{N}_]+/gu) || [];
   const has = (pattern: RegExp) => words.some((word) => pattern.test(word));
@@ -156,33 +158,60 @@ function graphPaths(input: Input): Edge[][] {
 
 function checksFor(input: Input, intent: Intent): Check[] {
   const found: Check[] = [];
+  const callers = new Set(
+    graphPaths(input)
+      .flat()
+      .map((edge) => edge.from.uid),
+  );
   for (const excerpt of input.excerpts.slice(0, 80)) {
     const path = str(excerpt.path) || str(excerpt.filePath);
     const start = positiveLine(excerpt.startLine);
     if (!path || !start || typeof excerpt.content !== 'string') continue;
     const lines = excerpt.content.split('\n').slice(0, 100);
+    const isTest = input.tests.some((test) => test.path === path);
     for (let i = 0; i < lines.length; i++) {
       const numbered = /^\s*(\d+):\s?(.*)$/.exec(lines[i]);
       const line = numbered ? Number(numbered[1]) : start + i;
       const text = (numbered ? numbered[2] : lines[i]).trim();
       if (!Number.isSafeInteger(line) || line < 1 || !text || /^(\/\/|\*|#)/.test(text)) continue;
-      const kind = /\b(throw|catch|raise|panic|error|fail(?:ed|ure)?|reject)\b/i.test(text)
-        ? 'error'
-        : /\b(else|otherwise|fallback|default)\b/i.test(text)
-          ? 'alternative'
-          : /\b(if|unless|when|case|assert|guard)\b|\?\?/i.test(text)
-            ? 'condition'
-            : undefined;
-      if (kind) found.push({ kind, path, line, text: text.slice(0, 180) });
+      const kind =
+        isTest &&
+        /\b(?:it|test|describe)\s*\(\s*['"`]|\b(?:expect|assert(?:Equal|Equals|True|False|Throws)?)\s*\(/i.test(
+          text,
+        )
+          ? 'scenario'
+          : /\b(throw|catch|raise|panic|error|fail(?:ed|ure)?|reject)\b/i.test(text)
+            ? 'error'
+            : /\b(else|otherwise|fallback|default)\b/i.test(text)
+              ? 'alternative'
+              : /\b(if|unless|when|case|assert|guard)\b|\?\?/i.test(text)
+                ? 'condition'
+                : undefined;
+      const caller = input.symbols.some(
+        (symbol) =>
+          callers.has(str(symbol.uid)) &&
+          symbol.path === path &&
+          Number(symbol.startLine) <= line &&
+          Number(symbol.endLine) >= line,
+      );
+      if (kind)
+        found.push({
+          kind,
+          path,
+          line,
+          text: text.slice(0, 180),
+          ...(kind === 'scenario' ? { verification: 'unverified' as const } : {}),
+          ...(caller ? { source: 'caller' as const } : {}),
+        });
     }
   }
   const weights: Record<Intent, Check['kind'][]> = {
-    bugfix: ['error', 'alternative', 'condition'],
-    diagnostic: ['error', 'condition', 'alternative'],
-    feature: ['condition', 'alternative', 'error'],
-    refactor: ['alternative', 'condition', 'error'],
-    review: ['condition', 'error', 'alternative'],
-    unknown: ['condition', 'error', 'alternative'],
+    bugfix: ['scenario', 'error', 'alternative', 'condition'],
+    diagnostic: ['scenario', 'error', 'condition', 'alternative'],
+    feature: ['scenario', 'condition', 'alternative', 'error'],
+    refactor: ['scenario', 'alternative', 'condition', 'error'],
+    review: ['scenario', 'condition', 'error', 'alternative'],
+    unknown: ['scenario', 'condition', 'error', 'alternative'],
   };
   const seen = new Set<string>();
   return found

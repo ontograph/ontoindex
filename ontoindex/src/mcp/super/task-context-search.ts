@@ -3,6 +3,8 @@ import { promisify } from 'node:util';
 import path from 'node:path';
 import fs from 'node:fs/promises';
 import { countContext } from './context-perf.js';
+import { implementationWindow, type ImplementationWindow } from './context-window.js';
+import { handlerWindow, possibleCall } from './context-call-site.js';
 
 const exec = promisify(execFile);
 const STOP = new Set(
@@ -122,6 +124,10 @@ interface Match {
   anchorLine?: number;
 }
 export interface TaskSearchResult {
+  window?: ImplementationWindow;
+  alternative?: ImplementationWindow;
+  handler?: ImplementationWindow;
+  invocation?: ReturnType<typeof possibleCall>;
   files: Match[];
   tests: Match[];
   warnings: string[];
@@ -134,6 +140,7 @@ export async function searchTaskFiles(
   query: string,
   commit?: string,
   safePath: (value: string) => boolean = () => true,
+  adaptive = true,
 ): Promise<TaskSearchResult> {
   const terms = expandedTaskSearchTerms(query);
   const longQuery = taskSearchTerms(query).length === 20;
@@ -180,19 +187,55 @@ export async function searchTaskFiles(
     return pending;
   };
   let paths: string[];
+  let largeSnapshot = false;
+  let namesOnly = false;
   try {
     const gitRoot = (await run(['rev-parse', '--show-toplevel'])).trim();
     if ((await fs.realpath(gitRoot)) !== (await fs.realpath(root)))
       throw new Error('Git root differs from the requested repository root');
-    const raw = commit
-      ? await run(['ls-tree', '-r', '--name-only', '-z', commit])
-      : await run(['ls-files', '-co', '--exclude-standard', '-z']);
-    const deleted = new Set(commit ? [] : (await run(['ls-files', '--deleted', '-z'])).split('\0'));
+    const [raw, removed] = await Promise.all([
+      commit
+        ? run(['ls-tree', '-r', '-l', '-z', commit]).catch((error) => {
+            if ((error as { code?: string }).code !== 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER')
+              throw error;
+            largeSnapshot = true;
+            namesOnly = true;
+            return run(['ls-tree', '-r', '--name-only', '-z', commit]);
+          })
+        : run(['ls-files', '-co', '--exclude-standard', '-z']),
+      commit ? '' : run(['ls-files', '--deleted', '-z']),
+    ]);
+    const deleted = new Set(removed.split('\0'));
+    const listed =
+      commit && !namesOnly
+        ? raw
+            .split('\0')
+            .map((entry) => {
+              const tab = entry.indexOf('\t');
+              if (tab < 0) return '';
+              const metadata = entry.slice(0, tab).trim().split(/\s+/);
+              if (Number(metadata[3]) > 4 * 1024 * 1024) largeSnapshot = true;
+              return entry.slice(tab + 1);
+            })
+            .join('\0')
+        : raw;
     paths = [
       ...new Set(
-        raw.split('\0').filter((file) => Boolean(file) && safePath(file) && !deleted.has(file)),
+        listed.split('\0').filter((file) => Boolean(file) && safePath(file) && !deleted.has(file)),
       ),
     ];
+    if (!commit) {
+      let next = 0;
+      await Promise.all(
+        Array.from({ length: 32 }, async () => {
+          while (next < paths.length && !largeSnapshot) {
+            const file = paths[next++];
+            const stat = await fs.lstat(path.join(root, file)).catch(() => undefined);
+            if (stat && stat.size > 4 * 1024 * 1024) largeSnapshot = true;
+          }
+        }),
+      );
+    }
   } catch (error) {
     return {
       files: [],
@@ -208,10 +251,14 @@ export async function searchTaskFiles(
   // A location is a hint, never a source receipt. The caller must re-read
   // and validate the window against its own snapshot before showing it.
   const anchors = new Map<string, number>();
-  const prefetch = async (needles: string[], collectAnchors = false) => {
+  // Offsets into the existing, size-limited grep response. Only rescore
+  // shortlisted files, and never expose grep output as source.
+  let grepOutput = '';
+  const spans = new Map<string, { start: number; end: number }>();
+  const prefetch = async (needles: string[], collectAnchors = false, restrictPaths?: string[]) => {
     // Only batch needles whose attribution we can reproduce with ASCII folding.
     const unique = [...new Set(needles)].filter(
-      (n) => !lookups.has(n) && /^[a-zA-Z0-9_]+$/.test(n),
+      (n) => (restrictPaths || !lookups.has(n)) && /^[a-zA-Z0-9_.-]+$/.test(n),
     );
     if (unique.length < 2) return;
     const folded = unique.map((needle) => [needle, needle.toLowerCase()] as const);
@@ -229,11 +276,17 @@ export async function searchTaskFiles(
         ...unique.flatMap((n) => ['-e', n]),
         ...(commit ? [commit] : []),
         '--',
+        ...(restrictPaths ?? []),
       ]);
       const found = new Map(unique.map((n) => [n, new Set<string>()]));
       // Stream records from the bounded stdout string. A binary diagnostic or
       // an ambiguous encoding must never be treated as an empty match set.
       const best = new Map<string, { line: number; score: number }>();
+      const clusters = new Map<string, { line: number; score: number }>();
+      // git grep emits each file in line order. Prefer clusters of distinct
+      // terms over isolated declarations, without another filesystem scan.
+      let previousFile = '';
+      const recent = new Map<string, number>();
       let start = 0;
       while (start < raw.length) {
         const end = raw.indexOf('\n', start);
@@ -246,28 +299,62 @@ export async function searchTaskFiles(
             ? match[1].slice(commit.length + 1)
             : match[1];
         const line = match[3].toLowerCase();
+        const number = Number(match[2]);
+        const candidate =
+          collectAnchors &&
+          line.length <= 2048 &&
+          !/^\s*(?:\/\/|\/\*|\*|#|import\b|from\s+\S+\s+import\b)/.test(line);
+        if (collectAnchors) {
+          const span = spans.get(file);
+          if (span) span.end = end + 1;
+          else spans.set(file, { start: end - match[0].length, end: end + 1 });
+        }
+        if (previousFile !== file) {
+          recent.clear();
+          previousFile = file;
+        }
         let hits = 0;
         for (const [needle, term] of folded) {
           if (!line.includes(term)) continue;
           found.get(needle)!.add(file);
+          if (candidate) recent.set(term, number);
           hits++;
         }
         if (!hits) return;
-        if (
-          collectAnchors &&
-          line.length <= 2048 &&
-          !/^\s*(?:\/\/|\/\*|\*|#|import\b|from\s+\S+\s+import\b)/.test(line)
-        ) {
-          const score =
-            hits * 2 + Number(/\b(?:return|throw|if|function|def|fn|func|await)\b|=>/.test(line));
-          if (score > (best.get(file)?.score ?? 0))
-            best.set(file, { line: Number(match[2]), score });
+        if (candidate) {
+          for (const [term, position] of recent) if (number - position > 6) recent.delete(term);
+          // The prefix already has its own sample. Only promote a cluster
+          // beyond it, and only at an implementation or control-flow line.
+          const behavior = /\b(?:return|throw|if|function|def|fn|func|await)\b|=>/.test(line);
+          const cluster = number > 200 && behavior ? Math.max(0, recent.size - hits) : 0;
+          const score = hits * 2 + Number(behavior);
+          if (score > (best.get(file)?.score ?? 0)) best.set(file, { line: number, score });
+          const boosted = score + cluster * 2;
+          if (cluster && boosted > (clusters.get(file)?.score ?? 0))
+            clusters.set(file, { line: number, score: boosted });
         }
       }
-      for (const [file, hint] of best) anchors.set(file, hint.line);
-      for (const [needle, files] of found) lookups.set(needle, Promise.resolve(files));
+      if (collectAnchors) grepOutput = raw;
+      for (const [file, hint] of best) {
+        const cluster = clusters.get(file);
+        // Keep the original center if the same +/-8 line sample already
+        // covers the cluster. Recentring can lose the enclosing declaration.
+        anchors.set(
+          file,
+          // Multiple terms on a single line are stronger evidence than
+          // unrelated hits spread across several neighboring statements.
+          cluster &&
+            hint.score < 4 &&
+            cluster.score > hint.score &&
+            Math.abs(cluster.line - hint.line) > 8
+            ? cluster.line
+            : hint.line,
+        );
+      }
+      if (!restrictPaths)
+        for (const [needle, files] of found) lookups.set(needle, Promise.resolve(files));
     } catch (error) {
-      if ((error as { code?: number }).code === 1)
+      if (!restrictPaths && (error as { code?: number }).code === 1)
         for (const needle of unique) lookups.set(needle, Promise.resolve(new Set()));
       // Other failures retain the per-needle warnings and timeout behavior.
     }
@@ -278,7 +365,7 @@ export async function searchTaskFiles(
   const identifiers = [
     ...new Set(words.filter((word) => /[a-z\d][A-Z]|_/.test(word) && word.length >= 4)),
   ].slice(0, 8);
-  await prefetch([...terms.map(stem), ...identifiers], true);
+  if (!largeSnapshot) await prefetch([...terms.map(stem), ...identifiers], true);
   for (let offset = 0; offset < terms.length; offset += 4) {
     await Promise.all(
       terms.slice(offset, offset + 4).map(async (term) => {
@@ -353,6 +440,18 @@ export async function searchTaskFiles(
   const isTest = (file: string) =>
     /(^|\/)(?:test|tests|spec|specs)(\/|$)|\.(?:test|spec)\.[^/]+$/i.test(file);
   const files = scored.filter((item) => !isTest(item.path));
+  if (largeSnapshot && files.length) {
+    const finalists = files.slice(0, 40);
+    await prefetch(
+      [...terms.map(stem), ...identifiers],
+      true,
+      finalists.map((file) => `:(literal)${file.path}`),
+    );
+    for (const file of finalists) {
+      const anchor = anchors.get(file.path);
+      if (anchor !== undefined) file.anchorLine = anchor;
+    }
+  }
   const sourceNames = [
     ...new Set(
       files
@@ -364,7 +463,7 @@ export async function searchTaskFiles(
   const testMatches = new Map(
     scored.filter((item) => isTest(item.path)).map((item) => [item.path, item]),
   );
-  await prefetch(sourceNames);
+  if (!largeSnapshot) await prefetch(sourceNames);
   for (const sourceName of sourceNames) {
     let references = new Set<string>();
     try {
@@ -402,5 +501,46 @@ export async function searchTaskFiles(
     warnings.push(
       `Independent search omitted ${Math.max(0, files.length - 40)} file and ${Math.max(0, tests.length - 30)} test candidates after ranking.`,
     );
-  return { files: files.slice(0, 40), tests: tests.slice(0, 30), warnings, terms };
+  function* matchingLines(file: string) {
+    const span = spans.get(file);
+    if (!span) return;
+    const records = grepOutput.slice(span.start, span.end);
+    for (const match of records.matchAll(/([^\0\n]+)\0(\d+)\0([^\n]*)\n/g)) {
+      if (match[1] !== (commit ? commit + ':' + file : file)) continue;
+      yield { line: Number(match[2]), text: match[3] };
+    }
+  }
+  const finalists = files.slice(0, 40);
+  const shortlist: ImplementationWindow[] = [];
+  let window = grepOutput
+    ? implementationWindow(finalists, terms, query, matchingLines, adaptive ? shortlist : undefined)
+    : undefined;
+  // Rarity helps choose a file. Inside the selected file, an exact code
+  // identifier should not lose to incidental words rare in other files.
+  const selected = finalists.find((file) => file.path === window?.path);
+  if (selected?.exactIdentifiers?.length) {
+    window = implementationWindow([selected], terms, query, matchingLines) ?? window;
+  }
+  const handler = window && handlerWindow(window, query, matchingLines(window.path));
+  return {
+    files: finalists,
+    tests: tests.slice(0, 30),
+    warnings,
+    terms,
+    ...(window ? { window } : {}),
+    ...(shortlist.length && !selected?.exactIdentifiers?.length && !handler
+      ? { alternative: shortlist[0] }
+      : {}),
+    ...(handler
+      ? { handler }
+      : window
+        ? {
+            invocation: possibleCall(
+              window,
+              finalists.map((f) => f.path),
+              matchingLines,
+            ),
+          }
+        : {}),
+  };
 }

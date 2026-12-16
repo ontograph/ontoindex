@@ -46,6 +46,8 @@ import {
 } from '../lbug/schema.js';
 import { loadVectorExtension } from '../lbug/lbug-adapter.js';
 import type { ExistingEmbeddingHashEntry } from '../lbug/lbug-adapter.js';
+import { openEmbeddingCache } from './durable-cache.js';
+import { isHttpMode } from './http-client.js';
 
 const isDev = process.env.NODE_ENV === 'development';
 
@@ -62,6 +64,10 @@ type EmbeddingCheckpointOptions = {
   embeddingTextVersion: string;
   modelHash: string;
   headCommit: string;
+  repoPath?: string;
+  modelId?: string;
+  revision?: string;
+  verifyCompleteness?: boolean;
 };
 
 type EmbeddingCheckpointState = {
@@ -73,12 +79,6 @@ type EmbeddingCheckpointState = {
   lastCompletedNodeId: string;
   insertedRows: number;
   updatedAt: string;
-};
-
-type EmbeddingCheckpointCursor = {
-  currentLabel: string;
-  lastCompletedNodeId: string;
-  insertedRows: number;
 };
 
 /**
@@ -175,6 +175,7 @@ export interface EmbeddingPipelineResult {
   vectorIndexDigest?: string;
   didRebuildVectorIndex: boolean;
   vectorIndexReady: boolean;
+  completenessVerified?: boolean;
 }
 
 type EmbeddingRowDigestState =
@@ -233,34 +234,6 @@ const toVectorProbeLiteral = (): string =>
 
 const escapeCypherStringLiteral = (value: string): string => {
   return value.replace(/\\/g, '\\\\').replace(/'/g, "''");
-};
-
-const readEmbeddingCheckpoint = async (
-  checkpointOptions: EmbeddingCheckpointOptions,
-): Promise<EmbeddingCheckpointCursor | null> => {
-  try {
-    const raw = await fs.readFile(checkpointOptions.path, 'utf-8');
-    const parsed = JSON.parse(raw) as Partial<EmbeddingCheckpointState>;
-    if (parsed.version !== EMBEDDING_CHECKPOINT_VERSION) return null;
-
-    if (parsed.embeddingTextVersion !== checkpointOptions.embeddingTextVersion) return null;
-    if (parsed.modelHash !== checkpointOptions.modelHash) return null;
-    if (parsed.headCommit !== checkpointOptions.headCommit) return null;
-
-    const currentLabel = typeof parsed.currentLabel === 'string' ? parsed.currentLabel.trim() : '';
-    const lastCompletedNodeId =
-      typeof parsed.lastCompletedNodeId === 'string' ? parsed.lastCompletedNodeId.trim() : '';
-    if (!currentLabel || !lastCompletedNodeId) return null;
-
-    const insertedRowsRaw = Number(parsed.insertedRows);
-    const insertedRows = Number.isFinite(insertedRowsRaw)
-      ? Math.max(0, Math.round(insertedRowsRaw))
-      : 0;
-
-    return { currentLabel, lastCompletedNodeId, insertedRows };
-  } catch {
-    return null;
-  }
 };
 
 const writeEmbeddingCheckpoint = async (
@@ -332,20 +305,22 @@ const loadEmbeddingRowDigest = async (
   rows: EmbeddingRowDigestState[];
 }> => {
   let hasChunkContentHash = true;
-  let rows: QueryRows;
-  try {
-    rows = await executeQuery(
-      `MATCH (e:${EMBEDDING_TABLE_NAME}) RETURN e.id AS id, e.nodeId AS nodeId, e.chunkIndex AS chunkIndex, e.contentHash AS contentHash, e.chunkContentHash AS chunkContentHash`,
-    );
-  } catch (err: unknown) {
-    const msg = (err as { message?: string })?.message ?? String(err);
-    if (!/chunkContentHash/i.test(msg)) {
-      throw err;
+  const rows: QueryRows = [];
+  const pageSize = 10000;
+  for (let offset = 0; ; offset += pageSize) {
+    let page: QueryRows;
+    const query = (withChunk: boolean) =>
+      `MATCH (e:${EMBEDDING_TABLE_NAME}) RETURN e.id AS id, e.nodeId AS nodeId, e.chunkIndex AS chunkIndex, e.contentHash AS contentHash${withChunk ? ', e.chunkContentHash AS chunkContentHash' : ''} ORDER BY e.id SKIP ${offset} LIMIT ${pageSize}`;
+    try {
+      page = await executeQuery(query(hasChunkContentHash));
+    } catch (err: unknown) {
+      const msg = (err as { message?: string })?.message ?? String(err);
+      if (!hasChunkContentHash || !/chunkContentHash/i.test(msg)) throw err;
+      hasChunkContentHash = false;
+      page = await executeQuery(query(false));
     }
-    hasChunkContentHash = false;
-    rows = await executeQuery(
-      `MATCH (e:${EMBEDDING_TABLE_NAME}) RETURN e.id AS id, e.nodeId AS nodeId, e.chunkIndex AS chunkIndex, e.contentHash AS contentHash`,
-    );
+    rows.push(...page);
+    if (page.length < pageSize) break;
   }
   const digestRows = rows
     .map((row) => normalizeEmbeddingRowDigest(row))
@@ -355,6 +330,19 @@ const loadEmbeddingRowDigest = async (
       hasChunkContentHash ? row : { ...row, chunkContentHash: undefined as undefined },
     ),
   };
+};
+
+export const verifyPersistedEmbeddingRows = async (
+  executeQuery: ExecuteQuery,
+  expectedCount: number,
+  expectedDigest: string,
+): Promise<void> => {
+  const { rows } = await loadEmbeddingRowDigest(executeQuery);
+  if (rows.length !== expectedCount || computeEmbeddingRowsDigest(rows) !== expectedDigest) {
+    throw new Error(
+      `Embedding completeness check failed: expected ${expectedCount} previously verified rows, found ${rows.length} or a changed row digest. Rebuild embeddings.`,
+    );
+  }
 };
 
 const isVectorIndexMissingError = (message: string): boolean => {
@@ -388,6 +376,7 @@ async function* queryEmbeddableNodesPaged(
   executeQuery: ExecuteQuery,
   resumeLabel?: string,
   resumeNodeId?: string,
+  strict = false,
 ): AsyncGenerator<EmbeddableNode[]> {
   const embeddableLabels = [...EMBEDDABLE_LABELS];
   const startIndex = resumeLabel
@@ -471,6 +460,8 @@ async function* queryEmbeddableNodesPaged(
         if (pageNodes.length < NODE_PAGE_SIZE) break;
         offset += NODE_PAGE_SIZE;
       } catch (error) {
+        if (strict)
+          throw new Error(`Could not enumerate embeddable ${label} nodes`, { cause: error });
         if (isDev) {
           console.warn(`Paged query for ${label} nodes failed:`, error);
         }
@@ -613,12 +604,21 @@ export const runEmbeddingPipeline = async (
   const startTime = Date.now();
   const timings: Record<string, number> = {};
   const finalConfig = { ...DEFAULT_EMBEDDING_CONFIG, ...config };
-  const resumeCursor = checkpointOptions
-    ? await readEmbeddingCheckpoint(checkpointOptions)
-    : undefined;
-  let insertedRows = resumeCursor?.insertedRows ?? 0;
-  const checkpointLabel = resumeCursor?.currentLabel;
-  let checkpointNodeId = resumeCursor?.lastCompletedNodeId;
+  // Cursor-only checkpoints cannot prove that rows survived a failed staged
+  // generation, or that the last node's remaining chunks were written.
+  // Revisit every input and reuse only exact entries from the durable cache.
+  const durableCache =
+    checkpointOptions?.repoPath && checkpointOptions.modelId && !isHttpMode()
+      ? await openEmbeddingCache(
+          checkpointOptions.repoPath,
+          checkpointOptions.modelId,
+          checkpointOptions.revision,
+          finalConfig.dimensions,
+        )
+      : undefined;
+  let insertedRows = 0;
+  const checkpointLabel: string | undefined = undefined;
+  let checkpointNodeId: string | undefined;
   const throwIfAborted = () => {
     if (!signal?.aborted) return;
     const reason = signal.reason instanceof Error ? signal.reason.message : signal.reason;
@@ -635,7 +635,8 @@ export const runEmbeddingPipeline = async (
     });
 
     const modelStartTime = Date.now();
-    if (!isEmbedderReady()) {
+    // Calling init for an existing local singleton also verifies its identity.
+    if (!isEmbedderReady() || !isHttpMode()) {
       await initEmbedder((modelProgress: ModelProgress) => {
         throwIfAborted();
         const downloadPercent = modelProgress.progress ?? 0;
@@ -674,6 +675,9 @@ export const runEmbeddingPipeline = async (
     let processedNodes = 0;
     let totalChunks = 0;
     let pageIndex = 0;
+    const expectedChunks = checkpointOptions?.verifyCompleteness
+      ? new Map<string, string>()
+      : undefined;
     const embedStartTime = Date.now();
 
     // Process nodes using paged generator
@@ -683,6 +687,7 @@ export const runEmbeddingPipeline = async (
       executeQuery,
       checkpointLabel,
       checkpointNodeId,
+      Boolean(expectedChunks),
     )) {
       throwIfAborted();
       pageIndex++;
@@ -712,7 +717,7 @@ export const runEmbeddingPipeline = async (
           }
 
           const currentHash = contentHashForNode(node, finalConfig);
-          if (currentHash === contentHash) return false;
+          if (currentHash === contentHash && !expectedChunks) return false;
 
           // No chunk-aware metadata available for this node — refresh all chunks.
           fullNodeDeleteParams.push({ nodeId: node.id });
@@ -854,6 +859,7 @@ export const runEmbeddingPipeline = async (
             );
 
             const chunkHash = chunkContentHashForText(text);
+            expectedChunks?.set(`${node.id}:${chunk.chunkIndex}`, chunkHash);
 
             if (shouldReuseExistingChunks) {
               const previousChunkHash = chunkHashes?.get(chunk.chunkIndex);
@@ -930,7 +936,21 @@ export const runEmbeddingPipeline = async (
 
           let embeddings: Float32Array[];
           try {
-            embeddings = await embedBatch(subTexts);
+            const cached = await Promise.all(subTexts.map((text) => durableCache?.read(text)));
+            const missing = subTexts.flatMap((text, index) =>
+              cached[index] ? [] : [{ text, index }],
+            );
+            if (missing.length) {
+              const generated = await embedBatch(missing.map(({ text }) => text));
+              if (generated.length !== missing.length)
+                throw new Error('Embedding model returned an incomplete batch');
+              const entries = missing.map(({ text, index }, i) => {
+                cached[index] = generated[i];
+                return { text, vector: generated[i] };
+              });
+              await durableCache?.writeBatch(entries).catch(() => {});
+            }
+            embeddings = cached as Float32Array[];
           } catch (embedErr) {
             console.error(
               `❌ embedBatch failed for ${subTexts.length} texts (first: "${subTexts[0]?.substring(0, 80)}..."):`,
@@ -990,6 +1010,26 @@ export const runEmbeddingPipeline = async (
     }
 
     timings.embedding = Date.now() - embedStartTime;
+
+    if (expectedChunks) {
+      const { rows } = await loadEmbeddingRowDigest(executeQuery);
+      if (rows.length !== expectedChunks.size) {
+        throw new Error(
+          `Embedding completeness check failed: expected ${expectedChunks.size} chunks, found ${rows.length}.`,
+        );
+      }
+      for (const row of rows) {
+        if (
+          !row ||
+          row.id !== `${row.nodeId}:${row.chunkIndex}` ||
+          expectedChunks.get(row.id) !== row.chunkContentHash
+        ) {
+          throw new Error(
+            `Embedding completeness check failed: missing, unexpected, or stale chunk ${row?.id ?? '(invalid row)'}.`,
+          );
+        }
+      }
+    }
 
     // Phase 4: Create vector index
     throwIfAborted();
@@ -1092,7 +1132,12 @@ export const runEmbeddingPipeline = async (
       console.log('✅ Embedding pipeline complete!', timings);
     }
 
-    return { didRebuildVectorIndex, vectorIndexDigest, vectorIndexReady };
+    return {
+      didRebuildVectorIndex,
+      vectorIndexDigest,
+      vectorIndexReady,
+      completenessVerified: Boolean(expectedChunks),
+    };
   } catch (error) {
     onProgress({
       phase: 'error',
@@ -1100,6 +1145,8 @@ export const runEmbeddingPipeline = async (
       error: error instanceof Error ? error.message : 'Unknown error',
     });
     throw error;
+  } finally {
+    durableCache?.close();
   }
 };
 

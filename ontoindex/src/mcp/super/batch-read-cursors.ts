@@ -19,6 +19,7 @@ export interface BatchReadState {
   seedDetail?: Record<string, unknown>;
   format?: 'auto' | 'symbol' | 'related';
   warnings?: string[];
+  partial?: boolean;
   memo: Map<number, Promise<{ startCursor?: string; result?: Record<string, unknown> }>>;
   cursors: Map<string, string>;
 }

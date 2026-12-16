@@ -12,6 +12,32 @@ const empty = () => ({
 });
 
 describe('context navigation evidence', () => {
+  it('labels caller conditions only when a call edge and symbol range connect them', () => {
+    const input = {
+      ...empty(),
+      symbols: [{ uid: 'caller', path: 'caller.ts', startLine: 3, endLine: 9 }],
+      relationships: [{ type: 'CALLS', callerUid: 'caller', calleeUid: 'target' }],
+      excerpts: [
+        { path: 'caller.ts', startLine: 4, content: '4: if (!result) throw new Error();' },
+      ],
+    };
+    expect((buildContextNavigation(input) as any).checks).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ path: 'caller.ts', line: 4, source: 'caller' }),
+      ]),
+    );
+    expect(
+      (buildContextNavigation({ ...input, relationships: [] }) as any).checks[0].source,
+    ).toBeUndefined();
+    expect(
+      (
+        buildContextNavigation({
+          ...input,
+          symbols: [{ ...input.symbols[0], startLine: 5 }],
+        }) as any
+      ).checks[0].source,
+    ).toBeUndefined();
+  });
   it('uses the direction of ordinary incoming and outgoing relationship records', () => {
     const incoming = {
       from: 'target',

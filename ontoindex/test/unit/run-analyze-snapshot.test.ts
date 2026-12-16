@@ -14,6 +14,7 @@ const { embeddingPipelineMocks } = vi.hoisted(() => ({
   embeddingPipelineMocks: {
     runEmbeddingPipeline: vi.fn().mockResolvedValue({ vectorIndexReady: true }),
     batchInsertEmbeddings: vi.fn().mockResolvedValue(undefined),
+    verifyPersistedEmbeddingRows: vi.fn().mockResolvedValue(undefined),
     createVectorIndex: vi.fn().mockResolvedValue(true),
     EMBEDDING_TEXT_VERSION: 'v2',
   },
@@ -527,13 +528,14 @@ describe('runFullAnalysis snapshot persistence', () => {
     const restoreEnv = useMatchingEmbeddingIdentity('managed-test-model');
     const createdSpools: string[] = [];
     const realMkdtemp = fs.mkdtemp.bind(fs) as (...args: any[]) => Promise<string>;
-    const mkdtempSpy = vi.spyOn(fs, 'mkdtemp').mockImplementation(
-      (async (prefix: any, options?: any) => {
-        const directory = await realMkdtemp(prefix, options);
-        if (String(prefix).includes('ontoindex-embedding-cache-')) createdSpools.push(directory);
-        return directory;
-      }) as typeof fs.mkdtemp,
-    );
+    const mkdtempSpy = vi.spyOn(fs, 'mkdtemp').mockImplementation((async (
+      prefix: any,
+      options?: any,
+    ) => {
+      const directory = await realMkdtemp(prefix, options);
+      if (String(prefix).includes('ontoindex-embedding-cache-')) createdSpools.push(directory);
+      return directory;
+    }) as typeof fs.mkdtemp);
     try {
       await fs.writeFile(path.join(repoDir, 'fixture.ts'), 'export const value = 1;\n');
       getCurrentCommitMock.mockReturnValue(MANAGED_TARGET_HEAD);
@@ -588,17 +590,19 @@ describe('runFullAnalysis snapshot persistence', () => {
         usedWorkerPool: false,
       });
       countCachedEmbeddingsMock.mockResolvedValueOnce(1);
-      streamCachedEmbeddingsMock.mockImplementationOnce(async (visit: (row: unknown) => unknown) => {
-        await visit({
-          nodeId: 'Function:cached',
-          chunkIndex: 0,
-          startLine: 1,
-          endLine: 1,
-          embedding: Array(EMBEDDING_DIMS).fill(0.25),
-          contentHash: 'same-content',
-        });
-        return 1;
-      });
+      streamCachedEmbeddingsMock.mockImplementationOnce(
+        async (visit: (row: unknown) => unknown) => {
+          await visit({
+            nodeId: 'Function:cached',
+            chunkIndex: 0,
+            startLine: 1,
+            endLine: 1,
+            embedding: Array(EMBEDDING_DIMS).fill(0.25),
+            contentHash: 'same-content',
+          });
+          return 1;
+        },
+      );
       embeddingPipelineMocks.batchInsertEmbeddings.mockRejectedValueOnce(
         new Error('cached embedding insert failed'),
       );
@@ -651,17 +655,19 @@ describe('runFullAnalysis snapshot persistence', () => {
         usedWorkerPool: false,
       });
       countCachedEmbeddingsMock.mockResolvedValueOnce(1).mockResolvedValueOnce(1);
-      streamCachedEmbeddingsMock.mockImplementationOnce(async (visit: (row: unknown) => unknown) => {
-        await visit({
-          nodeId: 'Function:cached',
-          chunkIndex: 0,
-          startLine: 1,
-          endLine: 1,
-          embedding: Array(EMBEDDING_DIMS).fill(0.25),
-          contentHash: 'same-content',
-        });
-        return 1;
-      });
+      streamCachedEmbeddingsMock.mockImplementationOnce(
+        async (visit: (row: unknown) => unknown) => {
+          await visit({
+            nodeId: 'Function:cached',
+            chunkIndex: 0,
+            startLine: 1,
+            endLine: 1,
+            embedding: Array(EMBEDDING_DIMS).fill(0.25),
+            contentHash: 'same-content',
+          });
+          return 1;
+        },
+      );
       executeQueryMock.mockImplementation(async (cypher: string) =>
         cypher.includes('RETURN count(n) AS cnt') ? [{ cnt: 50_001 }] : [],
       );
@@ -1177,17 +1183,19 @@ describe('runFullAnalysis snapshot persistence', () => {
       executeQueryMock.mockImplementation(async () => []);
       const { EMBEDDING_DIMS } = await import('../../src/core/lbug/schema.js');
       countCachedEmbeddingsMock.mockResolvedValueOnce(1).mockResolvedValueOnce(0);
-      streamCachedEmbeddingsMock.mockImplementationOnce(async (visit: (row: unknown) => unknown) => {
-        await visit({
-          nodeId: 'Function:cached',
-          chunkIndex: 0,
-          startLine: 1,
-          endLine: 1,
-          embedding: Array(EMBEDDING_DIMS).fill(0.25),
-          contentHash: 'same-content',
-        });
-        return 1;
-      });
+      streamCachedEmbeddingsMock.mockImplementationOnce(
+        async (visit: (row: unknown) => unknown) => {
+          await visit({
+            nodeId: 'Function:cached',
+            chunkIndex: 0,
+            startLine: 1,
+            endLine: 1,
+            embedding: Array(EMBEDDING_DIMS).fill(0.25),
+            contentHash: 'same-content',
+          });
+          return 1;
+        },
+      );
 
       await runFullAnalysis(
         repoDir,
@@ -1202,11 +1210,13 @@ describe('runFullAnalysis snapshot persistence', () => {
 
       const embeddingCall = embeddingPipelineMocks.runEmbeddingPipeline.mock.calls.at(-1);
       expect(embeddingCall?.[6]).toBeInstanceOf(Map);
-      expect(embeddingCall?.[9]).toEqual({
+      expect(embeddingCall?.[9]).toMatchObject({
         path: expect.stringContaining(path.join(repoDir, '.ontoindex', 'generations', '.staging-')),
         embeddingTextVersion: 'v2',
         modelHash: 'managed-test-model',
         headCommit: 'abc123',
+        repoPath: repoDir,
+        verifyCompleteness: true,
       });
     } finally {
       restoreEnv();
@@ -1247,7 +1257,9 @@ describe('runFullAnalysis snapshot persistence', () => {
   });
 
   it('checks embedding identity before returning a current index with vectors', async () => {
-    const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-run-analyze-current-embedding-revision-'));
+    const repoDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'gn-run-analyze-current-embedding-revision-'),
+    );
     const restoreEnv = useMatchingEmbeddingIdentity('managed-test-model');
     try {
       await fs.writeFile(path.join(repoDir, 'fixture.ts'), 'export const value = 1;\n');
@@ -1323,7 +1335,9 @@ describe('runFullAnalysis snapshot persistence', () => {
   });
 
   it('checks actual vector rows before reusing metadata that reports zero embeddings', async () => {
-    const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-run-analyze-zero-count-with-vectors-'));
+    const repoDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'gn-run-analyze-zero-count-with-vectors-'),
+    );
     const restoreEnv = useMatchingEmbeddingIdentity('managed-test-model');
     try {
       await fs.writeFile(path.join(repoDir, 'fixture.ts'), 'export const value = 1;\n');
@@ -1411,7 +1425,9 @@ describe('runFullAnalysis snapshot persistence', () => {
   });
 
   it('fails closed when zero-count metadata hides actual rows before changing model', async () => {
-    const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-run-analyze-zero-count-hidden-vectors-'));
+    const repoDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'gn-run-analyze-zero-count-hidden-vectors-'),
+    );
     const restoreEnv = useMatchingEmbeddingIdentity('new-model-hash');
     try {
       await fs.writeFile(path.join(repoDir, 'fixture.ts'), 'export const value = 1;\n');
@@ -1440,7 +1456,9 @@ describe('runFullAnalysis snapshot persistence', () => {
   });
 
   it('does not reject an empty current index for an unrelated configured revision', async () => {
-    const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-run-analyze-empty-embedding-revision-'));
+    const repoDir = await fs.mkdtemp(
+      path.join(os.tmpdir(), 'gn-run-analyze-empty-embedding-revision-'),
+    );
     const restoreEnv = useMatchingEmbeddingIdentity('managed-test-model');
     try {
       await fs.writeFile(path.join(repoDir, 'fixture.ts'), 'export const value = 1;\n');
@@ -1466,13 +1484,51 @@ describe('runFullAnalysis snapshot persistence', () => {
         stats: { embeddings: 0 },
       } as any);
 
+      const result = await runFullAnalysis(repoDir, { embeddings: true }, { onProgress: vi.fn() });
+
+      expect(result.alreadyUpToDate).toBeUndefined();
+      expect(runPipelineMock).toHaveBeenCalled();
+    } finally {
+      restoreEnv();
+      await fs.rm(repoDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a legacy index with a matching row digest but reports unverified completeness', async () => {
+    const repoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-run-analyze-legacy-proof-'));
+    const restoreEnv = useMatchingEmbeddingIdentity('managed-test-model');
+    try {
+      await fs.writeFile(path.join(repoDir, 'fixture.ts'), 'export const value = 1;\n');
+      await prepareActiveVectorGeneration(repoDir);
+      const sourceManifest = await computeSourceManifest(repoDir, {
+        includePaths: [],
+        pipelineProfile: 'full',
+      });
+      loadMetaMock.mockResolvedValue({
+        repoPath: repoDir,
+        lastCommit: 'abc123',
+        pipelineProfile: 'full',
+        includePaths: [],
+        sourceManifest,
+        parserEvidence: { version: 1, parseErrorCount: 0, parseErrorFiles: [], truncated: false },
+        model_hash: 'managed-test-model',
+        embeddingVectorIndexDigest: 'sha256:legacy',
+        stats: { embeddings: 2 },
+      } as any);
+      const onLog = vi.fn();
       const result = await runFullAnalysis(
         repoDir,
         { embeddings: true },
-        { onProgress: vi.fn() },
+        { onProgress: vi.fn(), onLog },
       );
-
       expect(result.alreadyUpToDate).toBe(true);
+      expect(result.embeddingLifecycle?.completeness).toBe('legacy-unverified');
+      expect(embeddingPipelineMocks.verifyPersistedEmbeddingRows).toHaveBeenCalledWith(
+        expect.any(Function),
+        2,
+        'sha256:legacy',
+      );
+      expect(onLog).toHaveBeenCalledWith(expect.stringContaining('legacy index'));
       expect(runPipelineMock).not.toHaveBeenCalled();
     } finally {
       restoreEnv();
@@ -2727,17 +2783,19 @@ describe('runFullAnalysis snapshot persistence', () => {
         properties: { name: 'cached', filePath: 'cached.php', content: 'return 1;' } as any,
       });
       countCachedEmbeddingsMock.mockResolvedValueOnce(1).mockResolvedValueOnce(1);
-      streamCachedEmbeddingsMock.mockImplementationOnce(async (visit: (row: unknown) => unknown) => {
-        await visit({
-          nodeId: 'Function:cached',
-          chunkIndex: 0,
-          startLine: 1,
-          endLine: 2,
-          embedding: new Array(EMBEDDING_DIMS).fill(0.25),
-          contentHash: 'cached-content-hash',
-        });
-        return 1;
-      });
+      streamCachedEmbeddingsMock.mockImplementationOnce(
+        async (visit: (row: unknown) => unknown) => {
+          await visit({
+            nodeId: 'Function:cached',
+            chunkIndex: 0,
+            startLine: 1,
+            endLine: 2,
+            embedding: new Array(EMBEDDING_DIMS).fill(0.25),
+            contentHash: 'cached-content-hash',
+          });
+          return 1;
+        },
+      );
       runPipelineMock.mockResolvedValue({
         graph,
         repoPath: repoDir,
@@ -2843,14 +2901,22 @@ describe('runFullAnalysis snapshot persistence', () => {
         if (query.includes('RETURN count(e) AS cnt')) return [{ cnt: 7 }];
         return [];
       });
+      embeddingPipelineMocks.runEmbeddingPipeline.mockResolvedValueOnce({
+        vectorIndexReady: true,
+        vectorIndexDigest: 'sha256:verified',
+        completenessVerified: true,
+      });
 
-      await runFullAnalysis(repoDir, { embeddings: true }, { onProgress: vi.fn() });
+      const result = await runFullAnalysis(repoDir, { embeddings: true }, { onProgress: vi.fn() });
+
+      expect(result.embeddingLifecycle?.completeness).toBe('verified');
 
       expect(saveMetaMock).toHaveBeenCalledWith(
         expect.stringContaining(path.join(repoDir, '.ontoindex', 'generations', '.staging-')),
         expect.objectContaining({
           model_hash: 'test-embedding-hash',
           embedding_revision: 'test-pinned-revision',
+          embeddingCompletenessVersion: 1,
           stats: expect.objectContaining({
             embeddings: 7,
           }),

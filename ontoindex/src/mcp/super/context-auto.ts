@@ -9,6 +9,18 @@ export function normalizeContextAuto(params: ContextParams): ContextParams {
     return params;
   }
   if (params.action === 'find') {
+    if (
+      params.api_version === undefined &&
+      typeof params.query === 'string' &&
+      Array.isArray(params.patterns) &&
+      params.patterns.every((p) => typeof p === 'string') &&
+      params.patterns.includes(params.query) &&
+      params.pattern === undefined &&
+      params.literal === undefined
+    ) {
+      const { query: _query, ...rest } = params;
+      params = rest;
+    }
     const aliases = [params.pattern, params.query, params.literal].filter((v) => v !== undefined);
     if (aliases.length > 1 || (params.patterns !== undefined && aliases.length))
       throw new Error('Use one search selector. Example: {action:"find",pattern:"name"}.');
@@ -19,7 +31,9 @@ export function normalizeContextAuto(params: ContextParams): ContextParams {
   }
   if (
     (params.action === 'find' || params.action === 'auto') &&
-    (params.pattern !== undefined || params.patterns !== undefined)
+    (params.pattern !== undefined ||
+      params.patterns !== undefined ||
+      params.file_glob !== undefined)
   ) {
     if (
       params.paths !== undefined &&
@@ -51,6 +65,13 @@ export function normalizeContextAuto(params: ContextParams): ContextParams {
       ...(symbol !== undefined ? { within_symbol: symbol } : {}),
     };
   }
+  // A complete range is more specific than the generic full-file format.
+  // Leave incomplete or conflicting selectors to the normal validation path.
+  const modern = params.api_version === undefined;
+  if (modern && params.action === 'find' && params.format === 'focus') {
+    const { format: _focus, ...rest } = params;
+    params = rest;
+  }
   if (params.action === 'find' && typeof params.scope === 'string') {
     const scope = params.scope;
     if (scope === '' || scope === '.' || scope === './' || scope === '/') {
@@ -69,6 +90,21 @@ export function normalizeContextAuto(params: ContextParams): ContextParams {
       ),
     };
   if (params.action === 'read' && Array.isArray(params.targets)) {
+    if (
+      params.api_version === undefined &&
+      params.targets.length === 1 &&
+      typeof params.symbol === 'string' &&
+      params.targets[0]?.symbol === params.symbol &&
+      params.symbol_uid === undefined &&
+      params.start_line === undefined &&
+      params.end_line === undefined &&
+      params.targets[0].symbol_uid === undefined &&
+      params.targets[0].start_line === undefined &&
+      params.targets[0].end_line === undefined
+    ) {
+      const { symbol: _symbol, ...rest } = params;
+      params = rest;
+    }
     const hasTop =
       params.symbol !== undefined ||
       params.symbol_uid !== undefined ||
@@ -114,7 +150,10 @@ export function normalizeContextAuto(params: ContextParams): ContextParams {
         if (
           !(
             format === 'auto' ||
-            (format === 'full' && !hasSymbol && !hasRange) ||
+            (format === 'full' &&
+              !hasSymbol &&
+              (!hasRange ||
+                (modern && rest.start_line !== undefined && rest.end_line !== undefined))) ||
             (format === 'slice' && !hasSymbol && rest.start_line !== undefined) ||
             (format === 'symbol' && hasSymbol && !hasRange)
           )
@@ -138,8 +177,8 @@ export function normalizeContextAuto(params: ContextParams): ContextParams {
           t &&
           t.symbol === undefined &&
           t.symbol_uid === undefined &&
-          t.start_line === undefined &&
-          t.end_line === undefined,
+          ((t.start_line === undefined && t.end_line === undefined) ||
+            (modern && t.start_line !== undefined && t.end_line !== undefined)),
       )
     )
       return { ...params, format: 'auto' };
@@ -154,12 +193,19 @@ export function normalizeContextAuto(params: ContextParams): ContextParams {
   }
   if (
     params.action === 'read' &&
-    !params.format &&
+    (!params.format ||
+      (modern &&
+        params.format === 'full' &&
+        params.start_line !== undefined &&
+        params.end_line !== undefined &&
+        !params.symbol &&
+        !params.symbol_uid)) &&
     (params.start_line !== undefined || params.end_line !== undefined)
   )
     return { ...params, format: 'slice' };
   if (params.action !== 'auto') return params;
-  const search = params.pattern !== undefined || params.patterns !== undefined;
+  const search =
+    params.pattern !== undefined || params.patterns !== undefined || params.file_glob !== undefined;
   const read = Boolean(params.path || params.targets);
   const symbol = Boolean(params.symbol || params.symbol_uid);
   if ((search && (read || symbol || params.query)) || (params.query && (read || symbol)))

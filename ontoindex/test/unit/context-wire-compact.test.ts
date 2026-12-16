@@ -244,6 +244,11 @@ it('omits only recoverable discovery metadata and retains ambiguous or unmatched
     query: 'service other',
     searchTerms: ['service', 'other'],
     symbols: [first],
+    files: [
+      { path: first.path, reason: 'Contains service.' },
+      { path: 'src/other.ts', reason: 'Contains missing.' },
+      { path: 'src/lexical.ts', source: 'task-lexical-search', reason: 'Query terms matched.' },
+    ],
     relationships: [second],
     excerpts: [{ content: '15: body' }],
     navigation: { checks: [], paths: [[{ from: first, to: second, type: 'CALLS' }]] },
@@ -262,6 +267,12 @@ it('omits only recoverable discovery metadata and retains ambiguous or unmatched
     warnings: page.warnings,
   });
   expect(compact).not.toHaveProperty('searchTerms');
+  expect(compact).not.toHaveProperty('query');
+  expect((compact as any).files).toEqual([
+    { path: first.path },
+    { path: 'src/other.ts', reason: 'Contains missing.' },
+    { path: 'src/lexical.ts', source: 'task-lexical-search' },
+  ]);
   expect(JSON.stringify(compact).length).toBeLessThan(JSON.stringify(page).length);
   const partial = {
     ...page,
@@ -269,7 +280,15 @@ it('omits only recoverable discovery metadata and retains ambiguous or unmatched
     symbols: [],
     relationships: [{ ...second, path: 'different' }],
   };
-  expect(compactContextChecks(partial)).toEqual(partial);
+  expect(compactContextChecks(partial)).toMatchObject({
+    searchTerms: ['expanded'],
+    navigation: partial.navigation,
+    files: [
+      partial.files[0],
+      partial.files[1],
+      { path: 'src/lexical.ts', source: 'task-lexical-search' },
+    ],
+  });
 });
 
 it('retains the first source excerpt and edge while avoiding repeated check text', () => {

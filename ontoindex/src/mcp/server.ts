@@ -44,6 +44,7 @@ import {
 import { attachRepoScopeIdentity } from './shared/response-envelope.js';
 import { isMarkedInvocationError } from './shared/invocation-error.js';
 import { projectResponseSourceLines } from './shared/response-source-lines.js';
+import { compactResults } from './shared/compact-results.js';
 import {
   compactContextChecks,
   compactReadLines,
@@ -53,6 +54,9 @@ import {
 } from './shared/context-wire.js';
 import { TaskMemory } from './super/task-memory.js';
 import { normalizeContextAuto } from './super/context-auto.js';
+import { contextErrorDetails } from './super/context-errors.js';
+import { GuidedNavigation, guidedTools } from './super/guided-navigation.js';
+import { compactOpenSlice } from './super/context-open-slice.js';
 import { profileContext } from './super/context-perf.js';
 import type { ContextParams } from './super/context.js';
 import {
@@ -739,6 +743,12 @@ export function createMCPServer(
   const activeTools = options.full
     ? INTERNAL_TOOL_HANDLERS
     : getPublicToolDefinitions({ startupProfile });
+  const guide =
+    !options.full &&
+    process.env.ONTOINDEX_GUIDED_TOOLS === '1' &&
+    activeTools.some((tool) => tool.name === 'gn_context')
+      ? new GuidedNavigation()
+      : undefined;
   // Helper to remove strict constraints from schemas for better LLM (e.g. Gemini) compatibility
   function relaxSchemaForClient(schema: any): any {
     if (Array.isArray(schema)) {
@@ -757,34 +767,37 @@ export function createMCPServer(
 
   server.setRequestHandler(ListToolsRequestSchema, () =>
     trackRequest(async () => ({
-      tools: activeTools.map((tool) => ({
-        name: tool.name,
-        description: tool.description,
-        inputSchema: relaxSchemaForClient(
-          withResponseCursor(
-            COMMITTED_READ_OPERATIONS.some((operation) => operation.tool === tool.name)
-              ? {
-                  ...tool.inputSchema,
-                  properties: {
-                    ...(tool.inputSchema as any).properties,
-                    read_mode: {
-                      type: 'string',
-                      enum: WORKSPACE_READ_OPERATIONS.some(
-                        (operation) => operation.tool === tool.name,
-                      )
-                        ? ['committed', 'workspace']
-                        : ['committed'],
-                      description: `Explicit indexed-commit or workspace view; both exclude live enrichment. Committed supports: ${COMMITTED_READ_SUPPORTED}. Workspace supports: ${WORKSPACE_READ_SUPPORTED}.`,
+      tools: [
+        ...activeTools.map((tool) => ({
+          name: tool.name,
+          description: tool.description,
+          inputSchema: relaxSchemaForClient(
+            withResponseCursor(
+              COMMITTED_READ_OPERATIONS.some((operation) => operation.tool === tool.name)
+                ? {
+                    ...tool.inputSchema,
+                    properties: {
+                      ...(tool.inputSchema as any).properties,
+                      read_mode: {
+                        type: 'string',
+                        enum: WORKSPACE_READ_OPERATIONS.some(
+                          (operation) => operation.tool === tool.name,
+                        )
+                          ? ['committed', 'workspace']
+                          : ['committed'],
+                        description: `Explicit indexed-commit or workspace view; both exclude live enrichment. Committed supports: ${COMMITTED_READ_SUPPORTED}. Workspace supports: ${WORKSPACE_READ_SUPPORTED}.`,
+                      },
                     },
-                  },
-                }
-              : tool.inputSchema,
+                  }
+                : tool.inputSchema,
+            ),
           ),
-        ),
-        ...(READ_ONLY_TOOL_NAMES.has(tool.name)
-          ? { annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false } }
-          : {}),
-      })),
+          ...(READ_ONLY_TOOL_NAMES.has(tool.name)
+            ? { annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false } }
+            : {}),
+        })),
+        ...(guide ? guidedTools : []),
+      ],
     })),
   );
 
@@ -819,16 +832,24 @@ export function createMCPServer(
       async (scope) => {
         const response = await trackRequest(
           async () => {
-            const { name, arguments: args } = request.params;
+            const { name: called, arguments: args } = request.params;
+            const name = guide?.supports(called) ? 'gn_context' : called;
             let typedArgs = (args ?? {}) as Record<string, unknown>;
             let normalizationError: unknown;
+            let invalidContextArgs = false;
             try {
+              if (guide && name === 'gn_context') {
+                const oversized = findOversizedArgument(typedArgs);
+                if (oversized) throw new Error(`Invalid arguments for ${called}: ${oversized}`);
+                typedArgs = guide.route(called, typedArgs);
+              }
               if (name === 'gn_context')
                 typedArgs = normalizeContextAuto(
                   typedArgs as unknown as ContextParams,
                 ) as unknown as Record<string, unknown>;
             } catch (error) {
               normalizationError = error;
+              invalidContextArgs = name === 'gn_context';
             }
             let repoIdentity: RepoIdentity | null = null;
             let taskReadMode: string | undefined = String(typedArgs.read_mode ?? 'workspace');
@@ -861,9 +882,14 @@ export function createMCPServer(
               const responseBudgetBytes = validateResponseBudget(typedArgs.response_budget_bytes);
               if (name === 'gn_context' && !options.full) {
                 const { validateContextParams } = await import('./super/context.js');
-                validateContextParams(
-                  typedArgs as unknown as Parameters<typeof validateContextParams>[0],
-                );
+                try {
+                  validateContextParams(
+                    typedArgs as unknown as Parameters<typeof validateContextParams>[0],
+                  );
+                } catch (error) {
+                  invalidContextArgs = true;
+                  throw error;
+                }
               }
               if (
                 name === 'gn_context' &&
@@ -1163,6 +1189,8 @@ export function createMCPServer(
                             !typedArgs.cursor,
                           reserveEvidence: taskFraction === 1,
                           maxDiscoveryBytes: wireLimit,
+                          rankingHistory: (root, id, query) =>
+                            taskMemory.rankingHistory(root, id, query),
                         },
                       );
                     const superResult = await withPreparedSuperRead(
@@ -1343,6 +1371,15 @@ export function createMCPServer(
                 // Scale the space above the minimum page size, even for small symbol lookups.
                 if (taskFraction < 1 && innerBudget > 1024)
                   innerBudget = 1024 + Math.floor((innerBudget - 1024) * taskFraction);
+                if (
+                  isContext &&
+                  compactOpenSlice({
+                    ...typedArgs,
+                    budget_bytes: originalBudget,
+                    token_budget: originalTokens,
+                  })
+                )
+                  innerBudget = Math.min(innerBudget, 4000);
                 if (isContext && innerBudget < Math.min(effectiveBytes, effectiveTokens * 4))
                   typedArgs.budget_bytes = innerBudget;
                 for (let attempt = 0; ; attempt++) {
@@ -1396,11 +1433,32 @@ export function createMCPServer(
                     typedArgs.task_id &&
                     repoIdentity?.repoPath
                   ) {
+                    const cursorAvailable =
+                      process.env.ONTOINDEX_TASK_DEDUP === '1'
+                        ? (await import('./super/context.js')).isContextPackageCursorAvailable
+                        : undefined;
+                    const memoryRoot = await realpath(repoIdentity.repoPath);
                     projectedResult = await taskMemory.suppressContext(
-                      await realpath(repoIdentity.repoPath),
+                      memoryRoot,
                       `${typedArgs.task_id}\u0000workspace`,
                       projectedResult,
                       typedArgs,
+                      cursorAvailable ? (cursor) => cursorAvailable(memoryRoot, cursor) : undefined,
+                    );
+                  }
+                  if (
+                    isContext &&
+                    typedArgs.action === 'find' &&
+                    typedArgs.api_version !== 1 &&
+                    typeof typedArgs.task_id === 'string' &&
+                    typedArgs.task_id &&
+                    repoIdentity?.repoPath
+                  ) {
+                    projectedResult = await taskMemory.suppressFind(
+                      await realpath(repoIdentity.repoPath),
+                      `${typedArgs.task_id}\u0000${String(typedArgs.read_mode ?? 'workspace')}`,
+                      typedArgs,
+                      projectedResult,
                     );
                   }
                   const inspectResult =
@@ -1722,6 +1780,7 @@ export function createMCPServer(
                 }
               }
               let readKey: string | undefined;
+              let recordVersion: (() => void) | undefined;
               const contextRead =
                 name === 'gn_context' &&
                 typedArgs.action === 'read' &&
@@ -1775,12 +1834,75 @@ export function createMCPServer(
                   }
                   if (serializedMcpToolResultBytes(JSON.stringify(unchanged)) <= wireLimit)
                     projectedResult = unchanged;
+                } else if (readKey && !typedArgs.cursor) {
+                  const version = deliveredReads.prepareDelta(readKey, read);
+                  recordVersion = version?.delivered;
+                  if (version?.delta && typedArgs.force_read !== true) {
+                    const delta: Record<string, unknown> = version.delta;
+                    if (read.budget && typeof read.budget === 'object') {
+                      const budget = { ...read.budget } as Record<string, unknown>;
+                      delta.budget = budget;
+                      for (let i = 0; i < 6; i++) {
+                        const bytes = serializedMcpToolResultBytes(JSON.stringify(delta));
+                        budget.returnedBytes = bytes;
+                        budget.estimatedTokens = Math.ceil(bytes / 4);
+                      }
+                    }
+                    const bytes = serializedMcpToolResultBytes(JSON.stringify(delta));
+                    if (
+                      bytes <= wireLimit &&
+                      bytes < serializedMcpToolResultBytes(JSON.stringify(read))
+                    )
+                      projectedResult = delta;
+                  }
                 }
               }
+              if (
+                guide &&
+                isContext &&
+                !isMarkedInvocationError(result) &&
+                projectedResult &&
+                typeof projectedResult === 'object' &&
+                !Array.isArray(projectedResult)
+              ) {
+                const original = projectedResult as Record<string, unknown>;
+                projectedResult = guide.deliver(typedArgs, original, (candidate) => {
+                  if (candidate.budget && typeof candidate.budget === 'object') {
+                    const budget = { ...candidate.budget } as Record<string, unknown>;
+                    candidate.budget = budget;
+                    for (let i = 0; i < 6; i++) {
+                      const bytes = serializedMcpToolResultBytes(JSON.stringify(candidate));
+                      budget.returnedBytes = bytes;
+                      budget.estimatedTokens = Math.ceil(bytes / 4);
+                    }
+                  }
+                  return serializedMcpToolResultBytes(JSON.stringify(candidate)) <= wireLimit;
+                });
+              }
+              const wireResult =
+                isContext &&
+                process.env.ONTOINDEX_COMPACT_RESULTS === '1' &&
+                typedArgs.api_version !== 1 &&
+                typedArgs.force_read !== true &&
+                typedArgs.anchored !== true &&
+                !typedArgs.cursor &&
+                (typedArgs.action === 'find' ||
+                  (typedArgs.action === 'read' &&
+                    Array.isArray(typedArgs.targets) &&
+                    typedArgs.targets.every(
+                      (target) =>
+                        target.format !== 'full' &&
+                        (target.symbol || target.symbol_uid || target.start_line !== undefined),
+                    ) &&
+                    (typedArgs.format === undefined ||
+                      typedArgs.format === 'auto' ||
+                      typedArgs.format === 'slice')))
+                  ? compactResults(projectedResult)
+                  : projectedResult;
               const resultText =
-                typeof projectedResult === 'string'
-                  ? projectedResult
-                  : JSON.stringify(projectedResult, null, name === 'gn_context' ? undefined : 2);
+                typeof wireResult === 'string'
+                  ? wireResult
+                  : JSON.stringify(wireResult, null, name === 'gn_context' ? undefined : 2);
               if (
                 process.env.ONTOINDEX_ARTIFACTS !== '0' &&
                 repoIdentity?.repoPath &&
@@ -1826,6 +1948,7 @@ export function createMCPServer(
                 !page.paged &&
                 (projectedResult as Record<string, unknown>).status !== 'unchanged'
               ) {
+                recordVersion?.();
                 deliveredReads.delivered(
                   readKey,
                   typedArgs.cursor,
@@ -1912,6 +2035,20 @@ export function createMCPServer(
                     await taskMemory.recordContext(
                       await realpath(repoIdentity.repoPath),
                       `${typedArgs.task_id}\u0000workspace`,
+                      projectedResult,
+                      typedArgs,
+                    );
+                  if (
+                    !page.paged &&
+                    typedArgs.action === 'find' &&
+                    typedArgs.api_version !== 1 &&
+                    typeof typedArgs.task_id === 'string' &&
+                    typedArgs.task_id
+                  )
+                    await taskMemory.recordFind(
+                      await realpath(repoIdentity.repoPath),
+                      `${typedArgs.task_id}\u0000${String(typedArgs.read_mode ?? 'workspace')}`,
+                      typedArgs,
                       projectedResult,
                     );
                 }
@@ -2014,11 +2151,13 @@ export function createMCPServer(
                   if (timeout) clearTimeout(timeout);
                 }
               }
-              const errorText = formatToolCallErrorMessage(
+              let errorText = formatToolCallErrorMessage(
                 error,
                 scopedRepoIdentity,
                 errorCommittedFallbackAvailable,
               );
+              if (guide && name === 'gn_context' && !normalizationError)
+                errorText = guide.error(typedArgs, errorText);
               if (
                 scopedRepoIdentity?.repoPath &&
                 taskReadMode &&
@@ -2046,6 +2185,15 @@ export function createMCPServer(
                     text: errorText,
                   },
                 ],
+                ...(name === 'gn_context'
+                  ? {
+                      structuredContent: contextErrorDetails(
+                        error,
+                        (args ?? {}) as Record<string, unknown>,
+                        invalidContextArgs,
+                      ),
+                    }
+                  : {}),
                 isError: true,
               };
             }

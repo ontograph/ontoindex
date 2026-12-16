@@ -53,12 +53,13 @@ function appendTrace(
   rank: number,
   rawScore: number | null,
   contribution: number,
+  weight = 1,
 ): void {
   const entry: RRFTraceEntry = {
     source,
     rank,
     rawScore,
-    weight: 1,
+    weight,
     contribution,
   };
   if (item.trace) {
@@ -83,7 +84,11 @@ export function mergeSymbolsWithRRF(
   bm25Results: EnrichedSymbolRow[],
   semanticResults: EnrichedSymbolRow[],
   limit: number,
-  options: { includeTrace?: boolean } = {},
+  options: {
+    includeTrace?: boolean;
+    graphResults?: EnrichedSymbolRow[];
+    weights?: { bm25: number; semantic: number; graph: number };
+  } = {},
 ): Array<[string, { score: number; data: EnrichedSymbolRow; trace?: RRFTraceEntry[] }]> {
   const includeTrace = options.includeTrace === true;
   const scoreMap = new Map<
@@ -94,7 +99,7 @@ export function mergeSymbolsWithRRF(
   for (let i = 0; i < bm25Results.length; i++) {
     const result = bm25Results[i];
     const key = result.nodeId || result.filePath;
-    const rrfScore = 1 / (60 + i + 1); // rank is 1-indexed
+    const rrfScore = (options.weights?.bm25 ?? 1) / (60 + i + 1); // rank is 1-indexed
     const existing = scoreMap.get(key);
     if (existing) {
       existing.score += rrfScore;
@@ -108,6 +113,7 @@ export function mergeSymbolsWithRRF(
         i + 1,
         getTraceRawScore(result, 'bm25'),
         rrfScore,
+        options.weights?.bm25 ?? 1,
       );
     }
   }
@@ -115,7 +121,7 @@ export function mergeSymbolsWithRRF(
   for (let i = 0; i < semanticResults.length; i++) {
     const result = semanticResults[i];
     const key = result.nodeId || result.filePath;
-    const rrfScore = 1 / (60 + i + 1); // rank is 1-indexed
+    const rrfScore = (options.weights?.semantic ?? 1) / (60 + i + 1); // rank is 1-indexed
     const existing = scoreMap.get(key);
     if (existing) {
       existing.score += rrfScore;
@@ -129,8 +135,19 @@ export function mergeSymbolsWithRRF(
         i + 1,
         getTraceRawScore(result as TraceableSymbolRow, 'semantic'),
         rrfScore,
+        options.weights?.semantic ?? 1,
       );
     }
+  }
+
+  for (const [i, result] of (options.graphResults ?? []).entries()) {
+    const key = result.nodeId || result.filePath;
+    const weight = options.weights?.graph ?? 1;
+    const contribution = weight / (60 + i + 1);
+    const item = scoreMap.get(key) ?? { score: 0, data: result };
+    item.score += contribution;
+    scoreMap.set(key, item);
+    if (includeTrace) appendTrace(item, 'graph', i + 1, null, contribution, weight);
   }
 
   return Array.from(scoreMap.entries())

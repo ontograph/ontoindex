@@ -11,6 +11,22 @@ function makeRow(nodeId: string, filePath = 'src/foo.ts'): EnrichedSymbolRow {
 }
 
 describe('mergeSymbolsWithRRF', () => {
+  it('combines independent ranks with the configured weights and exposes each contribution', () => {
+    const shared = makeRow('shared');
+    const graphFirst = makeRow('graph-first');
+    const result = mergeSymbolsWithRRF([shared], [makeRow('other'), shared], 10, {
+      includeTrace: true,
+      graphResults: [graphFirst, shared],
+      weights: { bm25: 2, semantic: 1, graph: 3 },
+    });
+    const item = result.find(([id]) => id === 'shared')![1];
+    expect(item.score).toBeCloseTo(2 / 61 + 1 / 62 + 3 / 62);
+    expect(item.trace).toEqual([
+      { source: 'bm25', rank: 1, rawScore: null, weight: 2, contribution: 2 / 61 },
+      { source: 'semantic', rank: 2, rawScore: null, weight: 1, contribution: 1 / 62 },
+      { source: 'graph', rank: 2, rawScore: null, weight: 3, contribution: 3 / 62 },
+    ]);
+  });
   it('BM25-only: rank-0 result gets score 1/(60+1)', () => {
     const bm25: EnrichedSymbolRow[] = [makeRow('n1')];
     const result = mergeSymbolsWithRRF(bm25, [], 10);

@@ -59,6 +59,8 @@ export interface GraphTraversalPassiveFactDiagnostics {
 }
 
 export interface GraphTraversalRankReport {
+  queriesSucceeded: number;
+  queriesFailed: number;
   traversalStrategy: GraphTraversalRankStrategy;
   maxDepth: number;
   maxResults: number;
@@ -98,6 +100,8 @@ function createReport(
   edgeWeights: Record<GraphEdgeType, number>,
 ): GraphTraversalRankReport {
   return {
+    queriesSucceeded: 0,
+    queriesFailed: 0,
     traversalStrategy,
     maxDepth,
     maxResults,
@@ -225,14 +229,16 @@ export async function graphTraversalRankWithDiagnostics(
           repoId,
           `MATCH (n {id: $nodeId})-[r:CodeRelation]->(m)
            WHERE r.type IN $edgeTypes
-           RETURN m.id AS toId, m.name AS name, m.type AS nodeType,
+           RETURN m.id AS toId, m.name AS name, label(m) AS nodeType,
                   m.filePath AS filePath, m.startLine AS startLine, r.type AS edgeType
            LIMIT 50`,
           { nodeId, edgeTypes },
         );
         queriesUsed++;
+        report.queriesSucceeded++;
       } catch {
         queriesUsed++;
+        report.queriesFailed++;
         continue;
       }
 

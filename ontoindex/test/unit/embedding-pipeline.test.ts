@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest';
 import { createHash } from 'crypto';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -189,6 +190,137 @@ describe('runEmbeddingPipeline incremental filter', () => {
       loadVectorExtension: vi.fn().mockResolvedValue(undefined),
     }));
   };
+
+  it('refuses to publish when an expected chunk is absent', async () => {
+    mockEmbedderSetup();
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'embedding-completeness-'));
+    const executeQuery = mockExecuteQuery([makeNode()]);
+    const executeWithReusedStatement = mockExecuteWithReusedStatement();
+    const { runEmbeddingPipeline } =
+      await import('../../src/core/embeddings/embedding-pipeline.js');
+    await expect(
+      runEmbeddingPipeline(
+        executeQuery,
+        executeWithReusedStatement,
+        () => {},
+        {},
+        undefined,
+        undefined,
+        new Map(),
+        undefined,
+        undefined,
+        {
+          path: path.join(dir, 'checkpoint.json'),
+          embeddingTextVersion: 'v2',
+          modelHash: 'model',
+          headCommit: 'head',
+          verifyCompleteness: true,
+        },
+      ),
+    ).rejects.toThrow('Embedding completeness check failed');
+    await fs.rm(dir, { recursive: true, force: true });
+  });
+
+  it('marks complete only when stored chunk hashes match the generated inputs', async () => {
+    mockEmbedderSetup();
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'embedding-completeness-ok-'));
+    try {
+      const baseQuery = mockExecuteQuery([makeNode()]);
+      const query = vi.fn(async (cypher: string) => {
+        if (cypher.includes('MATCH (e:CodeEmbedding) RETURN e.id AS id')) {
+          return stmtCalls
+            .filter((call) => call.cypher.startsWith('CREATE (e:CodeEmbedding'))
+            .flatMap((call) => call.params);
+        }
+        return baseQuery(cypher);
+      });
+      const { runEmbeddingPipeline } =
+        await import('../../src/core/embeddings/embedding-pipeline.js');
+      const result = await runEmbeddingPipeline(
+        query,
+        mockExecuteWithReusedStatement(),
+        () => {},
+        {},
+        undefined,
+        undefined,
+        new Map(),
+        undefined,
+        undefined,
+        {
+          path: path.join(dir, 'checkpoint.json'),
+          embeddingTextVersion: 'v2',
+          modelHash: 'model',
+          headCommit: 'head',
+          verifyCompleteness: true,
+        },
+      );
+      expect(result.completenessVerified).toBe(true);
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('reuses completed input vectors after an interrupted staged run', async () => {
+    const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'embedding-resume-'));
+    const previousBatchSize = process.env.ONTOINDEX_EMBED_SUB_BATCH;
+    try {
+      execFileSync('git', ['init'], { cwd: repo, stdio: 'ignore' });
+      process.env.ONTOINDEX_EMBED_SUB_BATCH = '1';
+      const embed = vi
+        .fn()
+        .mockResolvedValueOnce([new Float32Array(384).fill(0.1)])
+        .mockRejectedValueOnce(new Error('interrupted'))
+        .mockResolvedValue([new Float32Array(384).fill(0.2)]);
+      vi.doMock('../../src/core/embeddings/embedder.js', () => ({
+        initEmbedder: vi.fn(),
+        embedBatch: embed,
+        embedText: vi.fn(),
+        embeddingToArray: (v: Float32Array) => Array.from(v),
+        isEmbedderReady: () => true,
+      }));
+      vi.doMock('../../src/core/lbug/lbug-adapter.js', () => ({ loadVectorExtension: vi.fn() }));
+      const nodes = [
+        makeNode({ id: 'Const:a', label: 'Const', name: 'a', content: 'a' }),
+        makeNode({ id: 'Const:b', label: 'Const', name: 'b', content: 'b' }),
+      ];
+      const query = mockExecuteQuery(nodes);
+      const write = mockExecuteWithReusedStatement();
+      const { runEmbeddingPipeline } =
+        await import('../../src/core/embeddings/embedding-pipeline.js');
+      const checkpoint = {
+        path: path.join(repo, 'checkpoint.json'),
+        embeddingTextVersion: 'v2',
+        modelHash: 'model',
+        headCommit: 'head',
+        repoPath: repo,
+        modelId: 'model',
+        revision: 'a'.repeat(40),
+      };
+      const args = [
+        query,
+        write,
+        () => {},
+        {},
+        undefined,
+        undefined,
+        new Map(),
+        undefined,
+        undefined,
+        checkpoint,
+      ] as const;
+      const consoleError = vi.spyOn(console, 'error').mockImplementation(() => {});
+      await expect(runEmbeddingPipeline(...args)).rejects.toThrow('interrupted');
+      await runEmbeddingPipeline(...args);
+      expect(embed).toHaveBeenCalledTimes(3);
+      expect(embed.mock.calls[0][0]).not.toEqual(embed.mock.calls[2][0]);
+      expect(embed.mock.calls[2][0]).toEqual(embed.mock.calls[1][0]);
+      consoleError.mockRestore();
+    } finally {
+      if (previousBatchSize === undefined) delete process.env.ONTOINDEX_EMBED_SUB_BATCH;
+      else process.env.ONTOINDEX_EMBED_SUB_BATCH = previousBatchSize;
+      await fs.rm(repo, { recursive: true, force: true });
+    }
+  });
 
   const mockExecuteQuery = (nodes: EmbeddableNode[]) => {
     return vi.fn().mockImplementation(async (cypher: string) => {
@@ -465,13 +597,7 @@ describe('runEmbeddingPipeline incremental filter', () => {
     let prevTail = '';
     const chunkContentHashes = new Map<number, string>();
     for (const chunk of chunks) {
-      const text = generateEmbeddingText(
-        node,
-        chunk.text,
-        chunkConfig,
-        chunk.chunkIndex,
-        prevTail,
-      );
+      const text = generateEmbeddingText(node, chunk.text, chunkConfig, chunk.chunkIndex, prevTail);
       chunkContentHashes.set(chunk.chunkIndex, chunkContentHash(text));
       prevTail = chunk.text.slice(-chunkConfig.overlap);
     }
@@ -1177,7 +1303,7 @@ describe('runEmbeddingPipeline incremental filter', () => {
     });
   });
 
-  it('resumes from a valid embedding checkpoint cursor', async () => {
+  it('does not trust a cursor without proof that staged rows survived', async () => {
     mockEmbedderSetup();
 
     const checkpointRepo = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-embed-cp-'));
@@ -1256,7 +1382,7 @@ describe('runEmbeddingPipeline incremental filter', () => {
     );
 
     expect(queryCalls.some((q) => q.includes("WHERE n.id > 'Function:func-a:src/a.ts'"))).toBe(
-      true,
+      false,
     );
     await expect(fs.access(checkpointPath)).rejects.toMatchObject({ code: 'ENOENT' });
 

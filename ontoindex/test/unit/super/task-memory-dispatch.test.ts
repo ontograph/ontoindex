@@ -15,6 +15,75 @@ afterEach(async () => {
   if (dir) await fs.rm(dir, { recursive: true, force: true });
 });
 
+it('connects discovered test scenarios to a client report through gn_context', async () => {
+  dir = await fs.realpath(await fs.mkdtemp(path.join(os.tmpdir(), 'task-behavior-')));
+  execFileSync('git', ['init', '-q', dir]);
+  const file = 'widget.test.ts';
+  await fs.writeFile(
+    path.join(dir, file),
+    "test('widget empty input', () => {\n  expect(widget('')).toBe(0);\n});\n",
+  );
+  const registrations = vi.spyOn(Server.prototype, 'setRequestHandler');
+  createMCPServer({
+    resolveRepo: async () => ({ id: 'fixture', name: 'fixture', repoPath: dir }),
+    ensureRepoInitialized: async () => {},
+    callTool: async () => ({}),
+  } as never);
+  const handler = registrations.mock.calls.find(
+    ([schema]) => schema === CallToolRequestSchema,
+  )?.[1] as any;
+  const call = async (args: Record<string, unknown>) => {
+    const response = await handler({
+      params: { name: 'gn_context', arguments: { repo: 'fixture', task_id: 'behavior', ...args } },
+    });
+    expect(response.isError, response.content[0].text).toBeFalsy();
+    return JSON.parse(response.content[0].text);
+  };
+  const context = await call({
+    action: 'context',
+    query: 'widget empty input',
+    token_budget: 8000,
+  });
+  expect(context.navigation.checks).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ kind: 'scenario', path: file, verification: 'unverified' }),
+    ]),
+  );
+  await fs.writeFile(
+    path.join(dir, 'report.json'),
+    JSON.stringify({
+      testResults: [
+        {
+          name: path.join(dir, file),
+          assertionResults: [{ title: 'widget empty input', status: 'passed' }],
+        },
+      ],
+    }),
+  );
+  await call({ action: 'output', path: 'report.json', exit_code: 0 });
+  const resumed = await call({ action: 'resume' });
+  expect(resumed.behaviorChecks).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        path: file,
+        verification: 'passed',
+        resultSource: 'client-provided-report',
+      }),
+    ]),
+  );
+  await fs.writeFile(path.join(dir, file), "test('widget changed input', () => {});\n");
+  const changed = await call({ action: 'resume' });
+  expect(changed.behaviorChecks).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({
+        path: file,
+        sourceStatus: 'changed_or_missing',
+        verification: 'unverified',
+      }),
+    ]),
+  );
+});
+
 it('keeps task memory isolated between HTTP server instances and resets it', async () => {
   dir = await fs.mkdtemp(path.join(os.tmpdir(), 'task-dispatch-'));
   await fs.writeFile(path.join(dir, 'sample.ts'), 'export const value = 1;\n');

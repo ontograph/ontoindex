@@ -1,0 +1,735 @@
+{
+  "benchmarkVersion": 1,
+  "repoPath": "/opt/homebrew/var/www/ontoindex",
+  "indexedCommit": "8090c66ef6f1712faddd842a0a0160dcb29cd157",
+  "index": {
+    "authority": "active-generation",
+    "sourceProvenance": {
+      "kind": "working-tree",
+      "head": "8090c66ef6f1712faddd842a0a0160dcb29cd157",
+      "changedPathCount": 12
+    },
+    "generationId": "1796897843803-9100-1xup56ikjoq"
+  },
+  "readMode": "committed",
+  "comparison": "legacy gn_explore + inspect(context) vs gn_context(action=context)",
+  "embeddingMode": "reported by the graph query; no embedding configuration is changed",
+  "budgetsBytes": [4096, 16000],
+  "taskCount": 4,
+  "runs": [
+    {
+      "taskId": "mcp-context-dispatch",
+      "scenario": "legacy: gn_explore + inspect(context) on top symbol",
+      "query": "How does OntoIndex register and dispatch MCP tool calls, especially gn_context?",
+      "expectedFiles": [
+        "ontoindex/src/mcp/server.ts",
+        "ontoindex/src/mcp/super/dispatch.ts",
+        "ontoindex/src/mcp/super/context.ts"
+      ],
+      "rankedFiles": [
+        "ontoindex/src/mcp/local/local-backend.ts",
+        "eval/analysis/analyze_results.py",
+        "ontoindex/src/core/ingestion/model/heritage-map.ts",
+        "ontoindex/src/mcp/super/tool-contract.ts"
+      ],
+      "quality": {
+        "expectedFileRecall": 0,
+        "expectedFilesFound": [],
+        "expectedFilesMissing": [
+          "ontoindex/src/mcp/server.ts",
+          "ontoindex/src/mcp/super/dispatch.ts",
+          "ontoindex/src/mcp/super/context.ts"
+        ],
+        "firstRelevantRank": null
+      },
+      "cost": {
+        "budgetBytes": null,
+        "requestCount": 2,
+        "pageCount": 1,
+        "totalResponseBytes": 23532,
+        "elapsedMs": 1548.52
+      },
+      "graph": {
+        "mode": "committed",
+        "indexedCommit": "8090c66ef6f1712faddd842a0a0160dcb29cd157",
+        "generation": "1796897843803-9100-1xup56ikjoq",
+        "sourceProvenance": "working-tree",
+        "workingTreeIncluded": true,
+        "excludedEvidence": ["manual overlays", "live LSP references"]
+      },
+      "sourceEvidence": {
+        "inspectContentIncluded": true,
+        "provenance": "working-tree"
+      }
+    },
+    {
+      "taskId": "mcp-context-dispatch",
+      "scenario": "unified: gn_context(action=context)",
+      "query": "How does OntoIndex register and dispatch MCP tool calls, especially gn_context?",
+      "expectedFiles": [
+        "ontoindex/src/mcp/server.ts",
+        "ontoindex/src/mcp/super/dispatch.ts",
+        "ontoindex/src/mcp/super/context.ts"
+      ],
+      "rankedFiles": [
+        "ontoindex/src/mcp/local/local-backend.ts",
+        "eval/analysis/analyze_results.py",
+        "ontoindex/src/core/ingestion/model/heritage-map.ts",
+        "ontoindex/src/mcp/super/tool-contract.ts",
+        "eval/tests/test_partial_scoring.py",
+        "ontoindex/src/core/ingestion/call-processor.ts",
+        "ontoindex/src/core/ingestion/call-resolution/utils.ts",
+        "ontoindex/src/mcp/shared/tool-registry.ts",
+        "ontoindex/src/mcp/super/help.ts"
+      ],
+      "quality": {
+        "expectedFileRecall": 0,
+        "expectedFilesFound": [],
+        "expectedFilesMissing": [
+          "ontoindex/src/mcp/server.ts",
+          "ontoindex/src/mcp/super/dispatch.ts",
+          "ontoindex/src/mcp/super/context.ts"
+        ],
+        "firstRelevantRank": null
+      },
+      "cost": {
+        "budgetBytes": 4096,
+        "requestCount": 3,
+        "pageCount": 3,
+        "firstPageBytes": 3961,
+        "totalResponseBytes": 11037,
+        "elapsedMs": 564.29,
+        "budgetViolations": 0
+      },
+      "graph": {
+        "status": "available",
+        "readMode": "committed",
+        "indexedCommit": "8090c66ef6f1712faddd842a0a0160dcb29cd157",
+        "source": "unverified-indexed-source",
+        "sourceProvenance": "unverified"
+      },
+      "capabilities": {
+        "graph": "available",
+        "embeddings": "unknown",
+        "embeddingsRequired": false
+      },
+      "sourceEvidence": {
+        "verifiedExcerptCount": 0,
+        "provenance": "unverified"
+      },
+      "warnings": [
+        "Committed source excerpts unavailable: index provenance does not verify the exact indexed Git commit..",
+        "Embedding availability was not reported; graph and lexical retrieval do not require embeddings."
+      ]
+    },
+    {
+      "taskId": "mcp-context-dispatch",
+      "scenario": "unified: gn_context(action=context)",
+      "query": "How does OntoIndex register and dispatch MCP tool calls, especially gn_context?",
+      "expectedFiles": [
+        "ontoindex/src/mcp/server.ts",
+        "ontoindex/src/mcp/super/dispatch.ts",
+        "ontoindex/src/mcp/super/context.ts"
+      ],
+      "rankedFiles": [
+        "ontoindex/src/mcp/local/local-backend.ts",
+        "eval/analysis/analyze_results.py",
+        "ontoindex/src/core/ingestion/model/heritage-map.ts",
+        "ontoindex/src/mcp/super/tool-contract.ts",
+        "eval/tests/test_partial_scoring.py",
+        "ontoindex/src/core/ingestion/call-processor.ts",
+        "ontoindex/src/core/ingestion/call-resolution/utils.ts",
+        "ontoindex/src/mcp/super/diagnose.ts",
+        "ontoindex/src/mcp/super/dispatch.ts",
+        "ontoindex/test/unit/super/help.test.ts",
+        "ontoindex/test/unit/super/tool-contract-policies.test.ts",
+        "ontoindex/test/unit/super/tool-contract.test.ts",
+        "ontoindex/src/mcp/shared/tool-registry.ts",
+        "ontoindex/src/mcp/super/help.ts"
+      ],
+      "quality": {
+        "expectedFileRecall": 0.333,
+        "expectedFilesFound": ["ontoindex/src/mcp/super/dispatch.ts"],
+        "expectedFilesMissing": [
+          "ontoindex/src/mcp/server.ts",
+          "ontoindex/src/mcp/super/context.ts"
+        ],
+        "firstRelevantRank": 9
+      },
+      "cost": {
+        "budgetBytes": 16000,
+        "requestCount": 1,
+        "pageCount": 1,
+        "firstPageBytes": 11014,
+        "totalResponseBytes": 11014,
+        "elapsedMs": 536.81,
+        "budgetViolations": 0
+      },
+      "graph": {
+        "status": "available",
+        "readMode": "committed",
+        "indexedCommit": "8090c66ef6f1712faddd842a0a0160dcb29cd157",
+        "source": "unverified-indexed-source",
+        "sourceProvenance": "unverified"
+      },
+      "capabilities": {
+        "graph": "available",
+        "embeddings": "unknown",
+        "embeddingsRequired": false
+      },
+      "sourceEvidence": {
+        "verifiedExcerptCount": 0,
+        "provenance": "unverified"
+      },
+      "warnings": [
+        "Committed source excerpts unavailable: index provenance does not verify the exact indexed Git commit..",
+        "Embedding availability was not reported; graph and lexical retrieval do not require embeddings."
+      ]
+    },
+    {
+      "taskId": "committed-read-provenance",
+      "scenario": "legacy: gn_explore + inspect(context) on top symbol",
+      "query": "How are committed graph reads pinned to an index generation and tagged with source provenance?",
+      "expectedFiles": [
+        "ontoindex/src/mcp/local/local-backend.ts",
+        "ontoindex/src/mcp/local/backend-overlay.ts",
+        "ontoindex/src/storage/repo-manager.ts"
+      ],
+      "rankedFiles": [
+        "ontoindex/test/unit/named-bindings/rust.test.ts",
+        "ontoindex/src/mcp/local/backend-overlay.ts",
+        "ontoindex/src/core/ingestion/enrichment/markdown-concept-clusters.ts",
+        "ontoindex/test/integration/parsing.test.ts",
+        "ontoindex/src/core/ingestion/call-extractors/configs/go.ts",
+        "ontoindex/src/core/ingestion/field-extractors/configs/jvm.ts",
+        "ontoindex/src/core/ingestion/field-extractors/configs/typescript-javascript.ts",
+        "ontoindex/src/core/ingestion/call-extractors/configs/c-cpp.ts",
+        "ontoindex/src/core/ingestion/call-extractors/configs/rust.ts",
+        "ontoindex/src/core/ingestion/languages/c-cpp.ts",
+        "ontoindex/src/core/ingestion/named-bindings/typescript.ts",
+        "ontoindex/src/core/ingestion/parsing-processor.ts",
+        "ontoindex/src/core/ingestion/route-extractors/response-shapes.ts",
+        "ontoindex/src/core/ingestion/type-env.ts",
+        "ontoindex/src/core/ingestion/type-extractors/c-cpp.ts",
+        "ontoindex/src/core/ingestion/type-extractors/csharp.ts",
+        "ontoindex/src/core/ingestion/type-extractors/go.ts",
+        "ontoindex/src/core/ingestion/type-extractors/jvm.ts"
+      ],
+      "quality": {
+        "expectedFileRecall": 0.333,
+        "expectedFilesFound": ["ontoindex/src/mcp/local/backend-overlay.ts"],
+        "expectedFilesMissing": [
+          "ontoindex/src/mcp/local/local-backend.ts",
+          "ontoindex/src/storage/repo-manager.ts"
+        ],
+        "firstRelevantRank": 2
+      },
+      "cost": {
+        "budgetBytes": null,
+        "requestCount": 2,
+        "pageCount": 1,
+        "totalResponseBytes": 35344,
+        "elapsedMs": 891.03
+      },
+      "graph": {
+        "mode": "committed",
+        "indexedCommit": "8090c66ef6f1712faddd842a0a0160dcb29cd157",
+        "generation": "1796897843803-9100-1xup56ikjoq",
+        "sourceProvenance": "working-tree",
+        "workingTreeIncluded": true,
+        "excludedEvidence": ["manual overlays", "live LSP references"]
+      },
+      "sourceEvidence": {
+        "inspectContentIncluded": true,
+        "provenance": "working-tree"
+      }
+    },
+    {
+      "taskId": "committed-read-provenance",
+      "scenario": "unified: gn_context(action=context)",
+      "query": "How are committed graph reads pinned to an index generation and tagged with source provenance?",
+      "expectedFiles": [
+        "ontoindex/src/mcp/local/local-backend.ts",
+        "ontoindex/src/mcp/local/backend-overlay.ts",
+        "ontoindex/src/storage/repo-manager.ts"
+      ],
+      "rankedFiles": [
+        "ontoindex/test/unit/named-bindings/rust.test.ts",
+        "ontoindex/src/mcp/local/backend-overlay.ts",
+        "ontoindex/src/core/ingestion/enrichment/markdown-concept-clusters.ts",
+        "ontoindex/test/integration/parsing.test.ts",
+        "ontoindex/src/core/ingestion/call-extractors/configs/go.ts",
+        "ontoindex/src/core/ingestion/field-extractors/configs/jvm.ts",
+        "ontoindex/src/core/ingestion/field-extractors/configs/typescript-javascript.ts",
+        "ontoindex/src/core/ingestion/call-extractors/configs/c-cpp.ts",
+        "ontoindex/test/integration/overlay-cross-process.test.ts",
+        "ontoindex/test/integration/workspace-graph-snapshot.test.ts",
+        "ontoindex/test/unit/backend-overlay.test.ts",
+        "ontoindex/test/unit/overlay-generations.test.ts",
+        "ontoindex/test/unit/markdown-concept-clusters.test.ts",
+        "ontoindex/src/core/ingestion/call-extractors/configs/rust.ts",
+        "ontoindex/src/core/ingestion/languages/c-cpp.ts",
+        "ontoindex/src/core/ingestion/named-bindings/typescript.ts",
+        "ontoindex/src/core/ingestion/parsing-processor.ts",
+        "ontoindex/src/core/ingestion/route-extractors/response-shapes.ts",
+        "ontoindex/src/core/ingestion/type-env.ts",
+        "ontoindex/src/core/ingestion/type-extractors/c-cpp.ts",
+        "ontoindex/src/core/ingestion/type-extractors/csharp.ts",
+        "ontoindex/src/core/ingestion/type-extractors/go.ts",
+        "ontoindex/src/core/ingestion/type-extractors/jvm.ts",
+        "ontoindex/src/mcp/local/backend-context.ts",
+        "ontoindex/src/mcp/local/backend-impact.ts",
+        "ontoindex/src/mcp/local/backend-search.ts",
+        "ontoindex/src/mcp/local/backend-symbol-resolution.ts",
+        "ontoindex/src/core/lbug/pool-adapter.ts",
+        "ontoindex/src/core/ingestion/enrichment/markdown-knowledge-report.ts",
+        "ontoindex/src/core/ingestion/pipeline-phases/concepts.ts",
+        "ontoindex/src/core/runtime/semantic-contracts.ts",
+        "ontoindex/src/mcp/local/backend-repomap.ts"
+      ],
+      "quality": {
+        "expectedFileRecall": 0.333,
+        "expectedFilesFound": ["ontoindex/src/mcp/local/backend-overlay.ts"],
+        "expectedFilesMissing": [
+          "ontoindex/src/mcp/local/local-backend.ts",
+          "ontoindex/src/storage/repo-manager.ts"
+        ],
+        "firstRelevantRank": 2
+      },
+      "cost": {
+        "budgetBytes": 4096,
+        "requestCount": 8,
+        "pageCount": 8,
+        "firstPageBytes": 3973,
+        "totalResponseBytes": 31600,
+        "elapsedMs": 529,
+        "budgetViolations": 0
+      },
+      "graph": {
+        "status": "available",
+        "readMode": "committed",
+        "indexedCommit": "8090c66ef6f1712faddd842a0a0160dcb29cd157",
+        "source": "unverified-indexed-source",
+        "sourceProvenance": "unverified"
+      },
+      "capabilities": {
+        "graph": "available",
+        "embeddings": "unknown",
+        "embeddingsRequired": false
+      },
+      "sourceEvidence": {
+        "verifiedExcerptCount": 0,
+        "provenance": "unverified"
+      },
+      "warnings": [
+        "Committed source excerpts unavailable: index provenance does not verify the exact indexed Git commit..",
+        "Relationships for childForFieldName were truncated by the symbol-context limit.",
+        "Embedding availability was not reported; graph and lexical retrieval do not require embeddings."
+      ]
+    },
+    {
+      "taskId": "committed-read-provenance",
+      "scenario": "unified: gn_context(action=context)",
+      "query": "How are committed graph reads pinned to an index generation and tagged with source provenance?",
+      "expectedFiles": [
+        "ontoindex/src/mcp/local/local-backend.ts",
+        "ontoindex/src/mcp/local/backend-overlay.ts",
+        "ontoindex/src/storage/repo-manager.ts"
+      ],
+      "rankedFiles": [
+        "ontoindex/test/unit/named-bindings/rust.test.ts",
+        "ontoindex/src/mcp/local/backend-overlay.ts",
+        "ontoindex/src/core/ingestion/enrichment/markdown-concept-clusters.ts",
+        "ontoindex/src/core/ingestion/call-extractors/configs/go.ts",
+        "ontoindex/src/core/ingestion/field-extractors/configs/jvm.ts",
+        "ontoindex/src/core/ingestion/field-extractors/configs/typescript-javascript.ts",
+        "ontoindex/test/integration/parsing.test.ts",
+        "ontoindex/src/core/ingestion/call-extractors/configs/c-cpp.ts",
+        "ontoindex/src/core/ingestion/call-extractors/configs/rust.ts",
+        "ontoindex/src/core/ingestion/languages/c-cpp.ts",
+        "ontoindex/src/core/ingestion/named-bindings/typescript.ts",
+        "ontoindex/src/core/ingestion/parsing-processor.ts",
+        "ontoindex/src/core/ingestion/route-extractors/response-shapes.ts",
+        "ontoindex/src/core/ingestion/type-env.ts",
+        "ontoindex/src/core/ingestion/type-extractors/c-cpp.ts",
+        "ontoindex/src/core/ingestion/type-extractors/csharp.ts",
+        "ontoindex/src/core/ingestion/type-extractors/go.ts",
+        "ontoindex/src/core/ingestion/type-extractors/jvm.ts",
+        "ontoindex/src/mcp/local/backend-context.ts",
+        "ontoindex/src/mcp/local/backend-impact.ts",
+        "ontoindex/test/integration/overlay-cross-process.test.ts",
+        "ontoindex/test/integration/workspace-graph-snapshot.test.ts",
+        "ontoindex/test/unit/backend-overlay.test.ts",
+        "ontoindex/test/unit/overlay-generations.test.ts",
+        "ontoindex/test/unit/markdown-concept-clusters.test.ts",
+        "ontoindex/src/mcp/local/backend-search.ts",
+        "ontoindex/src/mcp/local/backend-symbol-resolution.ts",
+        "ontoindex/src/core/lbug/pool-adapter.ts",
+        "ontoindex/src/core/ingestion/enrichment/markdown-knowledge-report.ts",
+        "ontoindex/src/core/ingestion/pipeline-phases/concepts.ts",
+        "ontoindex/src/core/runtime/semantic-contracts.ts",
+        "ontoindex/src/mcp/local/backend-repomap.ts"
+      ],
+      "quality": {
+        "expectedFileRecall": 0.333,
+        "expectedFilesFound": ["ontoindex/src/mcp/local/backend-overlay.ts"],
+        "expectedFilesMissing": [
+          "ontoindex/src/mcp/local/local-backend.ts",
+          "ontoindex/src/storage/repo-manager.ts"
+        ],
+        "firstRelevantRank": 2
+      },
+      "cost": {
+        "budgetBytes": 16000,
+        "requestCount": 2,
+        "pageCount": 2,
+        "firstPageBytes": 15776,
+        "totalResponseBytes": 25339,
+        "elapsedMs": 516.49,
+        "budgetViolations": 0
+      },
+      "graph": {
+        "status": "available",
+        "readMode": "committed",
+        "indexedCommit": "8090c66ef6f1712faddd842a0a0160dcb29cd157",
+        "source": "unverified-indexed-source",
+        "sourceProvenance": "unverified"
+      },
+      "capabilities": {
+        "graph": "available",
+        "embeddings": "unknown",
+        "embeddingsRequired": false
+      },
+      "sourceEvidence": {
+        "verifiedExcerptCount": 0,
+        "provenance": "unverified"
+      },
+      "warnings": [
+        "Committed source excerpts unavailable: index provenance does not verify the exact indexed Git commit..",
+        "Relationships for childForFieldName were truncated by the symbol-context limit.",
+        "Embedding availability was not reported; graph and lexical retrieval do not require embeddings."
+      ]
+    },
+    {
+      "taskId": "semantic-fallback",
+      "scenario": "legacy: gn_explore + inspect(context) on top symbol",
+      "query": "Where does semantic search detect missing embeddings and fall back to lexical retrieval?",
+      "expectedFiles": [
+        "ontoindex/src/mcp/local/backend-search.ts",
+        "ontoindex/src/core/embeddings/ann-neighbor-store.ts",
+        "ontoindex/src/core/embeddings/zvec-semantic-backend.ts"
+      ],
+      "rankedFiles": [
+        "ontoindex-web/src/core/llm/tool-defs/cypher.ts",
+        "ontoindex/src/mcp/local/local-backend.ts",
+        "ontoindex/src/cli/status.ts",
+        "ontoindex/src/core/ingestion/parsing-processor.ts",
+        "ontoindex-web/src/core/llm/tools.ts"
+      ],
+      "quality": {
+        "expectedFileRecall": 0,
+        "expectedFilesFound": [],
+        "expectedFilesMissing": [
+          "ontoindex/src/mcp/local/backend-search.ts",
+          "ontoindex/src/core/embeddings/ann-neighbor-store.ts",
+          "ontoindex/src/core/embeddings/zvec-semantic-backend.ts"
+        ],
+        "firstRelevantRank": null
+      },
+      "cost": {
+        "budgetBytes": null,
+        "requestCount": 2,
+        "pageCount": 1,
+        "totalResponseBytes": 16248,
+        "elapsedMs": 516.95
+      },
+      "graph": {
+        "mode": "committed",
+        "indexedCommit": "8090c66ef6f1712faddd842a0a0160dcb29cd157",
+        "generation": "1796897843803-9100-1xup56ikjoq",
+        "sourceProvenance": "working-tree",
+        "workingTreeIncluded": true,
+        "excludedEvidence": ["manual overlays", "live LSP references"]
+      },
+      "sourceEvidence": {
+        "inspectContentIncluded": true,
+        "provenance": "working-tree"
+      }
+    },
+    {
+      "taskId": "semantic-fallback",
+      "scenario": "unified: gn_context(action=context)",
+      "query": "Where does semantic search detect missing embeddings and fall back to lexical retrieval?",
+      "expectedFiles": [
+        "ontoindex/src/mcp/local/backend-search.ts",
+        "ontoindex/src/core/embeddings/ann-neighbor-store.ts",
+        "ontoindex/src/core/embeddings/zvec-semantic-backend.ts"
+      ],
+      "rankedFiles": [
+        "ontoindex-web/src/core/llm/tool-defs/cypher.ts",
+        "ontoindex/src/mcp/local/local-backend.ts",
+        "ontoindex/src/cli/status.ts",
+        "ontoindex/src/core/ingestion/parsing-processor.ts",
+        "ontoindex-web/src/core/llm/tools.ts",
+        "ontoindex/test/unit/status.test.ts",
+        "ontoindex-shared/src/language-detection.ts",
+        "ontoindex/src/analysis-packs/execution.ts"
+      ],
+      "quality": {
+        "expectedFileRecall": 0,
+        "expectedFilesFound": [],
+        "expectedFilesMissing": [
+          "ontoindex/src/mcp/local/backend-search.ts",
+          "ontoindex/src/core/embeddings/ann-neighbor-store.ts",
+          "ontoindex/src/core/embeddings/zvec-semantic-backend.ts"
+        ],
+        "firstRelevantRank": null
+      },
+      "cost": {
+        "budgetBytes": 4096,
+        "requestCount": 4,
+        "pageCount": 4,
+        "firstPageBytes": 3956,
+        "totalResponseBytes": 13870,
+        "elapsedMs": 520.75,
+        "budgetViolations": 0
+      },
+      "graph": {
+        "status": "available",
+        "readMode": "committed",
+        "indexedCommit": "8090c66ef6f1712faddd842a0a0160dcb29cd157",
+        "source": "unverified-indexed-source",
+        "sourceProvenance": "unverified"
+      },
+      "capabilities": {
+        "graph": "available",
+        "embeddings": "unknown",
+        "embeddingsRequired": false
+      },
+      "sourceEvidence": {
+        "verifiedExcerptCount": 0,
+        "provenance": "unverified"
+      },
+      "warnings": [
+        "Committed source excerpts unavailable: index provenance does not verify the exact indexed Git commit..",
+        "Embedding availability was not reported; graph and lexical retrieval do not require embeddings."
+      ]
+    },
+    {
+      "taskId": "semantic-fallback",
+      "scenario": "unified: gn_context(action=context)",
+      "query": "Where does semantic search detect missing embeddings and fall back to lexical retrieval?",
+      "expectedFiles": [
+        "ontoindex/src/mcp/local/backend-search.ts",
+        "ontoindex/src/core/embeddings/ann-neighbor-store.ts",
+        "ontoindex/src/core/embeddings/zvec-semantic-backend.ts"
+      ],
+      "rankedFiles": [
+        "ontoindex-web/src/core/llm/tool-defs/cypher.ts",
+        "ontoindex/src/mcp/local/local-backend.ts",
+        "ontoindex/src/cli/status.ts",
+        "ontoindex/src/core/ingestion/parsing-processor.ts",
+        "ontoindex-web/src/core/llm/tools.ts",
+        "ontoindex/test/unit/status.test.ts",
+        "ontoindex-shared/src/language-detection.ts",
+        "ontoindex/src/analysis-packs/execution.ts"
+      ],
+      "quality": {
+        "expectedFileRecall": 0,
+        "expectedFilesFound": [],
+        "expectedFilesMissing": [
+          "ontoindex/src/mcp/local/backend-search.ts",
+          "ontoindex/src/core/embeddings/ann-neighbor-store.ts",
+          "ontoindex/src/core/embeddings/zvec-semantic-backend.ts"
+        ],
+        "firstRelevantRank": null
+      },
+      "cost": {
+        "budgetBytes": 16000,
+        "requestCount": 1,
+        "pageCount": 1,
+        "firstPageBytes": 11005,
+        "totalResponseBytes": 11005,
+        "elapsedMs": 475.02,
+        "budgetViolations": 0
+      },
+      "graph": {
+        "status": "available",
+        "readMode": "committed",
+        "indexedCommit": "8090c66ef6f1712faddd842a0a0160dcb29cd157",
+        "source": "unverified-indexed-source",
+        "sourceProvenance": "unverified"
+      },
+      "capabilities": {
+        "graph": "available",
+        "embeddings": "unknown",
+        "embeddingsRequired": false
+      },
+      "sourceEvidence": {
+        "verifiedExcerptCount": 0,
+        "provenance": "unverified"
+      },
+      "warnings": [
+        "Committed source excerpts unavailable: index provenance does not verify the exact indexed Git commit..",
+        "Embedding availability was not reported; graph and lexical retrieval do not require embeddings."
+      ]
+    },
+    {
+      "taskId": "workspace-preparation",
+      "scenario": "legacy: gn_explore + inspect(context) on top symbol",
+      "query": "How are workspace graph reads prepared and how are preparation timeouts handled?",
+      "expectedFiles": [
+        "ontoindex/src/mcp/local/local-backend-repo-runtime.ts",
+        "ontoindex/src/mcp/local/backend-overlay.ts",
+        "ontoindex/src/mcp/super/names.ts"
+      ],
+      "rankedFiles": [
+        "ontoindex/src/mcp/local/local-backend.ts",
+        "ontoindex/src/cli/tool.ts",
+        "ontoindex/src/mcp/local/local-backend-repo-runtime.ts"
+      ],
+      "quality": {
+        "expectedFileRecall": 0.333,
+        "expectedFilesFound": ["ontoindex/src/mcp/local/local-backend-repo-runtime.ts"],
+        "expectedFilesMissing": [
+          "ontoindex/src/mcp/local/backend-overlay.ts",
+          "ontoindex/src/mcp/super/names.ts"
+        ],
+        "firstRelevantRank": 3
+      },
+      "cost": {
+        "budgetBytes": null,
+        "requestCount": 2,
+        "pageCount": 1,
+        "totalResponseBytes": 79887,
+        "elapsedMs": 1840.88
+      },
+      "graph": {
+        "mode": "committed",
+        "indexedCommit": "8090c66ef6f1712faddd842a0a0160dcb29cd157",
+        "generation": "1796897843803-9100-1xup56ikjoq",
+        "sourceProvenance": "working-tree",
+        "workingTreeIncluded": true,
+        "excludedEvidence": ["manual overlays", "live LSP references"]
+      },
+      "sourceEvidence": {
+        "inspectContentIncluded": true,
+        "provenance": "working-tree"
+      }
+    },
+    {
+      "taskId": "workspace-preparation",
+      "scenario": "unified: gn_context(action=context)",
+      "query": "How are workspace graph reads prepared and how are preparation timeouts handled?",
+      "expectedFiles": [
+        "ontoindex/src/mcp/local/local-backend-repo-runtime.ts",
+        "ontoindex/src/mcp/local/backend-overlay.ts",
+        "ontoindex/src/mcp/super/names.ts"
+      ],
+      "rankedFiles": [
+        "ontoindex/src/mcp/local/local-backend.ts",
+        "ontoindex/src/cli/tool.ts",
+        "ontoindex/src/mcp/local/local-backend-repo-runtime.ts",
+        "ontoindex/test/unit/local-backend-repo-runtime.test.ts",
+        "ontoindex/test/unit/overlay-read-failure-quarantine.test.ts",
+        "ontoindex/src/mcp/local/tool-telemetry.ts",
+        "ontoindex/src/mcp/shared/response-source-lines.ts",
+        "ontoindex/src/mcp/local/backend-overlay.ts"
+      ],
+      "quality": {
+        "expectedFileRecall": 0.667,
+        "expectedFilesFound": [
+          "ontoindex/src/mcp/local/local-backend-repo-runtime.ts",
+          "ontoindex/src/mcp/local/backend-overlay.ts"
+        ],
+        "expectedFilesMissing": ["ontoindex/src/mcp/super/names.ts"],
+        "firstRelevantRank": 3
+      },
+      "cost": {
+        "budgetBytes": 4096,
+        "requestCount": 5,
+        "pageCount": 5,
+        "firstPageBytes": 3787,
+        "totalResponseBytes": 18704,
+        "elapsedMs": 541.75,
+        "budgetViolations": 0
+      },
+      "graph": {
+        "status": "available",
+        "readMode": "committed",
+        "indexedCommit": "8090c66ef6f1712faddd842a0a0160dcb29cd157",
+        "source": "unverified-indexed-source",
+        "sourceProvenance": "unverified"
+      },
+      "capabilities": {
+        "graph": "available",
+        "embeddings": "unknown",
+        "embeddingsRequired": false
+      },
+      "sourceEvidence": {
+        "verifiedExcerptCount": 0,
+        "provenance": "unverified"
+      },
+      "warnings": [
+        "Committed source excerpts unavailable: index provenance does not verify the exact indexed Git commit..",
+        "Embedding availability was not reported; graph and lexical retrieval do not require embeddings."
+      ]
+    },
+    {
+      "taskId": "workspace-preparation",
+      "scenario": "unified: gn_context(action=context)",
+      "query": "How are workspace graph reads prepared and how are preparation timeouts handled?",
+      "expectedFiles": [
+        "ontoindex/src/mcp/local/local-backend-repo-runtime.ts",
+        "ontoindex/src/mcp/local/backend-overlay.ts",
+        "ontoindex/src/mcp/super/names.ts"
+      ],
+      "rankedFiles": [
+        "ontoindex/src/mcp/local/local-backend.ts",
+        "ontoindex/src/cli/tool.ts",
+        "ontoindex/src/mcp/local/local-backend-repo-runtime.ts",
+        "ontoindex/src/mcp/local/tool-telemetry.ts",
+        "ontoindex/src/mcp/shared/response-source-lines.ts",
+        "ontoindex/test/unit/calltool-dispatch.test.ts"
+      ],
+      "quality": {
+        "expectedFileRecall": 0.333,
+        "expectedFilesFound": ["ontoindex/src/mcp/local/local-backend-repo-runtime.ts"],
+        "expectedFilesMissing": [
+          "ontoindex/src/mcp/local/backend-overlay.ts",
+          "ontoindex/src/mcp/super/names.ts"
+        ],
+        "firstRelevantRank": 3
+      },
+      "cost": {
+        "budgetBytes": 16000,
+        "requestCount": 2,
+        "pageCount": 2,
+        "firstPageBytes": 15948,
+        "totalResponseBytes": 17175,
+        "elapsedMs": 586.21,
+        "budgetViolations": 0
+      },
+      "graph": {
+        "status": "available",
+        "readMode": "committed",
+        "indexedCommit": "8090c66ef6f1712faddd842a0a0160dcb29cd157",
+        "source": "unverified-indexed-source",
+        "sourceProvenance": "unverified"
+      },
+      "capabilities": {
+        "graph": "available",
+        "embeddings": "unknown",
+        "embeddingsRequired": false
+      },
+      "sourceEvidence": {
+        "verifiedExcerptCount": 0,
+        "provenance": "unverified"
+      },
+      "warnings": [
+        "Committed source excerpts unavailable: index provenance does not verify the exact indexed Git commit..",
+        "Embedding availability was not reported; graph and lexical retrieval do not require embeddings."
+      ]
+    }
+  ]
+}

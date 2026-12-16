@@ -1,4 +1,5 @@
 import { contextIntent } from './context-intent.js';
+import { behaviorSignals } from './context-behavior.js';
 
 type Row = Record<string, unknown>;
 type LexicalMatch = {
@@ -157,6 +158,7 @@ export function rankContextSymbols(
   files: Row[],
   query: string,
   relationships: Row[] = [],
+  excerpts?: Row[],
 ): Row[] {
   const names = new Set((query.match(/[\p{L}\p{N}_]+/gu) ?? []).map((s) => s.toLowerCase()));
   const intent = contextIntent(query);
@@ -166,6 +168,27 @@ export function rankContextSymbols(
       .map((row) => row.uid),
   );
   const fileRanks = new Map(files.map((file, i) => [file.path, i + 1]));
+  const signals = excerpts && behaviorSignals(query);
+  const evidence = (row: Row) => {
+    if (!signals) return 0;
+    let best = 0;
+    for (const excerpt of excerpts ?? []) {
+      if (
+        excerpt.path !== row.path ||
+        excerpt.part ||
+        excerpt.truncated ||
+        Number(excerpt.endLine) < Number(row.startLine) ||
+        Number(excerpt.startLine) > Number(row.endLine)
+      )
+        continue;
+      for (const line of String(excerpt.content ?? '').split('\n')) {
+        const code = line.replace(/^\d+:\s?/, '');
+        if (/^\s*(?:\/\/|\/\*|\*|#)/.test(code)) continue;
+        best = Math.max(best, signals.score(code));
+      }
+    }
+    return Math.min(best, 3) * 0.001;
+  };
   const unique = [...new Map(symbols.map((row) => [row.uid, row])).values()];
   return unique
     .sort((a, b) => {
@@ -173,8 +196,11 @@ export function rankContextSymbols(
         1 / (60 + Number(row.rank || 1)) +
         1 / (60 + (fileRanks.get(row.path) ?? files.length + 1)) +
         (typeof row.name === 'string' && names.has(row.name.toLowerCase()) ? 0.02 : 0) +
+        evidence(row) +
         (relationships.some(
-          (edge) => edge.fromUid === row.uid && String(edge.type).toLowerCase() === 'calls',
+          (edge) =>
+            (edge.fromUid === row.uid || (excerpts && edge.uid === row.uid)) &&
+            String(edge.type).toLowerCase() === 'calls',
         )
           ? 0.002
           : 0) +
@@ -254,7 +280,11 @@ const categorySizes = new WeakMap<
 >();
 
 /** Choose the most overrepresented retained category; preserve its leader. */
-export function contextTrimCategory(result: Row, preferredFiles = 1): string | undefined {
+export function contextTrimCategory(
+  result: Row,
+  preferredFiles = 1,
+  preferredExcerpts = 1,
+): string | undefined {
   let sizes = categorySizes.get(result);
   if (!sizes) {
     sizes = new Map();
@@ -288,7 +318,8 @@ export function contextTrimCategory(result: Row, preferredFiles = 1): string | u
       const candidates = group.keys.filter(
         (key) =>
           Array.isArray(result[key]) &&
-          (result[key] as unknown[]).length > (key === 'files' ? preferredFiles : 1),
+          (result[key] as unknown[]).length >
+            (key === 'files' ? preferredFiles : key === 'excerpts' ? preferredExcerpts : 1),
       );
       const size = group.keys.reduce((sum, key) => sum + sizeOf(key), 0);
       candidates.sort((a, b) => sizeOf(b) - sizeOf(a));

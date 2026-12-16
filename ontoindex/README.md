@@ -170,6 +170,8 @@ ontoindex mcp --project /path/to/target/repo
 
 - `ONTOINDEX_ROUTE_PROVIDER` is an optional absolute path to a trusted local ES module exporting a default route provider with `apiVersion: 1`, `id`, and an async `collect` function. The module runs with the indexer's permissions. Loading or validation errors fail indexing.
 - `ONTOINDEX_EMBEDDING_REVISION` selects a model revision for both indexing and MCP queries. Keep it consistent with `ONTOINDEX_EMBEDDING_MODEL_HASH` and the existing index.
+- With a local model pinned to a full commit hash, linked Git worktrees can reuse vectors for identical input text. The private cache in the common Git directory stores hashes and vectors. After an interrupted build, indexing scans the inputs again and reuses completed batches. HTTP providers and mutable revisions skip this cache.
+- `ONTOINDEX_MAX_ACTIVE_ANALYZE_JOBS` sets the ceiling for concurrent analysis jobs (1–8, default 2). Admission reserves 512 MiB and estimates 2 GiB per active job, with a minimum of one job. This estimate does not enforce an RSS limit. Managed runners sharing an OntoIndex home wait for a free slot, subject to the analysis timeout. The HTTP job manager applies its own admission limit and reports capacity errors for callers to retry.
 - `ONTOINDEX_ANALYSIS_TIMEOUT_MS` sets the managed analysis job deadline in milliseconds. The default is `1800000` (30 minutes); values must be positive integers no greater than `2147483647`. Invalid values use the default.
 - `ONTOINDEX_MAX_INTERNAL_ROWS` raises the ceiling for internal query results from `50000` to at most `200000`. Raising it can increase memory use. Embedding cache and hash limits are configured separately with `ONTOINDEX_MAX_CACHED_EMBEDDINGS` and `ONTOINDEX_MAX_EXISTING_EMBEDDING_HASHES`; each remains below the internal row ceiling.
 - Forced rebuilds preserve compatible existing embeddings. If their model identity or restoration cannot be verified, analysis fails before publishing a new index.
@@ -316,6 +318,18 @@ node scripts/context-evaluate.mjs observations.json --usage run-1 run-1.jsonl
 ```
 
 The collector reads the specified stream only. It sums completed turn usage, reports cached input separately and counts MCP text bytes and recorded command output bytes. Cached input is a subset of input. Reasoning tokens are part of output. Recorded text can already have been compacted. An edit following a failed command alone establishes neither a QA failure nor its resolution. An incomplete run cannot supply complete token totals. The evaluator reports measured counts and partial sums separately. Missing provider usage and quality assessments remain unknown. Retrieval-only tests measure the response size and its token estimate. None of these metrics determines subscription charges.
+
+### Follow-up reads and navigation replay
+
+Keep one `task_id` for related requests. Overlapping slices may refer to already returned lines with `repeatedSource.ranges`. A changed, complete workspace `full` or `symbol` read can return a smaller replacement block. Match `baseSha256` to the previous file, keep `unchangedPrefix` and `unchangedSuffix` lines of the previous selection and replace the middle with `linesText`. An empty middle can indicate deletion. Use `force_read: true` for fresh source if the base is unavailable. Anchored reads, cursor pages, API v1 and explicit receipts retain their own contracts.
+
+For unversioned reads a complete line range takes precedence over `format: "full"`. For `find`, the redundant `focus` format is ignored and context above ten lines per side is limited with a warning.
+
+```sh
+node scripts/context-replay.mjs /absolute/git/root completed.jsonl
+```
+
+Use a trusted checkout and a completed single-repository `codex exec --json` log or one JSON object of `gn_context` arguments per line. The runner starts the local build, checks and refreshes the index, and replays navigation against the present checkout. It does not execute recorded commands or reproduce historical edits. Each recorded task gets a new ID. For plain requests a cursor refers to the last page of the same task and action. The report contains timings, response text bytes and status flags without source or prompts. Check skipped requests separately. Exit codes are 0 for successful replay, 1 for an empty or failing run and 2 for setup or input failure. These measurements exclude model usage.
 
 ### Automatic capture in Codex
 

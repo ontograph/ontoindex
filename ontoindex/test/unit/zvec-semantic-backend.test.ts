@@ -186,6 +186,24 @@ describe('zvec semantic backend routing', () => {
     );
   });
 
+  it('reports whether vector search ran, including empty indexes and runtime failures', async () => {
+    const report = vi.fn();
+    await semanticSearch(repo, 'cache store', 5, undefined, report);
+    expect(report).toHaveBeenLastCalledWith({ status: 'available' });
+    mockExecuteQuery.mockResolvedValueOnce([]);
+    await semanticSearch(repo, 'cache store', 5, undefined, report);
+    expect(report).toHaveBeenLastCalledWith({
+      status: 'unavailable',
+      reason: 'No indexed embeddings.',
+    });
+    mockExecuteQuery.mockRejectedValueOnce(new Error('vector database failed'));
+    await semanticSearch(repo, 'cache store', 5, undefined, report);
+    expect(report).toHaveBeenLastCalledWith({
+      status: 'degraded',
+      reason: 'vector database failed',
+    });
+  });
+
   it('fails closed without querying vectors when configured and indexed revisions differ', async () => {
     const storagePath = await fs.mkdtemp(path.join(os.tmpdir(), 'ontoindex-revision-query-'));
     process.env.ONTOINDEX_EMBEDDING_REVISION = 'revision-b';
@@ -195,9 +213,9 @@ describe('zvec semantic backend routing', () => {
         JSON.stringify({ embedding_revision: 'revision-a', stats: { embeddings: 1 } }),
       );
 
-      await expect(semanticSearch({ ...repo, storagePath }, 'cache store', 5)).rejects.toBeInstanceOf(
-        EmbeddingRevisionMismatchError,
-      );
+      await expect(
+        semanticSearch({ ...repo, storagePath }, 'cache store', 5),
+      ).rejects.toBeInstanceOf(EmbeddingRevisionMismatchError);
 
       expect(mockEmbedQuery).not.toHaveBeenCalled();
       expect(mockExecuteQuery).not.toHaveBeenCalledWith(
@@ -287,9 +305,9 @@ describe('zvec semantic backend routing', () => {
         }),
       );
 
-      await expect(
-        semanticSearch({ ...repo, storagePath }, 'cache store', 5),
-      ).rejects.toThrow('Embedding model identity is missing from index metadata');
+      await expect(semanticSearch({ ...repo, storagePath }, 'cache store', 5)).rejects.toThrow(
+        'Embedding model identity is missing from index metadata',
+      );
 
       expect(mockEmbedQuery).not.toHaveBeenCalled();
       expect(mockExecuteQuery).not.toHaveBeenCalledWith(

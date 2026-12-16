@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { JobManager } from '../../src/server/analyze-job.js';
 
 describe('analyze API logic', () => {
@@ -10,6 +10,7 @@ describe('analyze API logic', () => {
 
   afterEach(async () => {
     await manager.dispose();
+    vi.restoreAllMocks();
   });
 
   it('creates a job and returns 202 shape', () => {
@@ -20,6 +21,7 @@ describe('analyze API logic', () => {
   });
 
   it('allows second job for different repo', () => {
+    vi.spyOn(process, 'availableMemory').mockReturnValue(8 * 1024 ** 3);
     const job1 = manager.createJob({ repoPath: '/repo-a' });
     manager.updateJob(job1.id, { status: 'analyzing' });
     const job2 = manager.createJob({ repoPath: '/repo-b' });

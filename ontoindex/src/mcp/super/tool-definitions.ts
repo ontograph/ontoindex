@@ -57,6 +57,9 @@ export const ONTOINDEX_SUPER_TOOLS: ToolDefinition[] = [
   {
     name: 'gn_context',
     description:
+      (process.env.ONTOINDEX_GUIDED_TOOLS === '1'
+        ? 'Start with action=context and query. Open an excerpt using gn_read with its ref, or pass targets with one ref per item. '
+        : '') +
       (process.env.ONTOINDEX_COMPACT_GUIDANCE === '1'
         ? 'Reuse task_id. auto accepts a query, pattern, symbol or path; read supports targets, find supports scopes. Follow cursors; use anchored only for a single source read (path and line range or symbol) before edits, never with targets, outline, signatures or receipts. Use force_read=true to recover repeated source. Omit format and budgets for automatic selection. output reads capture: logs; resume shows notes and usage; reset clears task memory. Snapshots and cursors expire or become invalid on restart.'
         : 'Use a consistent task_id. Try action=auto with a task query, exact pattern, symbol or path. For independent source reads pass targets with paths and optional symbols or line ranges. Follow the returned read cursor. Use find for scoped patterns and anchored for a single edit check. Omit format and budgets for automatic selection. Use force_read=true for source after a repeat. Pass a capture: handle as action=output path for logs. Resume shows usage and notes. Reset clears task memory. Snapshots and cursors expire or become invalid on restart.') +
@@ -99,6 +102,15 @@ export const ONTOINDEX_SUPER_TOOLS: ToolDefinition[] = [
             'For batch: gn_context navigation or artifact read requests. No nested batches, repo overrides or individual budgets. sameAs refers to a zero-based result index.',
         },
         repo: { type: 'string', description: 'Repository name or path.' },
+        ...(process.env.ONTOINDEX_GUIDED_TOOLS === '1'
+          ? {
+              ref: {
+                type: 'string',
+                description:
+                  'For read or auto, expand a returned excerpt in the same repo, task_id and mode. Omit other selectors.',
+              },
+            }
+          : {}),
         api_version: {
           type: 'integer',
           description: 'Optional request contract version. Version 1 is supported.',
@@ -120,6 +132,18 @@ export const ONTOINDEX_SUPER_TOOLS: ToolDefinition[] = [
           maxItems: 20,
           description: 'For find: match any of these patterns. Pass pattern or patterns.',
         },
+        file_glob: {
+          type: 'string',
+          description:
+            'For find: filter pattern or patterns by a repository-relative glob. Without a pattern, list matching Git-visible paths. Example: **/*.ts. No brace or extglob syntax. Workspace includes tracked and non-ignored untracked files. Committed uses the indexed commit. Follow the returned cursor.',
+        },
+        depth: {
+          type: 'integer',
+          minimum: 1,
+          maximum: 20,
+          description:
+            'For file_glob without a pattern: return a tree as file and directory paths up to this depth relative to scope (or root). Empty and ignored directories are not listed.',
+        },
         regex: {
           type: 'boolean',
           description: 'Interpret find patterns as Git extended regular expressions.',
@@ -127,7 +151,7 @@ export const ONTOINDEX_SUPER_TOOLS: ToolDefinition[] = [
         scope: {
           type: 'string',
           description:
-            'For find: repository-relative file or directory; path is an alias. Omit scope or use . or / for the repository root.',
+            'For find, context or symbol: repository-relative file or directory. For find, path is an alias. Omit scope or use . or / for the repository root.',
         },
         extensions: {
           type: 'array',
@@ -209,7 +233,7 @@ export const ONTOINDEX_SUPER_TOOLS: ToolDefinition[] = [
           minItems: 1,
           maxItems: 20,
           description:
-            'For changes or find: up to 20 repository-relative files or directories; directories include descendants. For find, use paths without path, scope or within_symbol.',
+            'For read: up to 20 file paths as an alternative to targets, without path or targets. For changes or find: files or directories; directories include descendants. For find, use paths without path, scope or within_symbol.',
         },
         symbol: {
           type: 'string',
@@ -229,15 +253,21 @@ export const ONTOINDEX_SUPER_TOOLS: ToolDefinition[] = [
             type: 'object',
             properties: {
               path: { type: 'string' },
+              ...(process.env.ONTOINDEX_GUIDED_TOOLS === '1' ? { ref: { type: 'string' } } : {}),
               symbol: { type: 'string' },
               symbol_uid: { type: 'string' },
               start_line: { type: 'integer', minimum: 1 },
               end_line: { type: 'integer', minimum: 1 },
               format: { type: 'string', enum: ['auto', 'full', 'slice', 'symbol'] },
             },
-            required: ['path'],
+            ...(process.env.ONTOINDEX_GUIDED_TOOLS === '1'
+              ? { oneOf: [{ required: ['ref'] }, { required: ['path'] }] }
+              : { required: ['path'] }),
           },
           description:
+            (process.env.ONTOINDEX_GUIDED_TOOLS === '1'
+              ? 'An excerpt ref alone can replace any path target. '
+              : '') +
             'Up to 20 independent source reads: each target has a path and optionally one symbol, symbol_uid, or inclusive start_line and optional end_line. Without end_line, the range ends at snapshot EOF. A path alone reads the full file. A target format must match its selector. Omit top-level format for mixed targets; full and slice also work with matching targets. Results share one budget and continue with action=read and the returned cursor. Anchors and read receipts require a standalone read.',
         },
         format: {

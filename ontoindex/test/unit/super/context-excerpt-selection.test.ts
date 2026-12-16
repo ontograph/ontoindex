@@ -4,9 +4,72 @@ import {
   promoteContextExcerpt,
   selectAdditionalLexicalPath,
   selectContextExcerptAnchor,
+  selectLexicalCompanion,
+  preferRuleDefinition,
+  LEXICAL_COMPANION_REASON,
 } from '../../../src/mcp/super/context-excerpt-selection.js';
 
 describe('context excerpt selection', () => {
+  it('inserts a verified alternative without losing displaced parts or changing the first excerpt', () => {
+    const first = { path: 'a.ts', content: '1: first' };
+    const part = { path: 'a.ts', content: '2: split', part: { index: 0 } };
+    const continuation = { path: 'a.ts', content: '2: continued', part: { index: 1 } };
+    const alternative = {
+      path: 'b.ts',
+      content: '8: before\n9: matching text\n10: after',
+      reason: 'original',
+    };
+    const hint = { path: 'b.ts', anchor: 9, text: 'matching text' };
+    const rows = [first, part, continuation, alternative];
+    expect(selectLexicalCompanion(rows, alternative, hint, false)).toBe(true);
+    expect(rows).toEqual([
+      first,
+      { ...alternative, originalReason: 'original', reason: LEXICAL_COMPANION_REASON },
+      part,
+      continuation,
+    ]);
+    const blocked = [first, part, continuation];
+    expect(selectLexicalCompanion(blocked, alternative, hint, true)).toBe(false);
+    expect(selectLexicalCompanion(blocked, alternative, { ...hint, text: 'stale' }, false)).toBe(
+      false,
+    );
+    expect(blocked).toEqual([first, part, continuation]);
+    expect(selectLexicalCompanion(blocked, alternative, hint, false)).toBe(true);
+    expect(blocked.slice(2)).toEqual([part, continuation]);
+  });
+
+  it('only puts a rule definition first when declaration, use, branching and query terms agree', () => {
+    const use = { path: 'caller.ts', content: '1: return acceptsParcel(item);' };
+    const rule = {
+      path: 'rules.ts',
+      content:
+        '1: function acceptsParcel(parcel) {\n2: if (parcel.expired) return false;\n3: return true;\n4: }',
+    };
+    const rows = [use, rule];
+    preferRuleDefinition(rows, ['parcel', 'expired'], false);
+    expect(rows).toEqual([rule, use]);
+    for (const [terms, protectedPair] of [
+      [['parcel'], false],
+      [['parcel', 'expired'], true],
+    ] as const) {
+      const unchanged = [use, rule];
+      preferRuleDefinition(unchanged, [...terms], protectedPair);
+      expect(unchanged).toEqual([use, rule]);
+    }
+    const unrelated = [
+      use,
+      { ...rule, content: rule.content.replace('acceptsParcel', 'differentRule') },
+    ];
+    preferRuleDefinition(unrelated, ['parcel', 'expired'], false);
+    expect(unrelated[0]).toBe(use);
+    const declarationOnly = {
+      ...use,
+      content: '1: function acceptsParcel(parcel) { return parcel; }',
+    };
+    const declarations = [declarationOnly, rule];
+    preferRuleDefinition(declarations, ['parcel', 'expired'], false);
+    expect(declarations[0]).toBe(declarationOnly);
+  });
   it('uses the complete filename phrase from the query when search terms are reduced', () => {
     const query =
       'Investigate how the parcel ledger handles records and explain the relevant processing and persistence flow for all users across the service';

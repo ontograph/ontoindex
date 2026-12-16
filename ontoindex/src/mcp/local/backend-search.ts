@@ -22,7 +22,8 @@ import {
 import { mergeSymbolsWithRRF } from '../../core/search/symbol-merge.js';
 import type { EnrichedSymbolRow, RRFTraceEntry } from '../../core/search/symbol-merge.js';
 import { applyEnsemble, MIN_VEC_POOL_SIZE } from '../../core/search/per-intent-ensemble.js';
-import { graphTraversalRank } from '../../core/search/graph-traversal-rank.js';
+import { graphTraversalRankWithDiagnostics } from '../../core/search/graph-traversal-rank.js';
+import { graphRerankPolicy, rerankGraphCandidates } from '../../core/search/graph-rerank.js';
 import type { GraphEdgeType } from '../../core/search/graph-traversal-rank.js';
 import {
   appendQueryLog,
@@ -235,16 +236,32 @@ export interface RetrievalDiagnosticsLane {
   candidateCount: number;
   emittedCount: number;
   warnings: string[];
+  executed?: boolean;
 }
 
 export interface RetrievalDiagnostics {
   lanes: RetrievalDiagnosticsLane[];
   warnings: string[];
   vectorBackend?: SemanticVectorBackendStatus;
+  embeddings?: { status: 'available' | 'unavailable' | 'degraded' | 'unknown'; reason?: string };
+  ranking?: Array<{ id: string; score: number; trace: RRFTraceEntry[] }>;
+  graph?: {
+    status: 'skipped' | 'no-seeds' | 'empty' | 'failed' | 'partial' | 'completed';
+    seedCount: number;
+    nonzeroContributionCount: number;
+    impacted: boolean;
+    candidates: Array<{
+      id: string;
+      contribution: number;
+      before: number | null;
+      after: number | null;
+    }>;
+  };
 }
 
 interface DiagnosticLaneInput {
   name: string;
+  executed?: boolean;
   candidateRows?: readonly EnrichedSymbolRow[];
   emittedRows?: readonly EnrichedSymbolRow[];
   candidateCount?: number;
@@ -291,6 +308,10 @@ interface TypedLaneSearchState {
   capabilitiesUsed: Set<string>;
   capabilitiesMissing: Set<string>;
   candidateMap: Map<string, RetrievalCandidate>;
+  graphExecuted: boolean;
+  graphSeedCount: number;
+  graphFailures: number;
+  graphSuccesses: number;
 }
 
 interface FrontierSearchInput {
@@ -521,6 +542,7 @@ function buildRetrievalDiagnostics(
         : [...candidateKeys].filter((key) => emittedKeys.has(key)).length;
     return {
       name: lane.name,
+      ...(lane.executed !== undefined ? { executed: lane.executed } : {}),
       candidateCount: Math.max(0, Math.floor(candidateCount)),
       emittedCount: Math.max(0, Math.floor(emittedCount)),
       warnings: uniqueStrings([...(lane.warnings ?? [])]),
@@ -1334,6 +1356,7 @@ function prependLockedResults(
   if (lockedResults.length === 0) return merged;
 
   const lockedKeys = new Set(lockedResults.map((row) => row.nodeId || row.filePath));
+  const original = new Map(merged);
   const unlocked = merged.filter(([key]) => !lockedKeys.has(key));
   const prefixScoreBase = (unlocked[0]?.[1].score ?? 0) + lockedResults.length + 1;
 
@@ -1343,6 +1366,9 @@ function prependLockedResults(
       {
         score: prefixScoreBase - index * 0.000001,
         data: row,
+        ...(original.get(row.nodeId || row.filePath)?.trace
+          ? { trace: original.get(row.nodeId || row.filePath)!.trace }
+          : {}),
       },
     ],
   );
@@ -1370,6 +1396,10 @@ async function routeTypedQuery(
     capabilitiesUsed: new Set(['typed-query']),
     capabilitiesMissing: new Set<string>(),
     candidateMap: new Map<string, RetrievalCandidate>(),
+    graphExecuted: false,
+    graphSeedCount: 0,
+    graphFailures: 0,
+    graphSuccesses: 0,
   };
 
   let cachedEmbeddingsAvailable: boolean | undefined;
@@ -1537,10 +1567,27 @@ async function routeTypedQuery(
 
       const edgeTypes: GraphEdgeType[] =
         queryIntent === 'calls-of' ? ['CALLS'] : ['IMPORTS', 'CALLS'];
-      const graphMatches = await timer.time(
+      const validSeeds = seedRows.filter((row) => row.nodeId).slice(0, 10);
+      state.graphSeedCount += validSeeds.length;
+      if (validSeeds.length === 0) {
+        state.warnings.push(`Typed graph line ${line.lineNumber} has no graph seeds.`);
+        state.bm25Results.push(...seedRows);
+        recordRetrievalRows(
+          state.candidateMap,
+          seedRows,
+          line.type,
+          createTypedEvidenceReference(line, 'bm25'),
+        );
+        continue;
+      }
+      state.graphExecuted = true;
+      const traversal = await timer.time(
         'graph_traversal',
-        graphTraversalRank(repo.id, seedRows.slice(0, 10), edgeTypes, 2, 50),
+        graphTraversalRankWithDiagnostics(repo.id, validSeeds, edgeTypes, 2, 50),
       );
+      state.graphFailures += traversal.report.queriesFailed;
+      state.graphSuccesses += traversal.report.queriesSucceeded;
+      const graphMatches = traversal.rows;
       if (graphMatches.length === 0) {
         state.warnings.push(
           `Typed graph line ${line.lineNumber} produced no traversal hits; falling back to BM25 seeds.`,
@@ -1703,6 +1750,7 @@ export async function query(
   // Default OFF — existing v12 RRF code path runs unchanged for all production users.
   const intentEnsembleEnabled =
     params.intent_ensemble ?? process.env.ONTOINDEX_INTENT_ENSEMBLE === '1';
+  const graphRerankEnabled = process.env.ONTOINDEX_GRAPH_RERANK === '1';
 
   const classifierQuery =
     searchInput.mode === 'typed'
@@ -1715,6 +1763,9 @@ export async function query(
   // Both unset = no routing (existing single-model behaviour preserved).
   const intentResult = classifyIntent(classifierQuery);
   const queryIntent: Intent = intentResult.intent;
+  const graphPolicy = graphRerankEnabled
+    ? graphRerankPolicy(classifierQuery, intentResult)
+    : undefined;
   const intentModelOverride: string | undefined = (() => {
     if (queryIntent === 'cross-file-impact') {
       return process.env.ONTOINDEX_EMBEDDING_MODEL_IMPACT ?? process.env.ONTOINDEX_EMBEDDING_MODEL;
@@ -1733,6 +1784,9 @@ export async function query(
     capabilities: [
       `result-limits:${processLimit}:${maxSymbolsPerProcess}:${definitionLimit}`,
       ...(intentEnsembleEnabled ? ['intent-ensemble'] : []),
+      ...(graphRerankEnabled
+        ? [`graph-rerank-v1:${process.env.ONTOINDEX_INTENT_WEIGHTS_JSON ?? ''}`]
+        : []),
       ...(params.include_citations ? ['citations'] : []),
       ...(params.include_lsp_refs ? ['lsp-refs'] : []),
       ...(intentModelOverride ? [`embedding-model:${intentModelOverride}`] : []),
@@ -1825,6 +1879,14 @@ export async function query(
   let typedCapabilitiesUsed = new Set<string>();
   let typedCapabilitiesMissing = new Set<string>();
   let typedCandidateMap: Map<string, RetrievalCandidate> | undefined;
+  let embeddingStatus: NonNullable<RetrievalDiagnostics['embeddings']> = { status: 'unknown' };
+  let vectorExecuted = false;
+  let graphExecuted = false;
+  let graphConsidered = false;
+  let graphSeedCount = 0;
+  let graphFailures = 0;
+  let graphSuccesses = 0;
+  let adaptiveGraph = false;
   const graphConfidenceOk = intentResult.confidence === undefined || intentResult.confidence >= 0.7;
 
   if (searchInput.mode === 'typed') {
@@ -1847,8 +1909,19 @@ export async function query(
     typedCapabilitiesUsed = routed.capabilitiesUsed;
     typedCapabilitiesMissing = routed.capabilitiesMissing;
     typedCandidateMap = routed.candidateMap;
+    vectorExecuted = routed.capabilitiesUsed.has('embeddings');
+    graphConsidered =
+      intentEnsembleEnabled &&
+      graphConfidenceOk &&
+      ['calls-of', 'cross-file-impact'].includes(queryIntent) &&
+      searchInput.document.lines.some((line) => line.type === 'graph');
+    graphExecuted = routed.graphExecuted;
+    graphSeedCount = routed.graphSeedCount;
+    graphFailures = routed.graphFailures;
+    graphSuccesses = routed.graphSuccesses;
   } else {
-    const [bm25SearchResult, semanticSearchResults] = await Promise.all([
+    const exactQuery = !/\s/.test(searchQuery) && /^[\w./:@-]+$/.test(searchQuery);
+    const lexicalSearch = () =>
       timer.time(
         'bm25',
         workspaceLane
@@ -1857,15 +1930,57 @@ export async function query(
               exclude: excludePaths,
             })
           : bm25SearchImpl(repo, searchQuery, searchLimit),
-      ),
-      workspaceLane
-        ? Promise.resolve([] as Awaited<ReturnType<typeof semanticSearchImpl>>)
-        : timer.time(
-            'vector',
-            semanticSearchImpl(repo, searchQuery, searchLimit, intentModelOverride),
+      );
+    const vectorSearch = () => {
+      if (workspaceLane)
+        return Promise.resolve([] as Awaited<ReturnType<typeof semanticSearchImpl>>);
+      vectorExecuted = true;
+      return timer.time(
+        'vector',
+        params.retrieval_diagnostics
+          ? semanticSearchImpl(repo, searchQuery, searchLimit, intentModelOverride, (status) => {
+              embeddingStatus = status;
+            })
+          : semanticSearchImpl(repo, searchQuery, searchLimit, intentModelOverride),
+      );
+    };
+    let bm25SearchResult: Awaited<ReturnType<typeof bm25SearchImpl>>;
+    let semanticSearchResults: Awaited<ReturnType<typeof semanticSearchImpl>>;
+    if (exactQuery && params.retrieval_policy !== 'symbol-neighborhood') {
+      bm25SearchResult = await lexicalSearch();
+      const needle = searchQuery.replace(/\\/g, '/');
+      lockedResults = (bm25SearchResult.results as EnrichedSymbolRow[]).filter(
+        (row) =>
+          (row.name === searchQuery ||
+            row.nodeId === searchQuery ||
+            row.filePath.replace(/\\/g, '/') === needle) &&
+          matchesPathPrefixes(row.filePath, includePaths, excludePaths) &&
+          !(
+            overlaySnapshot?.usable &&
+            !workspaceLane &&
+            isOverlayReplacedPath(overlaySnapshot, row.filePath)
           ),
-    ]);
+      );
+      if (lockedResults.length) {
+        embeddingStatus = {
+          status: 'unknown',
+          reason: 'Vector search skipped after an exact match.',
+        };
+        semanticSearchResults = [];
+      } else {
+        semanticSearchResults = await vectorSearch();
+      }
+    } else {
+      [bm25SearchResult, semanticSearchResults] = await Promise.all([
+        lexicalSearch(),
+        vectorSearch(),
+      ]);
+    }
     if (workspaceLane) {
+      embeddingStatus = {
+        status: 'unknown',
+        reason: 'Vector search is unavailable on the working-tree graph.',
+      };
       typedWarnings.push(
         'Vector search is unavailable on the working-tree graph; results use full-text ranking only.',
       );
@@ -1898,20 +2013,55 @@ export async function query(
       }
     }
 
-    // --- Graph leg (W1b-step-2) ---
-    // Gate: ONTOINDEX_INTENT_ENSEMBLE=1 AND intent is calls-of or cross-file-impact
-    // AND confidence >= 0.7. Other intents (nl-conceptual, ambiguous) skip the graph leg
-    // per design §D (w_graph=0 for those intents). Low-confidence routes to ambiguous
-    // weights anyway, so there is no benefit to running the graph leg.
     const graphIntents: Intent[] = ['calls-of', 'cross-file-impact'];
-    if (intentEnsembleEnabled && graphIntents.includes(queryIntent) && graphConfidenceOk) {
-      const graphEdgeTypes: GraphEdgeType[] =
-        queryIntent === 'calls-of' ? ['CALLS'] : ['IMPORTS', 'CALLS'];
-      const graphSeeds = bm25Results.slice(0, 10);
-      graphResults = await timer.time(
-        'graph_traversal',
-        graphTraversalRank(graphId, graphSeeds, graphEdgeTypes, 2, 50),
+    const explicitGraphIntent = graphIntents.includes(queryIntent) && graphConfidenceOk;
+    if (
+      intentEnsembleEnabled &&
+      lockedResults.length === 0 &&
+      (!exactQuery || explicitGraphIntent)
+    ) {
+      graphConsidered = true;
+      const semanticIds = new Set(
+        semanticResults
+          .slice(0, 10)
+          .map((row) => row.nodeId)
+          .filter(Boolean),
       );
+      const queryTokens = new Set(searchQuery.toLocaleLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? []);
+      const graphSeeds = explicitGraphIntent
+        ? bm25Results.filter((row) => row.nodeId).slice(0, 10)
+        : bm25Results
+            .slice(0, 10)
+            .filter(
+              (row) =>
+                row.nodeId &&
+                (semanticIds.has(row.nodeId) ||
+                  (semanticResults.length === 0 &&
+                    typeof row.name === 'string' &&
+                    row.name.length >= 4 &&
+                    queryTokens.has(row.name.toLocaleLowerCase()))),
+            )
+            .slice(0, 3);
+      graphSeedCount = graphSeeds.length;
+      adaptiveGraph = !explicitGraphIntent;
+      if (graphSeeds.length > 0) {
+        graphExecuted = true;
+        const graphEdgeTypes: GraphEdgeType[] =
+          explicitGraphIntent && queryIntent === 'calls-of' ? ['CALLS'] : ['IMPORTS', 'CALLS'];
+        const traversal = await timer.time(
+          'graph_traversal',
+          graphTraversalRankWithDiagnostics(
+            graphId,
+            graphSeeds,
+            graphEdgeTypes,
+            adaptiveGraph ? 1 : 2,
+            adaptiveGraph ? 20 : 50,
+          ),
+        );
+        graphResults = traversal.rows;
+        graphFailures = traversal.report.queriesFailed;
+        graphSuccesses = traversal.report.queriesSucceeded;
+      }
     }
   }
 
@@ -2033,7 +2183,7 @@ export async function query(
   }
 
   timer.start('merge');
-  const mergedCore: MergedSymbolEntry[] = intentEnsembleEnabled
+  let mergedCore: MergedSymbolEntry[] = intentEnsembleEnabled
     ? (applyEnsemble(
         queryIntent,
         bm25Results,
@@ -2043,12 +2193,126 @@ export async function query(
         graphResults,
         ceScoresEnsemble,
         ceResultsEnsemble,
-        { includeTrace: true },
+        {
+          includeTrace: true,
+          ...(adaptiveGraph ? { graphWeight: 0.15 } : {}),
+          ...(graphPolicy ? { bm25Ratio: graphPolicy.bm25Ratio } : {}),
+        },
       ) as MergedSymbolEntry[])
     : (mergeSymbolsWithRRF(bm25Results, semanticResults, searchLimit, {
         includeTrace: true,
+        graphResults,
+        weights:
+          graphPolicy && !graphPolicy.lexicalWeightsExplicit
+            ? {
+                bm25: graphPolicy.bm25Ratio * 2,
+                semantic: (1 - graphPolicy.bm25Ratio) * 2,
+                graph: 1,
+              }
+            : queryIntent === 'nl-conceptual'
+              ? { bm25: 0.8, semantic: 1.2, graph: 1 }
+              : { bm25: 1.2, semantic: 0.8, graph: 1 },
       }) as MergedSymbolEntry[]);
+  const beforeGraphRerank =
+    graphRerankEnabled && params.retrieval_diagnostics ? mergedCore : undefined;
+  if (graphRerankEnabled && !graphPolicy?.graphDisabled && lockedResults.length === 0) {
+    const reranked = await timer.time(
+      'graph_rerank',
+      rerankGraphCandidates(
+        graphId,
+        mergedCore,
+        bm25Results,
+        semanticResults,
+        classifierQuery,
+        intentResult,
+        params.retrieval_diagnostics === true,
+      ),
+    );
+    mergedCore = reranked.entries;
+    graphConsidered = true;
+    graphSeedCount += reranked.seeds;
+    graphExecuted ||= reranked.seeds > 0;
+    graphSuccesses += reranked.succeeded;
+    graphFailures += reranked.failed;
+    if (reranked.failed > 0) {
+      typedWarnings.push(
+        reranked.succeeded > 0
+          ? 'Graph reranking partially unavailable; search ranking may be incomplete.'
+          : 'Graph reranking unavailable; using the original search ranking.',
+      );
+    }
+  }
   const mergedRaw = prependLockedResults(mergedCore, lockedResults);
+  const graphComparisonLimit = graphRerankEnabled
+    ? searchLimit
+    : bm25Results.length + semanticResults.length + graphResults.length + ceResultsEnsemble.length;
+  const graphComparison =
+    params.retrieval_diagnostics && graphResults.length > 0 && intentEnsembleEnabled
+      ? {
+          before: prependLockedResults(
+            applyEnsemble(
+              queryIntent,
+              bm25Results,
+              semanticResults,
+              graphComparisonLimit,
+              intentResult.confidence,
+              [],
+              ceScoresEnsemble,
+              ceResultsEnsemble,
+              graphPolicy ? { bm25Ratio: graphPolicy.bm25Ratio } : {},
+            ),
+            lockedResults,
+          ),
+          after:
+            graphRerankEnabled && lockedResults.length === 0
+              ? mergedCore
+              : prependLockedResults(
+                  applyEnsemble(
+                    queryIntent,
+                    bm25Results,
+                    semanticResults,
+                    graphComparisonLimit,
+                    intentResult.confidence,
+                    graphResults,
+                    ceScoresEnsemble,
+                    ceResultsEnsemble,
+                    { includeTrace: true, ...(adaptiveGraph ? { graphWeight: 0.15 } : {}) },
+                  ),
+                  lockedResults,
+                ),
+        }
+      : beforeGraphRerank && lockedResults.length === 0
+        ? { before: beforeGraphRerank, after: mergedCore }
+        : undefined;
+  const graphBefore = new Map(graphComparison?.before.map(([id], index) => [id, index + 1]) ?? []);
+  const graphAfter = new Map(graphComparison?.after.map(([id], index) => [id, index + 1]) ?? []);
+  const graphContributions = new Map(
+    graphComparison?.after.map(([id, item]) => [
+      id,
+      item.trace
+        ?.filter((entry) => entry.source === 'graph')
+        .reduce((sum, entry) => sum + entry.contribution, 0) ?? 0,
+    ]) ?? [],
+  );
+  const graphCandidates = [...new Set([...graphBefore.keys(), ...graphAfter.keys()])]
+    .map((id) => ({
+      id,
+      contribution: graphContributions.get(id) ?? 0,
+      before: graphBefore.get(id) ?? null,
+      after: graphAfter.get(id) ?? null,
+    }))
+    .filter((candidate) => candidate.contribution !== 0 || candidate.before !== candidate.after);
+  const graphStatus: NonNullable<RetrievalDiagnostics['graph']>['status'] = !graphConsidered
+    ? 'skipped'
+    : !graphSeedCount
+      ? 'no-seeds'
+      : graphFailures && !graphSuccesses
+        ? 'failed'
+        : graphFailures
+          ? 'partial'
+          : graphResults.length || (beforeGraphRerank && graphCandidates.length)
+            ? 'completed'
+            : 'empty';
   timer.stop();
 
   // Graph-path citations (Pillar 3 / W3a-v10)
@@ -2596,6 +2860,7 @@ export async function query(
             [
               {
                 name: 'lexical',
+                executed: searchInput.mode === 'plain' || typedCapabilitiesUsed.has('bm25'),
                 candidateRows: bm25Results,
                 emittedRows: merged.map(([, item]) => ({
                   nodeId: item.data.nodeId,
@@ -2609,6 +2874,7 @@ export async function query(
               },
               {
                 name: 'vector',
+                executed: vectorExecuted,
                 candidateRows: semanticResults,
                 emittedRows: merged.map(([, item]) => ({
                   nodeId: item.data.nodeId,
@@ -2625,6 +2891,7 @@ export async function query(
               },
               {
                 name: 'graph',
+                executed: graphExecuted,
                 candidateRows: graphResults,
                 emittedRows: merged.map(([, item]) => ({
                   nodeId: item.data.nodeId,
@@ -2676,6 +2943,21 @@ export async function query(
             ]),
           ),
           ...(vectorBackendDiagnostics ? { vectorBackend: vectorBackendDiagnostics } : {}),
+          embeddings: embeddingStatus,
+          graph: {
+            status: graphStatus,
+            seedCount: graphSeedCount,
+            nonzeroContributionCount: graphCandidates.filter(
+              (candidate) => candidate.contribution !== 0,
+            ).length,
+            impacted: graphCandidates.some((candidate) => candidate.before !== candidate.after),
+            candidates: graphCandidates,
+          },
+          ranking: mergedReordered.slice(0, 5).map(([id, item]) => ({
+            id,
+            score: item.score,
+            trace: item.trace ?? [],
+          })),
         }
       : undefined;
 

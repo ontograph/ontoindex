@@ -918,6 +918,69 @@ describe('gnEnsureFresh', () => {
     expect(mockSubmitAnalysisJob).not.toHaveBeenCalled();
   });
 
+  it('accepts a matching pinned model revision for a fresh explicit embedding request', async () => {
+    setupExecFile({ currentCommit: CURRENT_COMMIT });
+    mockReadFileSync.mockReturnValue(
+      makeRegistry({ lastCommit: CURRENT_COMMIT, embeddings: 12 }) as any,
+    );
+    mockLoadMeta.mockResolvedValue(
+      makeMeta({ lastCommit: CURRENT_COMMIT, modelHash: 'test-model@rev1' }) as any,
+    );
+    delete process.env.ONTOINDEX_EMBEDDING_MODEL_HASH;
+    process.env.ONTOINDEX_EMBEDDING_MODEL = 'test-model';
+    process.env.ONTOINDEX_EMBEDDING_REVISION = 'rev1';
+    const report = await gnEnsureFresh(REPO_ID, { autoAnalyze: true, withEmbeddings: true });
+    expect(report.embeddingsStatus).toMatchObject({
+      status: 'ok',
+      actualModelHash: 'test-model@rev1',
+      expectedModelHash: 'test-model@rev1',
+    });
+    expect(report.analysisSubmission).toEqual({ status: 'not-needed' });
+    expect(mockSubmitAnalysisJob).not.toHaveBeenCalled();
+  });
+
+  it('uses the matching pinned model revision when scheduling a stale index refresh', async () => {
+    setupExecFile({ currentCommit: CURRENT_COMMIT });
+    mockReadFileSync.mockReturnValue(
+      makeRegistry({ lastCommit: STALE_INDEXED_COMMIT, embeddings: 12 }) as any,
+    );
+    mockLoadMeta.mockResolvedValue(
+      makeMeta({ lastCommit: STALE_INDEXED_COMMIT, modelHash: 'test-model@rev1' }) as any,
+    );
+    delete process.env.ONTOINDEX_EMBEDDING_MODEL_HASH;
+    process.env.ONTOINDEX_EMBEDDING_MODEL = 'test-model';
+    process.env.ONTOINDEX_EMBEDDING_REVISION = 'rev1';
+    const report = await gnEnsureFresh(REPO_ID, { autoAnalyze: true, withEmbeddings: true });
+    expect(report.analysisSubmission).toMatchObject({ status: 'queued' });
+    expect(mockSubmitAnalysisJob.mock.calls[0][0].requestedCapabilities.embeddingModelHash).toBe(
+      'test-model@rev1',
+    );
+  });
+
+  it('reports and blocks a pinned model revision that differs from indexed vectors', async () => {
+    setupExecFile({ currentCommit: CURRENT_COMMIT });
+    mockReadFileSync.mockReturnValue(
+      makeRegistry({ lastCommit: CURRENT_COMMIT, embeddings: 12 }) as any,
+    );
+    mockLoadMeta.mockResolvedValue(
+      makeMeta({ lastCommit: CURRENT_COMMIT, modelHash: 'test-model@old' }) as any,
+    );
+    delete process.env.ONTOINDEX_EMBEDDING_MODEL_HASH;
+    process.env.ONTOINDEX_EMBEDDING_MODEL = 'test-model';
+    process.env.ONTOINDEX_EMBEDDING_REVISION = 'rev1';
+    const report = await gnEnsureFresh(REPO_ID, { autoAnalyze: true, withEmbeddings: true });
+    expect(report.embeddingsStatus).toMatchObject({
+      status: 'drifted',
+      expectedModelHash: 'test-model@rev1',
+      actualModelHash: 'test-model@old',
+    });
+    expect(report.analysisSubmission).toMatchObject({
+      status: 'blocked',
+      reasonCode: 'EMBEDDING_MODEL_IDENTITY_MISMATCH',
+    });
+    expect(mockSubmitAnalysisJob).not.toHaveBeenCalled();
+  });
+
   it('does not block a fresh populated index when embeddings are explicitly disabled', async () => {
     setupExecFile({ currentCommit: CURRENT_COMMIT });
     mockReadFileSync.mockReturnValue(makeRegistry({ lastCommit: CURRENT_COMMIT }) as any);
@@ -1362,6 +1425,172 @@ describe('gnEnsureFresh', () => {
     expect(report.embeddingsStatus.status).toBe('ok');
     expect(report.embeddingsStatus.count).toBe(12);
     expect(report.embeddingsStatus.reason).toContain('drift check skipped');
+  });
+
+  it('requires a runtime model identity for an explicit embedding request through manage', async () => {
+    setupExecFile({ currentCommit: CURRENT_COMMIT });
+    mockReadFileSync.mockReturnValue(
+      makeRegistry({ lastCommit: CURRENT_COMMIT, embeddings: 12 }) as any,
+    );
+    mockLoadMeta.mockResolvedValue(makeMeta({ modelHash: 'stored-hash', embeddings: 12 }) as any);
+    delete process.env.ONTOINDEX_EMBEDDING_MODEL_HASH;
+    const report = (await dispatchFacade(
+      'manage',
+      'ensure_fresh',
+      {
+        repo: REPO_ID,
+        withEmbeddings: true,
+        autoAnalyze: true,
+      },
+      { resolveRepo: vi.fn() } as unknown as LocalBackend,
+    )) as Awaited<ReturnType<typeof gnEnsureFresh>>;
+    expect(report.embeddingsStatus).toMatchObject({
+      status: 'metadata-unavailable',
+      required: true,
+      completeness: 'legacy-unverified',
+      reason: expect.stringContaining('ONTOINDEX_EMBEDDING_MODEL_HASH'),
+    });
+    expect(report.analysisSubmission).toMatchObject({
+      status: 'blocked',
+      reasonCode: 'EMBEDDING_MODEL_IDENTITY_UNAVAILABLE',
+    });
+    expect(mockSubmitAnalysisJob).not.toHaveBeenCalled();
+  });
+
+  it('reports verified completeness only for a valid versioned digest, count, and model', async () => {
+    setupExecFile({ currentCommit: CURRENT_COMMIT });
+    mockReadFileSync.mockReturnValue(
+      makeRegistry({ lastCommit: CURRENT_COMMIT, embeddings: 12 }) as any,
+    );
+    mockLoadMeta.mockResolvedValue({
+      ...makeMeta({ embeddings: 12 }),
+      embeddingCompletenessVersion: 1,
+      embeddingVectorIndexDigest: `sha256:${'a'.repeat(64)}`,
+    } as any);
+    const report = await gnEnsureFresh(REPO_ID, { withEmbeddings: true });
+    expect(report.embeddingsStatus).toMatchObject({
+      status: 'ok',
+      completeness: 'verified',
+      count: 12,
+    });
+  });
+
+  it.each([undefined, '', 'sha256:broken', `sha256:${'g'.repeat(64)}`])(
+    'does not verify an incomplete or malformed versioned digest: %s',
+    async (digest) => {
+      setupExecFile({ currentCommit: CURRENT_COMMIT });
+      mockReadFileSync.mockReturnValue(
+        makeRegistry({ lastCommit: CURRENT_COMMIT, embeddings: 12 }) as any,
+      );
+      mockLoadMeta.mockResolvedValue({
+        ...makeMeta({ embeddings: 12 }),
+        embeddingCompletenessVersion: 1,
+        ...(digest === undefined ? {} : { embeddingVectorIndexDigest: digest }),
+      } as any);
+      const report = await gnEnsureFresh(REPO_ID, { withEmbeddings: true });
+      expect(report.embeddingsStatus).toMatchObject({
+        status: 'metadata-unavailable',
+        required: true,
+        completeness: 'invalid',
+      });
+    },
+  );
+
+  it('accepts a legacy index with a digest without claiming verified completeness or rebuilding it', async () => {
+    setupExecFile({ currentCommit: CURRENT_COMMIT });
+    mockReadFileSync.mockReturnValue(
+      makeRegistry({ lastCommit: CURRENT_COMMIT, embeddings: 12 }) as any,
+    );
+    mockLoadMeta.mockResolvedValue({
+      ...makeMeta({ embeddings: 12 }),
+      embeddingVectorIndexDigest: `sha256:${'a'.repeat(64)}`,
+    } as any);
+    const report = await gnEnsureFresh(REPO_ID, { withEmbeddings: true, autoAnalyze: true });
+    expect(report.embeddingsStatus).toMatchObject({
+      status: 'ok',
+      completeness: 'legacy-unverified',
+    });
+    expect(report.analysisSubmission).toEqual({ status: 'not-needed' });
+    expect(mockSubmitAnalysisJob).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { stats: { embeddings: -1 }, model_hash: EMBEDDING_MODEL_HASH },
+    { stats: { embeddings: 0 }, model_hash: EMBEDDING_MODEL_HASH },
+    { stats: {}, model_hash: EMBEDDING_MODEL_HASH },
+    { stats: { embeddings: 12 }, model_hash: '' },
+    {
+      stats: { embeddings: 12 },
+      model_hash: EMBEDDING_MODEL_HASH,
+      embeddingCompletenessVersion: 2,
+    },
+  ])(
+    'does not verify a digest with invalid or missing count, model or version',
+    async (override) => {
+      setupExecFile({ currentCommit: CURRENT_COMMIT });
+      mockReadFileSync.mockReturnValue(
+        makeRegistry({ lastCommit: CURRENT_COMMIT, embeddings: 12 }) as any,
+      );
+      mockLoadMeta.mockResolvedValue({
+        ...makeMeta(),
+        embeddingCompletenessVersion: 1,
+        embeddingVectorIndexDigest: `sha256:${'a'.repeat(64)}`,
+        ...override,
+      } as any);
+      const report = await gnEnsureFresh(REPO_ID, { withEmbeddings: true });
+      expect(report.embeddingsStatus.completeness).toBe('invalid');
+      expect(report.embeddingsStatus.status).not.toBe('ok');
+    },
+  );
+
+  it('exposes completeness in the capability-aware manage response', async () => {
+    setupExecFile({ currentCommit: CURRENT_COMMIT });
+    mockReadFileSync.mockReturnValue(
+      makeRegistry({ lastCommit: CURRENT_COMMIT, embeddings: 12 }) as any,
+    );
+    mockLoadMeta.mockResolvedValue({
+      ...makeMeta(),
+      embeddingCompletenessVersion: 1,
+      embeddingVectorIndexDigest: `sha256:${'a'.repeat(64)}`,
+    } as any);
+    const report = (await dispatchFacade(
+      'manage',
+      'ensure_fresh',
+      {
+        repo: REPO_ID,
+        withEmbeddings: true,
+        legacyResponse: false,
+      },
+      { resolveRepo: vi.fn() } as unknown as LocalBackend,
+    )) as { results: { embeddingsStatus: { completeness: string } } };
+    expect(report.results.embeddingsStatus.completeness).toBe('verified');
+  });
+
+  it('marks a capability-aware response degraded when explicitly requested embeddings cannot be validated', async () => {
+    setupExecFile({ currentCommit: CURRENT_COMMIT });
+    mockReadFileSync.mockReturnValue(
+      makeRegistry({ lastCommit: CURRENT_COMMIT, embeddings: 12 }) as any,
+    );
+    mockLoadMeta.mockResolvedValue(makeMeta({ embeddings: 12 }) as any);
+    delete process.env.ONTOINDEX_EMBEDDING_MODEL_HASH;
+    const report = await gnEnsureFresh(REPO_ID, { withEmbeddings: true, legacyResponse: false });
+    expect(report.status).toBe('degraded');
+    expect(report.results.embeddingsStatus).toMatchObject({
+      status: 'metadata-unavailable',
+      required: true,
+    });
+  });
+
+  it('does not rebuild invalid completeness metadata when embeddings are explicitly optional', async () => {
+    setupExecFile({ currentCommit: CURRENT_COMMIT });
+    mockReadFileSync.mockReturnValue(
+      makeRegistry({ lastCommit: CURRENT_COMMIT, embeddings: 12 }) as any,
+    );
+    mockLoadMeta.mockResolvedValue({ ...makeMeta(), embeddingCompletenessVersion: 1 } as any);
+    const report = await gnEnsureFresh(REPO_ID, { withEmbeddings: false, autoAnalyze: true });
+    expect(report.embeddingsStatus).toMatchObject({ completeness: 'invalid', required: false });
+    expect(report.analysisSubmission).toEqual({ status: 'not-needed' });
+    expect(mockSubmitAnalysisJob).not.toHaveBeenCalled();
   });
 
   it('keeps omitted and explicit-false embedding requests separate in the read-only cache', async () => {

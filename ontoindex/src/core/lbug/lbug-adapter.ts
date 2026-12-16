@@ -1479,8 +1479,7 @@ export const streamCachedEmbeddings = async (
     } catch (error) {
       const message = getOptionalThrownMessage(error) ?? '';
       const missingHashColumn = [...availableHashColumns].find(
-        (column) =>
-          message.includes(column) && /not found|does not exist/i.test(message),
+        (column) => message.includes(column) && /not found|does not exist/i.test(message),
       );
       if (!missingHashColumn) throw error;
       availableHashColumns.delete(missingHashColumn);
@@ -1506,9 +1505,7 @@ export const streamCachedEmbeddings = async (
       throw new Error('Cached embedding row is incomplete or malformed; refusing partial restore.');
     }
     let nextColumnIndex = 5;
-    const contentHash = hasContentHash
-      ? (row.contentHash ?? row[nextColumnIndex++])
-      : undefined;
+    const contentHash = hasContentHash ? (row.contentHash ?? row[nextColumnIndex++]) : undefined;
     const chunkContentHash = hasChunkContentHash
       ? (row.chunkContentHash ?? row[nextColumnIndex])
       : undefined;
@@ -1626,6 +1623,49 @@ export const executeWithReusedStatement = async (
     throw new Error('LadybugDB not initialized. Call initLbug first.');
   }
   if (paramsList.length === 0) return;
+
+  // Embedding inserts are a single atomic unit. Other callers retain their
+  // existing batching and error handling semantics.
+  if (cypher.startsWith('CREATE (e:CodeEmbedding {')) {
+    if (!db) throw new Error('LadybugDB database is not initialized.');
+    // A separate connection prevents unrelated operations on the shared
+    // connection from accidentally joining this transaction.
+    const connection = new lbug.Connection(db);
+    const transactionCommand = async (command: string): Promise<void> => {
+      closeQueryResults(await withLbugNativeTimeout(connection.query(command), command));
+    };
+    try {
+      await transactionCommand('BEGIN TRANSACTION');
+      try {
+        const stmt = await withLbugNativeTimeout(
+          connection.prepare(cypher),
+          'embedding batch prepare',
+        );
+        if (!stmt.isSuccess()) {
+          throw new Error(`Prepare failed: ${await stmt.getErrorMessage()}`);
+        }
+        for (const params of paramsList) {
+          closeQueryResults(
+            await withLbugNativeTimeout(
+              connection.execute(stmt, toLbugParams(params)),
+              'embedding batch execute',
+            ),
+          );
+        }
+        await transactionCommand('COMMIT');
+      } catch (error) {
+        try {
+          await transactionCommand('ROLLBACK');
+        } catch (rollbackError) {
+          throw new AggregateError([error, rollbackError], 'Embedding batch and rollback failed');
+        }
+        throw error;
+      }
+    } finally {
+      await connection.close();
+    }
+    return;
+  }
 
   const SUB_BATCH_SIZE = 4;
   const batchErrors: unknown[] = [];

@@ -44,6 +44,26 @@ beforeEach(() => {
   vi.clearAllMocks();
 });
 
+it('reports failed graph reads separately from an empty successful traversal', async () => {
+  mockExecuteParameterized.mockRejectedValueOnce(new Error('database unavailable'));
+  const failed = await graphTraversalRankWithDiagnostics('repo1', [makeSymbol('n1')], ['CALLS'], 1);
+  expect(failed.report).toMatchObject({ queriesSucceeded: 0, queriesFailed: 1 });
+  mockExecuteParameterized.mockResolvedValueOnce([]);
+  const empty = await graphTraversalRankWithDiagnostics('repo1', [makeSymbol('n1')], ['CALLS'], 1);
+  expect(empty.report).toMatchObject({ queriesSucceeded: 1, queriesFailed: 0 });
+});
+
+it('retrieves node labels without querying a nonexistent type property', async () => {
+  mockExecuteParameterized.mockImplementationOnce(async (_repo: string, cypher: string) => {
+    expect(cypher).toContain('label(m) AS nodeType');
+    expect(cypher).not.toContain('m.type');
+    return [makeRow('n2', 'CALLS')];
+  });
+  const result = await graphTraversalRankWithDiagnostics('repo1', [makeSymbol('n1')], ['CALLS'], 1);
+  expect(result.report).toMatchObject({ queriesSucceeded: 1, queriesFailed: 0 });
+  expect(result.rows).toMatchObject([{ nodeId: 'n2', type: 'Function' }]);
+});
+
 // ─── Test 1: empty seeds → empty results ─────────────────────────────────────
 describe('Test 1 — empty seeds returns empty results', () => {
   it('returns [] when seeds array is empty', async () => {

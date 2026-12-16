@@ -26,6 +26,7 @@ interface CandidateForScoring {
 interface ResolutionHints {
   file_path?: string;
   kind?: string;
+  scope?: string;
 }
 
 interface ResolutionQuery {
@@ -264,8 +265,11 @@ export async function resolveSymbolCandidates(
     );
 
   if (uid) {
-    const cypher = `MATCH (n {id: $uid}) RETURN ${selectClause} LIMIT 1`;
-    const params = { uid };
+    const cypher = `MATCH (n {id: $uid})${hints.scope ? ' WHERE (n.filePath = $scope OR n.filePath STARTS WITH $scopePrefix)' : ''} RETURN ${selectClause} LIMIT 1`;
+    const params = {
+      uid,
+      ...(hints.scope ? { scope: hints.scope, scopePrefix: `${hints.scope}/` } : {}),
+    };
     const overlay = await readOverlayRows(repo, cypher, params, options.snapshot);
     const rows =
       isAutomaticWorkspaceEnabled() &&
@@ -310,6 +314,11 @@ export async function resolveSymbolCandidates(
     whereClause = `WHERE n.name = $symName`;
   }
 
+  if (hints.scope) {
+    whereClause = `WHERE (${whereClause.slice(6)}) AND (n.filePath = $scope OR n.filePath STARTS WITH $scopePrefix)`;
+    queryParams.scope = hints.scope;
+    queryParams.scopePrefix = `${hints.scope}/`;
+  }
   const cypher = `MATCH (n) ${whereClause} RETURN ${selectClause} LIMIT 20`;
   const overlay = await readOverlayRows(repo, cypher, queryParams, options.snapshot);
   const rows =

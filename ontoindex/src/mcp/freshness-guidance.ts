@@ -4,7 +4,10 @@ const ENSURE_FRESH_CALL = `manage({action: "ensure_fresh", repo: "${MCP_REPO_ROO
 const ANALYZE_JOB_CALL = `manage({action: "analyze_job", repo: "${MCP_REPO_ROOT_PLACEHOLDER}", jobId: "<returned jobId>"})`;
 
 export const MCP_CONTEXT_GUIDANCE =
-  'If `gn_context` is available, reuse one `task_id` per task. Choose `context` for discovery, `find` for exact text, `symbol` for relationships or `read` for known locations. Group reads with `targets`. Expand only missing evidence. Use `search` or `inspect` for gaps or as fallbacks. Avoid duplicate lookups.';
+  'If `gn_context` is available, reuse one `task_id` per task. Choose `context` for discovery, `find` for exact text, `symbol` for relationships or `read` for known locations. Group reads with `targets`. Expand only missing evidence. Use `search` or `inspect` for gaps or as fallbacks. Avoid duplicate lookups.' +
+  (process.env.ONTOINDEX_GUIDED_TOOLS === '1'
+    ? ' When advertised, expand an excerpt with `gn_read` and its `ref`. For several excerpts pass `targets: [{ref}, {ref}]`. Use `gn_find` with a literal `pattern` and an optional `file_glob`, or `gn_symbol` with an exact `symbol`. Keep repo, task_id and mode. Change the selector after an error. Recheck changes and tests after edits. Use force_read for original source.'
+    : '');
 
 export const MCP_FRESHNESS_GATE_GUIDANCE = [
   '## Freshness gate',
