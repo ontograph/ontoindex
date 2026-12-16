@@ -9,14 +9,17 @@ import {
   sourceInputsMatch,
   SOURCE_MANIFEST_VERSION,
   SOURCE_MANIFEST_CONTRACT,
+  sourceManifestDigest,
 } from '../indexing/source-manifest.js';
 import {
   getStoragePaths,
   loadMeta,
+  resolveActiveIndexGeneration,
   type RepoMeta,
   type DegradedFileAggregates,
 } from '../../storage/repo-manager.js';
 import { planDirtyOverlay } from '../analyze-delta.js';
+import { readAnalysisPublicationReceipt } from '../analysis/analysis-publication-receipt.js';
 
 export type RuntimeHealthState =
   | 'clean'
@@ -46,7 +49,7 @@ export interface RuntimeRepairAction {
 export interface RuntimeAnalysisCheckpointState {
   path: string;
   present: boolean;
-  state: 'absent' | 'running' | 'partial' | 'failed' | 'unknown';
+  state: 'absent' | 'running' | 'partial' | 'failed' | 'superseded' | 'unknown';
   phase?: string;
   phaseStatus?: 'started' | 'completed' | 'failed';
   updatedAt?: string;
@@ -161,12 +164,19 @@ export async function readRuntimeHealth(
   const dirtyWorktree = repoHasGit ? await readDirtyWorktree(repoPath, warnings) : null;
   const dirtyCoverage = await readDirtyCoverage(repoPath, repoHasGit, warnings);
   const analyzeLock = await readAnalyzeLock(storagePath, warnings);
-  const analysisCheckpoint = await readAnalysisCheckpoint(storagePath, warnings);
+  const analysisCheckpoint = await readAnalysisCheckpoint(
+    storagePath,
+    warnings,
+    repoPath,
+    meta,
+    analyzeLock,
+  );
   const embeddingCheckpoint = await readEmbeddingCheckpoint(storagePath, warnings);
   const bootstrapSource = await readBootstrapSource(storagePath, warnings);
   const indexedCommit = normalizeCommit(meta?.lastCommit);
-  const sourceFreshness =
-    meta?.sourceManifest ? await readSourceFreshness(repoPath, meta, warnings) : undefined;
+  const sourceFreshness = meta?.sourceManifest
+    ? await readSourceFreshness(repoPath, meta, warnings)
+    : undefined;
   const metaReason =
     resolveMetaDegradedReason(meta, repoPath) ??
     (sourceFreshness?.state === 'degraded' || sourceFreshness?.state === 'untrusted'
@@ -643,6 +653,9 @@ export async function readAnalyzeLock(
 async function readAnalysisCheckpoint(
   storagePath: string,
   warnings: string[],
+  repoPath: string,
+  meta: RepoMeta | null,
+  analyzeLock: RuntimeAnalyzeLockState,
 ): Promise<RuntimeAnalysisCheckpointState> {
   const checkpointPath = path.join(storagePath, 'analysis-checkpoint.json');
   try {
@@ -654,6 +667,22 @@ async function readAnalysisCheckpoint(
     const updatedAt = typeof parsed.updatedAt === 'string' ? parsed.updatedAt : undefined;
     const failure = isObject(parsed.failure) ? parsed.failure : undefined;
     const reason = typeof failure?.message === 'string' ? failure.message : undefined;
+    if (
+      status === 'failed' &&
+      analyzeLock.state === 'absent' &&
+      parsed.note ===
+        'Diagnostic analysis checkpoint only. This is not a complete OntoIndex index and is not registered.' &&
+      updatedAt &&
+      (await hasLaterCompletedPublication(storagePath, repoPath, meta, updatedAt))
+    ) {
+      return {
+        path: checkpointPath,
+        present: true,
+        state: 'superseded',
+        updatedAt,
+        reason: 'older diagnostic checkpoint superseded by a later completed publication',
+      };
+    }
     if (status === 'running' || status === 'partial' || status === 'failed') {
       return {
         path: checkpointPath,
@@ -691,6 +720,56 @@ async function readAnalysisCheckpoint(
       state: 'absent',
     };
   }
+}
+
+async function hasLaterCompletedPublication(
+  storagePath: string,
+  repoPath: string,
+  meta: RepoMeta | null,
+  updatedAt: string,
+): Promise<boolean> {
+  const checkpointTime = Date.parse(updatedAt);
+  if (!Number.isFinite(checkpointTime) || !meta?.sourceManifest || !meta.lastCommit) return false;
+  try {
+    const active = await resolveActiveIndexGeneration(storagePath);
+    if (!active) return false;
+    const entries = await fs.readdir(path.join(active.generationPath, 'analysis-receipts'));
+    for (const entry of entries) {
+      if (!/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\.json$/.test(entry)) continue;
+      const id = entry.slice(0, -5);
+      const receipt = await readAnalysisPublicationReceipt(active.generationPath, id);
+      if (
+        !receipt ||
+        receipt.generationId !== active.generationId ||
+        receipt.repoPath !== path.resolve(repoPath) ||
+        receipt.targetHead !== meta.lastCommit ||
+        receipt.sourceManifestDigest !== sourceManifestDigest(meta.sourceManifest) ||
+        Date.parse(receipt.publishedAt) <= checkpointTime
+      )
+        continue;
+      const job = JSON.parse(
+        await fs.readFile(path.join(storagePath, 'analysis-jobs', `${id}.json`), 'utf8'),
+      );
+      if (
+        job.id === id &&
+        job.status === 'complete' &&
+        job.exitCode === 0 &&
+        job.publicationState === 'published' &&
+        job.repoPath === receipt.repoPath &&
+        job.targetHead === receipt.targetHead &&
+        job.optionsDigest === receipt.optionsDigest &&
+        job.sourceIdentity === receipt.sourceIdentity &&
+        job.generationId === active.generationId &&
+        job.sourceManifestDigest === receipt.sourceManifestDigest &&
+        Date.parse(job.startedAt) > checkpointTime &&
+        Date.parse(job.completedAt) >= Date.parse(receipt.publishedAt)
+      )
+        return true;
+    }
+  } catch {
+    // Missing or malformed evidence must leave the checkpoint untrusted.
+  }
+  return false;
 }
 
 async function readEmbeddingCheckpoint(

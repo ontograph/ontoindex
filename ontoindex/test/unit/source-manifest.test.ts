@@ -25,6 +25,31 @@ afterEach(async () => {
 });
 
 describe('source manifest', () => {
+  it('excludes the active global registry while tracking its location in the policy', async () => {
+    const repo = await makeRepo();
+    const previousHome = process.env.ONTOINDEX_HOME;
+    try {
+      process.env.ONTOINDEX_HOME = path.join(repo, 'state');
+      await fs.mkdir(process.env.ONTOINDEX_HOME);
+      await fs.writeFile(path.join(repo, 'src', 'main.ts'), 'export const x = 1;');
+      const registry = path.join(process.env.ONTOINDEX_HOME, 'registry.json');
+      await fs.writeFile(registry, '[1]');
+      const first = await computeSourceManifest(repo);
+      await fs.writeFile(registry, '[2]');
+      const second = await computeSourceManifest(repo);
+      expect(second.sourceDigest).toBe(first.sourceDigest);
+      expect(second.sourceEntryCount).toBe(1);
+      process.env.ONTOINDEX_HOME = repo;
+      const moved = await computeSourceManifest(repo);
+      expect(moved.ignorePolicyDigest).not.toBe(first.ignorePolicyDigest);
+      expect(moved.sourceEntryCount).toBe(2);
+      await fs.writeFile(path.join(repo, 'registry.json'), '[]');
+      expect((await computeSourceManifest(repo)).sourceEntryCount).toBe(2);
+    } finally {
+      if (previousHome === undefined) delete process.env.ONTOINDEX_HOME;
+      else process.env.ONTOINDEX_HOME = previousHome;
+    }
+  });
   it('uses capture ignore bytes for both filtering and the canonical digest', async () => {
     const repo = await makeRepo();
     await fs.writeFile(path.join(repo, 'src', 'main.ts'), 'disk bytes');

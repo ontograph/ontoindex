@@ -1692,6 +1692,7 @@ export const executeWithReusedStatement = async (
         );
       }
     } catch (e) {
+      if (e instanceof LbugQueryTimeoutError) throw e;
       // Log the error and continue with next batch
       console.warn('Batch execution error:', e);
       batchErrors.push(e);

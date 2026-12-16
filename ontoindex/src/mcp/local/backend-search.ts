@@ -66,7 +66,9 @@ import {
 } from './backend-overlay.js';
 import type { OverlaySnapshot } from './backend-overlay.js';
 
-type SearchRepoHandle = RepoHandle;
+type SearchRepoHandle = RepoHandle & {
+  workspaceVectors?: OverlaySnapshot['workspaceVectors'] | null;
+};
 
 type QueryTuple = {
   [index: number]: unknown;
@@ -1407,7 +1409,8 @@ async function routeTypedQuery(
     if (cachedEmbeddingsAvailable !== undefined) {
       return cachedEmbeddingsAvailable;
     }
-    cachedEmbeddingsAvailable = await embeddingsAvailable(repo.id);
+    cachedEmbeddingsAvailable =
+      repo.workspaceVectors !== null && (await embeddingsAvailable(repo.id));
     return cachedEmbeddingsAvailable;
   };
 
@@ -1718,13 +1721,15 @@ export async function query(
   const committed = getCommittedRead(repo.id);
   const snapshotIdentity = committed
     ? `committed:${committed.generation}`
-    : automaticWorkspace && overlaySnapshot?.usable
-      ? JSON.stringify([
-          overlaySnapshot.generation,
-          overlaySnapshot.capability,
-          overlaySnapshot.coverage,
-        ])
-      : undefined;
+    : overlaySnapshot?.baseVerifiedDirty
+      ? `workspace-base:${overlaySnapshot.baseGenerationId ?? 'legacy'}`
+      : automaticWorkspace && overlaySnapshot?.usable
+        ? JSON.stringify([
+            overlaySnapshot.generation,
+            overlaySnapshot.capability,
+            overlaySnapshot.coverage,
+          ])
+        : undefined;
   // Candidate-only cache entries cannot satisfy overlay enrichment requests.
   const bypassStructuredCache =
     !!overlayWarning ||
@@ -1736,15 +1741,20 @@ export async function query(
         (params.include_lsp_refs ?? process.env.ONTOINDEX_LSP_REFERENCES === '1')));
   // A pinned workspace generation with full-text indexes ranks the whole working tree. The
   // overlay pool id resolves to that pinned generation, so ranking and enrichment read it
-  // instead of the committed index. Typed queries keep the dirty-file merge.
-  const workspaceLane =
-    isAutomaticWorkspaceEnabled() &&
-    searchInput.mode !== 'typed' &&
+  // instead of the committed index.
+  const pinnedWorkspace =
+    automaticWorkspace &&
     overlaySnapshot?.usable === true &&
     overlaySnapshot.capability === 'workspace-graph' &&
-    (overlaySnapshot.ftsIndexes?.length ?? 0) > 0 &&
     hasPinnedOverlay(repo.id);
+  const workspaceLane =
+    pinnedWorkspace &&
+    (overlaySnapshot.ftsIndexes?.length ?? 0) > 0 &&
+    (searchInput.mode !== 'typed' || !!overlaySnapshot.workspaceVectors);
   const graphId = workspaceLane ? overlayRepoId(repo.id) : repo.id;
+  const searchRepo = pinnedWorkspace
+    ? { ...repo, id: graphId, workspaceVectors: overlaySnapshot.workspaceVectors ?? null }
+    : repo;
 
   // ONTOINDEX_INTENT_ENSEMBLE=1 activates per-intent weighted-RRF (v13 P1 W1b-step-1).
   // Default OFF — existing v12 RRF code path runs unchanged for all production users.
@@ -1891,7 +1901,7 @@ export async function query(
 
   if (searchInput.mode === 'typed') {
     const routed = await routeTypedQuery(
-      repo,
+      searchRepo,
       searchInput.document,
       timer,
       searchLimit,
@@ -1932,16 +1942,27 @@ export async function query(
           : bm25SearchImpl(repo, searchQuery, searchLimit),
       );
     const vectorSearch = () => {
-      if (workspaceLane)
+      if (searchRepo.workspaceVectors === null)
         return Promise.resolve([] as Awaited<ReturnType<typeof semanticSearchImpl>>);
       vectorExecuted = true;
       return timer.time(
         'vector',
-        params.retrieval_diagnostics
-          ? semanticSearchImpl(repo, searchQuery, searchLimit, intentModelOverride, (status) => {
-              embeddingStatus = status;
-            })
-          : semanticSearchImpl(repo, searchQuery, searchLimit, intentModelOverride),
+        params.retrieval_diagnostics || pinnedWorkspace
+          ? semanticSearchImpl(
+              searchRepo,
+              searchQuery,
+              searchLimit,
+              intentModelOverride,
+              (status) => {
+                embeddingStatus = status;
+                if (pinnedWorkspace && status.status !== 'available') {
+                  typedWarnings.push(
+                    'Workspace vector search failed; results use full-text ranking only.',
+                  );
+                }
+              },
+            )
+          : semanticSearchImpl(searchRepo, searchQuery, searchLimit, intentModelOverride),
       );
     };
     let bm25SearchResult: Awaited<ReturnType<typeof bm25SearchImpl>>;
@@ -1976,7 +1997,7 @@ export async function query(
         vectorSearch(),
       ]);
     }
-    if (workspaceLane) {
+    if (searchRepo.workspaceVectors === null) {
       embeddingStatus = {
         status: 'unknown',
         reason: 'Vector search is unavailable on the working-tree graph.',
@@ -1990,8 +2011,8 @@ export async function query(
     semanticResults = semanticSearchResults as EnrichedSymbolRow[];
     ftsUsed = bm25SearchResult.ftsUsed;
 
-    if (params.retrieval_policy === 'symbol-neighborhood' && workspaceLane) {
-      // The frontier reads base embeddings and ANN edges; none exist for the working tree.
+    if (params.retrieval_policy === 'symbol-neighborhood' && pinnedWorkspace) {
+      // The frontier requires ANN edges that only the published base provides.
       typedWarnings.push(
         'retrieval_policy symbol-neighborhood is unavailable on the working-tree graph and was ignored.',
       );

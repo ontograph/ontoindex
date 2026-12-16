@@ -1,4 +1,7 @@
 import { describe, it, expect, vi } from 'vitest';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { env } from '@huggingface/transformers';
 
 const { mockTransformerPipeline } = vi.hoisted(() => ({
   mockTransformerPipeline: vi.fn(),
@@ -18,6 +21,34 @@ import {
 } from '../../src/mcp/core/embedder.js';
 
 describe('embedder', () => {
+  it('uses the home directory without HOME and gives HF_HOME priority', async () => {
+    const previousHome = process.env.HOME;
+    const previousHfHome = process.env.HF_HOME;
+    const previousUrl = process.env.ONTOINDEX_EMBEDDING_URL;
+    const fakeEmbedder = Object.assign(async () => ({ data: [0.5] }), { dispose: vi.fn() });
+    mockTransformerPipeline.mockResolvedValue(fakeEmbedder);
+    try {
+      delete process.env.HOME;
+      delete process.env.HF_HOME;
+      delete process.env.ONTOINDEX_EMBEDDING_URL;
+      await disposeEmbedder();
+      await initEmbedder();
+      expect(env.cacheDir).toBe(join(homedir(), '.cache', 'huggingface'));
+      await disposeEmbedder();
+      process.env.HF_HOME = '/custom/model-cache';
+      await initEmbedder();
+      expect(env.cacheDir).toBe('/custom/model-cache');
+    } finally {
+      await disposeEmbedder();
+      mockTransformerPipeline.mockReset();
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      if (previousHfHome === undefined) delete process.env.HF_HOME;
+      else process.env.HF_HOME = previousHfHome;
+      if (previousUrl === undefined) delete process.env.ONTOINDEX_EMBEDDING_URL;
+      else process.env.ONTOINDEX_EMBEDDING_URL = previousUrl;
+    }
+  });
   describe('getEmbeddingDims', () => {
     it('returns 384 (MiniLM default)', () => {
       expect(getEmbeddingDims()).toBe(384);

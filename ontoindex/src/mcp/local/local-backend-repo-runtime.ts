@@ -6,11 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { RepoHandle } from 'ontoindex-shared';
 import { resolveActiveIndexGeneration } from '../../storage/repo-manager.js';
 import { readActiveGenerationMeta } from '../../storage/repo-manager.js';
-import {
-  computeSourceManifest,
-  sourceInputsMatch,
-  workspaceIgnorePolicyDigest,
-} from '../../core/indexing/source-manifest.js';
+import { computeSourceManifest, sourceInputsMatch } from '../../core/indexing/source-manifest.js';
 import {
   isAutomaticWorkspaceEnabled,
   evictOverlayState,
@@ -134,7 +130,10 @@ export interface WorkspaceReadRepo {
 
 export interface WorkspacePreparationDependencies {
   getSnapshot(repo: WorkspaceReadRepo): Promise<OverlaySnapshot>;
-  verifyBaseMatchesWorkingTree(repo: WorkspaceReadRepo): Promise<boolean>;
+  verifyBaseMatchesWorkingTree(
+    repo: WorkspaceReadRepo,
+    expectedGeneration?: string | null,
+  ): Promise<boolean>;
   acquireLock(repoPath: string): Promise<{ release(): Promise<void> }>;
   buildWorkspaceGraph(
     repo: WorkspaceReadRepo,
@@ -274,17 +273,32 @@ export async function buildWorkspaceGraph(
   );
 }
 
+export async function verifyWorkspaceBaseManifest(
+  repo: WorkspaceReadRepo,
+  expectedGeneration?: string | null,
+): Promise<boolean> {
+  const { meta, authority, activeGeneration } = await readActiveGenerationMeta(repo.storagePath);
+  const generation = activeGeneration?.generationId ?? null;
+  if (expectedGeneration !== undefined && generation !== expectedGeneration) return false;
+  if (authority === 'untrusted' || meta?.sourceManifest?.coverage !== 'complete') return false;
+  if ((meta.includePaths ?? meta.sourceManifest.includePaths).length > 0) return false;
+  const current = await computeSourceManifest(repo.repoPath, {
+    includePaths: meta.includePaths ?? meta.sourceManifest.includePaths,
+    pipelineProfile: meta.sourceManifest.pipelineProfile,
+  });
+  const after = await readActiveGenerationMeta(repo.storagePath);
+  return (
+    after.authority === authority &&
+    (after.activeGeneration?.generationId ?? null) === generation &&
+    sourceInputsMatch(meta.sourceManifest, after.meta?.sourceManifest) &&
+    current.coverage === 'complete' &&
+    sourceInputsMatch(meta.sourceManifest, current)
+  );
+}
+
 const workspaceDependencies: WorkspacePreparationDependencies = {
   getSnapshot: getOverlaySnapshot,
-  verifyBaseMatchesWorkingTree: async (repo) => {
-    const { meta } = await readActiveGenerationMeta(repo.storagePath);
-    if (!meta?.sourceManifest) return false;
-    const current = await computeSourceManifest(repo.repoPath, {
-      includePaths: meta.includePaths ?? meta.sourceManifest.includePaths,
-      pipelineProfile: meta.sourceManifest.pipelineProfile,
-    });
-    return sourceInputsMatch(meta.sourceManifest, current);
-  },
+  verifyBaseMatchesWorkingTree: verifyWorkspaceBaseManifest,
   acquireLock: async (repoPath) =>
     (await import('../../cli/analyze.js')).acquireAnalyzeLock(repoPath),
   buildWorkspaceGraph,
@@ -294,8 +308,6 @@ const workspaceDependencies: WorkspacePreparationDependencies = {
   getInputIdentity: workspaceConfigurationIdentity,
   now: () => Date.now(),
 };
-
-const verifiedBases = new Map<string, boolean>();
 
 const FAILED_BUILD_COOLDOWN_MS = 30_000;
 // A held analyze lock usually means the user is running `ontoindex analyze`; recheck soon, not per request.
@@ -606,7 +618,46 @@ export async function prepareWorkspaceRead(options: {
       );
     }
     const configPaths = snapshot.configPaths ?? new Set<string>();
-    const decision = selectWorkspaceCapability({
+    // Replace any earlier overlay identity when the published base itself
+    // represents this workspace, including after reverting a dirty publication.
+    const verifiedBase = (): OverlaySnapshot => ({
+      baseMatches: snapshot.baseMatches,
+      baseGenerationId: snapshot.baseGenerationId,
+      baseCommit: snapshot.baseCommit,
+      baseProvenance: snapshot.baseProvenance,
+      currentHead: snapshot.currentHead,
+      headChanged: snapshot.headChanged,
+      usable: false,
+      reason: null,
+      baseVerified: true,
+      baseVerifiedDirty: true,
+      dirtyPaths: new Set<string>(),
+      configPaths: new Set<string>(),
+      overlayPaths: new Set<string>(),
+      uncoveredPaths: new Set<string>(),
+      tombstones: new Set<string>(),
+      parseErrorPaths: new Set<string>(),
+    });
+    if (
+      options.requireVerifiedBase &&
+      snapshot.baseMatches &&
+      !snapshot.headChanged &&
+      (snapshot.dirtyPaths.size > 0 || configPaths.size > 0)
+    ) {
+      // Do not cache this check: contents can change without HEAD or Git paths changing.
+      let verified = false;
+      try {
+        verified = await dependencies.verifyBaseMatchesWorkingTree(
+          options.repo,
+          snapshot.baseGenerationId ?? null,
+        );
+      } catch {
+        // A failed probe falls back to the usual workspace build.
+      }
+      assertCallerActive();
+      if (verified) return verifiedBase();
+    }
+    let decision = selectWorkspaceCapability({
       eligibleChangeCount: snapshot.dirtyPaths.size,
       configChanged: configPaths.size > 0 || [...snapshot.dirtyPaths].some(isResolverConfigPath),
       needsRelationships: options.needsRelationships || options.wantsWorkspaceGraph === true,
@@ -623,27 +674,12 @@ export async function prepareWorkspaceRead(options: {
       decision.action === 'reuse-base' &&
       snapshot.baseProvenance !== 'commit'
     ) {
-      let verified: boolean | undefined;
+      let verified: boolean;
       try {
-        const { meta } = await readActiveGenerationMeta(options.repo.storagePath);
-        const key = JSON.stringify([
-          options.repo.id,
+        verified = await dependencies.verifyBaseMatchesWorkingTree(
+          options.repo,
           snapshot.baseGenerationId ?? null,
-          snapshot.currentHead ?? null,
-          await workspaceIgnorePolicyDigest(options.repo.repoPath),
-          meta?.includePaths ?? meta?.sourceManifest?.includePaths ?? null,
-        ]);
-        verified = options.dependencies?.verifyBaseMatchesWorkingTree
-          ? undefined
-          : verifiedBases.get(key);
-        if (verified === undefined) {
-          verified = await dependencies.verifyBaseMatchesWorkingTree(options.repo);
-          // Injected verifiers are request-local and must not share cached results.
-          if (!options.dependencies?.verifyBaseMatchesWorkingTree && snapshot.currentHead) {
-            if (verifiedBases.size >= 64) verifiedBases.delete(verifiedBases.keys().next().value!);
-            verifiedBases.set(key, verified);
-          }
-        }
+        );
       } catch (cause) {
         throw new WorkspacePreparationError(
           'workspace_coverage_incomplete',
@@ -653,12 +689,18 @@ export async function prepareWorkspaceRead(options: {
         );
       }
       assertCallerActive();
-      if (!verified)
-        throw new WorkspacePreparationError('workspace_coverage_incomplete', undefined, undefined, {
-          reason:
-            'committed index bytes differ from the clean working tree; refresh with ontoindex analyze',
-        });
-      return { ...snapshot, baseVerified: true };
+      if (verified) return verifiedBase();
+      if (
+        snapshot.usable &&
+        snapshot.capability === 'workspace-graph' &&
+        snapshot.coverage !== 'degraded' &&
+        snapshot.uncoveredPaths.size === 0
+      )
+        return snapshot;
+      decision = {
+        action: 'build-workspace-graph',
+        reason: 'base manifest differs from workspace',
+      };
     }
     if (decision.action !== 'build-workspace-graph' && decision.action !== 'build-symbols-overlay')
       return snapshot;

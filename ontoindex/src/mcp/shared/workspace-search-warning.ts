@@ -1,6 +1,6 @@
 import { open, realpath } from 'node:fs/promises';
 import path from 'node:path';
-import { getPinnedOverlaySnapshot } from '../local/backend-overlay.js';
+import { getPinnedOverlaySnapshot, hasVerifiedWorkspaceBase } from '../local/backend-overlay.js';
 import {
   dirtyWorkspaceSearchWarning,
   getUntrackedWorkspacePaths,
@@ -60,13 +60,14 @@ async function untrackedQueryMatches(
   return matches;
 }
 
-/** Append the dirty-workspace search warning unless a workspace graph answered. */
+/** Warn only when the query could have missed working-tree changes. */
 export async function attachWorkspaceSearchWarning(
   result: unknown,
   args: Record<string, unknown>,
   repoId: string,
 ): Promise<unknown> {
   if (!result || typeof result !== 'object' || Array.isArray(result)) return result;
+  if (hasVerifiedWorkspaceBase(repoId)) return result;
   let context: Awaited<ReturnType<typeof resolveTargetContext>>;
   try {
     context = await resolveTargetContext({

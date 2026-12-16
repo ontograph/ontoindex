@@ -21,6 +21,8 @@ import { EmbeddingRevisionMismatchError } from '../../core/embeddings/embedding-
 import { silenceStdout, restoreStdout, realStderrWrite } from '../../core/lbug/pool-adapter.js';
 import { isCudaAvailable } from '../../core/embeddings/cuda-probe.js';
 import { DEFAULT_EMBEDDING_CONFIG } from '../../core/embeddings/types.js';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 
 interface FeatureExtractionPipeline {
   (
@@ -94,7 +96,9 @@ const silentStderrWrite: StderrWrite = () => true;
 /**
  * Initialize the embedding model (lazy, on first search)
  */
-export const initEmbedder = async (modelIdOverride?: string): Promise<FeatureExtractionPipeline> => {
+export const initEmbedder = async (
+  modelIdOverride?: string,
+): Promise<FeatureExtractionPipeline> => {
   if (isHttpMode()) {
     throw new Error('initEmbedder() should not be called in HTTP mode.');
   }
@@ -128,7 +132,7 @@ export const initEmbedder = async (modelIdOverride?: string): Promise<FeatureExt
       // ./node_modules/.cache inside its own install dir, which is unwritable
       // when ontoindex is installed globally (e.g. /usr/lib/node_modules/).
       // Respect HF_HOME if set, otherwise fall back to ~/.cache/huggingface.
-      env.cacheDir = process.env.HF_HOME ?? `${process.env.HOME}/.cache/huggingface`;
+      env.cacheDir = process.env.HF_HOME ?? join(homedir(), '.cache', 'huggingface');
 
       console.error('OntoIndex: Loading embedding model (first search may take a moment)...');
 
@@ -160,7 +164,9 @@ export const initEmbedder = async (modelIdOverride?: string): Promise<FeatureExt
               {
                 device: device,
                 dtype: 'fp32',
-                ...(process.env.ONTOINDEX_EMBEDDING_REVISION ? { revision: process.env.ONTOINDEX_EMBEDDING_REVISION } : {}),
+                ...(process.env.ONTOINDEX_EMBEDDING_REVISION
+                  ? { revision: process.env.ONTOINDEX_EMBEDDING_REVISION }
+                  : {}),
                 session_options: { logSeverityLevel: 3 },
               },
             );

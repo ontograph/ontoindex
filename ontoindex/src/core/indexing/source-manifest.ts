@@ -9,10 +9,11 @@ import {
   walkRepositoryPaths,
 } from '../ingestion/filesystem-walker.js';
 import { getCurrentCommit, hasGitDir } from '../../storage/git.js';
+import { globalRegistryScope } from '../../config/ignore-service.js';
 
 export const SOURCE_MANIFEST_VERSION = 1 as const;
 export const SOURCE_MANIFEST_CONTRACT = 'ontoindex-source-manifest-v1';
-export const IGNORE_POLICY_VERSION = 'ignore-service-v1';
+export const IGNORE_POLICY_VERSION = 'ignore-service-v2';
 
 export interface CapturedSourceEntry {
   path: string;
@@ -78,6 +79,7 @@ async function readIgnorePolicy(
 ): Promise<string[]> {
   const parts = [
     IGNORE_POLICY_VERSION,
+    `globalRegistryScope=${globalRegistryScope(repoPath)}`,
     `noGitignore=${process.env.ONTOINDEX_NO_GITIGNORE === '1'}`,
     `includeThirdParty=${process.env.ONTOINDEX_INCLUDE_THIRD_PARTY === '1'}`,
   ];

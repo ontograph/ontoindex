@@ -88,6 +88,8 @@ export interface OverlaySnapshot {
   coverage?: 'complete' | 'degraded' | 'partial';
   /** Full-text indexes built into a workspace-graph generation (empty or absent: no lexical lane). */
   ftsIndexes?: readonly string[];
+  /** Present only for verified vectors in this pinned workspace database. */
+  workspaceVectors?: { model_hash: string; embedding_revision?: string };
   /** Set when a full workspace build was skipped and this snapshot is a degraded fallback. */
   preparationNote?: string;
   /** Why the overlay is not usable (for diagnostics); null when usable. */
@@ -116,6 +118,8 @@ export interface OverlaySnapshot {
   baseCommit?: string | null;
   baseProvenance?: 'commit' | 'working-tree' | 'unknown';
   baseVerified?: boolean;
+  /** Base matched a full workspace manifest despite Git changes. */
+  baseVerifiedDirty?: boolean;
   currentHead?: string | null;
   baseMatches?: boolean;
   headChanged?: boolean;
@@ -207,6 +211,20 @@ const snapshotCache = new Map<
 const overlayFileIdentities = new Map<string, string>();
 const verifiedDatabaseDigests = new Map<string, { identity: string; sha256: string }>();
 const overlayQueries = new Map<string, Promise<unknown>>();
+const pinnedBaseSnapshot = new AsyncLocalStorage<{ repoId: string; snapshot: OverlaySnapshot }>();
+export function withPinnedBaseSnapshot<T>(
+  repoId: string,
+  snapshot: OverlaySnapshot,
+  run: () => Promise<T>,
+): Promise<T> {
+  return pinnedBaseSnapshot.run({ repoId, snapshot }, run);
+}
+
+export function hasVerifiedWorkspaceBase(repoId: string): boolean {
+  const pin = pinnedBaseSnapshot.getStore();
+  return pin?.repoId === repoId && pin.snapshot.baseVerified === true;
+}
+
 const pinnedOverlay = new AsyncLocalStorage<{
   repoId: string;
   dbPath: string;
@@ -391,7 +409,12 @@ async function computeSnapshot(
         headChanged: currentHead === null || baseCommit !== currentHead,
       }
     : {};
-  if (dirtyPaths.size === 0 && configPaths.size === 0 && identity.baseMatches)
+  if (
+    dirtyPaths.size === 0 &&
+    configPaths.size === 0 &&
+    identity.baseMatches &&
+    baseProvenance === 'commit'
+  )
     return { ...EMPTY, ...identity };
   const base: Pick<
     OverlaySnapshot,
@@ -401,6 +424,7 @@ async function computeSnapshot(
     capability?: OverlaySnapshot['capability'];
     coverage?: OverlaySnapshot['coverage'];
     ftsIndexes?: readonly string[];
+    workspaceVectors?: OverlaySnapshot['workspaceVectors'];
     configPaths?: ReadonlySet<string>;
     currentHead?: string | null;
     baseGenerationId?: string | null;
@@ -440,6 +464,7 @@ async function computeSnapshot(
     capability?: OverlaySnapshot['capability'];
     coverage?: OverlaySnapshot['coverage'];
     ftsIndexes?: unknown;
+    workspaceEmbeddings?: import('../../core/run-analyze.js').WorkspaceEmbeddings;
     dirtyPaths?: string[];
     tombstones?: string[];
     head?: string | null;
@@ -533,6 +558,36 @@ async function computeSnapshot(
   if (workspaceGraph) {
     base.capability = 'workspace-graph';
     base.coverage = recordedBase.coverage;
+    const vectors = recordedBase.workspaceEmbeddings;
+    // Older workspace graphs had no vector metadata. Refresh once when their
+    // base is vector-enabled, otherwise a text-only snapshot can live forever.
+    if (vectors === undefined && (activeBase.meta?.stats?.embeddings ?? 0) > 0) {
+      return {
+        ...base,
+        usable: false,
+        reason: 'workspace vector metadata missing; rebuild required',
+      };
+    }
+    if (
+      vectors?.status === 'ready' &&
+      vectors.completenessVerified === true &&
+      Number.isSafeInteger(vectors.count) &&
+      vectors.count > 0 &&
+      typeof vectors.modelHash === 'string' &&
+      vectors.modelHash.trim() &&
+      vectors.modelHash === activeBase.meta?.model_hash &&
+      vectors.revision === activeBase.meta?.embedding_revision &&
+      typeof vectors.vectorIndexDigest === 'string' &&
+      /^sha256:[a-f0-9]{64}$/.test(vectors.vectorIndexDigest) &&
+      activeBase.authority !== 'untrusted' &&
+      recordedBase.databaseDigest &&
+      (recordedBase.coverage === 'complete' || recordedBase.coverage === 'partial')
+    ) {
+      base.workspaceVectors = {
+        model_hash: vectors.modelHash,
+        embedding_revision: vectors.revision,
+      };
+    }
     if (
       Array.isArray(recordedBase.ftsIndexes) &&
       recordedBase.ftsIndexes.every((item) => typeof item === 'string')
@@ -868,6 +923,8 @@ async function computeSnapshot(
 /** Cached for a short TTL so one tool call (and bursts of calls) share one git probe. */
 export function getOverlaySnapshot(repo: OverlayRepo): Promise<OverlaySnapshot> {
   if (getCommittedRead(repo.id)) return Promise.resolve(EMPTY);
+  const base = pinnedBaseSnapshot.getStore();
+  if (base?.repoId === repo.id) return Promise.resolve(base.snapshot);
   // One snapshot per response: a request that already pinned a generation reads through it.
   // Re-probing here repeats the dirty plan and the configuration walk for every nested reader.
   if (isAutomaticWorkspaceEnabled()) {

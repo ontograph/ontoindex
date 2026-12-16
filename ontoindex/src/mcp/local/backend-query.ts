@@ -18,6 +18,8 @@ import {
 
 interface QueryRepoHandle {
   id: string;
+  /** null forbids reading vectors from a text-only workspace generation. */
+  workspaceVectors?: import('./backend-overlay.js').OverlaySnapshot['workspaceVectors'] | null;
   repoPath?: string;
   storagePath?: string;
   lastCommit?: string;
@@ -340,6 +342,10 @@ export async function semanticSearch(
   }) => void,
 ): Promise<SymbolSearchResult[]> {
   try {
+    if (repo.workspaceVectors === null) {
+      onStatus?.({ status: 'unavailable', reason: 'No verified workspace vectors.' });
+      return [];
+    }
     // Check if embedding table exists before loading the model. Use an existence
     // probe instead of COUNT(*) so every MCP query does not scan the full table.
     const tableCheck = await executeQuery(
@@ -351,8 +357,9 @@ export async function semanticSearch(
       return [];
     }
 
-    const { loadMeta } = await import('../../storage/repo-manager.js');
-    const meta = await loadMeta(repo.storagePath ?? repo.id);
+    const meta =
+      repo.workspaceVectors ??
+      (await (await import('../../storage/repo-manager.js')).loadMeta(repo.storagePath ?? repo.id));
     if (!meta?.model_hash?.trim()) {
       throw new EmbeddingRevisionMismatchError(
         'Embedding model identity is missing from index metadata; refusing semantic search against vectors with an unverified model.',
@@ -382,7 +389,11 @@ export async function semanticSearch(
         : undefined,
       configuredModelId,
     );
-    if (revisionMismatch) throw new EmbeddingRevisionMismatchError(revisionMismatch);
+    if (revisionMismatch) {
+      if (!repo.workspaceVectors) throw new EmbeddingRevisionMismatchError(revisionMismatch);
+      onStatus?.({ status: 'unavailable', reason: revisionMismatch });
+      return [];
+    }
 
     // Apply intent-based model override on cold-start path only.
     // Once the singleton embedder is warm, the model is fixed for the process
@@ -410,7 +421,11 @@ export async function semanticSearch(
       return embResults.filter(isQueryRow).map(toEmbeddingSearchRow);
     };
 
-    const vectorPlan = await resolveSemanticVectorRowsFetcher(repo, queryVec, ladybugVectorRows);
+    // A base Zvec sidecar belongs to a different snapshot. Workspace vectors
+    // live in the same pinned Ladybug database as their symbols and FTS index.
+    const vectorPlan = repo.workspaceVectors
+      ? { fetchRows: ladybugVectorRows }
+      : await resolveSemanticVectorRowsFetcher(repo, queryVec, ladybugVectorRows);
     const bestChunks = await collectBestChunks(
       limit,
       vectorPlan.fetchRows as Parameters<typeof collectBestChunks>[1],

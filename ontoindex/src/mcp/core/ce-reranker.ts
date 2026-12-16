@@ -21,6 +21,9 @@ if (!process.env.ORT_LOG_LEVEL) {
   process.env.ORT_LOG_LEVEL = '3';
 }
 
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+
 type CERerankTensorData = ArrayLike<number>;
 
 interface CERerankTensor {
@@ -119,7 +122,7 @@ async function initCEReranker(): Promise<void> {
       const { env, AutoTokenizer, AutoModelForSequenceClassification } = await loadTransformers();
 
       env.allowLocalModels = true;
-      env.cacheDir = process.env.HF_HOME ?? `${process.env.HOME}/.cache/huggingface`;
+      env.cacheDir = process.env.HF_HOME ?? join(homedir(), '.cache', 'huggingface');
 
       console.error(`OntoIndex [ce-reranker]: Loading CE model ${modelId} …`);
 

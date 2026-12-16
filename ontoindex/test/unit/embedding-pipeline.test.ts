@@ -191,6 +191,15 @@ describe('runEmbeddingPipeline incremental filter', () => {
     }));
   };
 
+  it('reports the original vector index creation failure', async () => {
+    mockEmbedderSetup();
+    const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const originalError = new Error('vector creation failed: disk full');
+    const { createVectorIndex } = await import('../../src/core/embeddings/embedding-pipeline.js');
+    await expect(createVectorIndex(vi.fn().mockRejectedValue(originalError))).resolves.toBe(false);
+    expect(warning).toHaveBeenCalledWith('Vector index creation failed:', originalError);
+  });
+
   it('refuses to publish when an expected chunk is absent', async () => {
     mockEmbedderSetup();
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'embedding-completeness-'));

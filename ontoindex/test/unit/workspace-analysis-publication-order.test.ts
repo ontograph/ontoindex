@@ -29,7 +29,10 @@ import {
   createFTSIndex,
   initLbug,
   loadGraphToLbug,
+  countCachedEmbeddings,
+  executeQuery,
 } from '../../src/core/lbug/lbug-adapter.js';
+import { runEmbeddingPipeline } from '../../src/core/embeddings/embedding-pipeline.js';
 import { getCurrentCommit } from '../../src/storage/git.js';
 import { getStoragePaths, pruneOverlayGenerations } from '../../src/storage/repo-manager.js';
 import { buildTestGraph } from '../helpers/test-graph.js';
@@ -83,6 +86,13 @@ vi.mock('../../src/core/lbug/lbug-adapter.js', async (importOriginal) => ({
   getLbugStats: vi.fn().mockResolvedValue({ nodes: 1, edges: 0 }),
   createFTSIndex: vi.fn(),
   closeLbugForPath: vi.fn(),
+  countCachedEmbeddings: vi.fn(),
+  executeQuery: vi.fn(),
+}));
+
+vi.mock('../../src/core/embeddings/embedding-pipeline.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/core/embeddings/embedding-pipeline.js')>()),
+  runEmbeddingPipeline: vi.fn(),
 }));
 
 describe('workspace analysis publication ordering', () => {
@@ -104,6 +114,9 @@ describe('workspace analysis publication ordering', () => {
 
   beforeEach(async () => {
     vi.clearAllMocks();
+    vi.mocked(runEmbeddingPipeline).mockReset();
+    vi.mocked(countCachedEmbeddings).mockReset();
+    vi.mocked(executeQuery).mockReset();
     vi.mocked(workspaceParserIdentity).mockReset().mockResolvedValue('test-parser');
     vi.mocked(supervisedWorkspaceParserIdentity).mockReset().mockResolvedValue(null);
     vi.mocked(loadScopeRetentionCandidate)
@@ -214,8 +227,99 @@ describe('workspace analysis publication ordering', () => {
   });
 
   afterEach(async () => {
+    vi.unstubAllEnvs();
     vi.restoreAllMocks();
     await fs.rm(root, { recursive: true, force: true });
+  });
+
+  it.each([undefined, 'revision-1'])(
+    'publishes verified local workspace embeddings with revision %s',
+    async (revision) => {
+      vi.stubEnv('ONTOINDEX_EMBEDDING_URL', '');
+      vi.stubEnv('ONTOINDEX_EMBEDDING_MODEL', 'local-model');
+      vi.stubEnv('ONTOINDEX_EMBEDDING_REVISION', revision ?? '');
+      vi.stubEnv('ONTOINDEX_EMBEDDING_MODEL_HASH', '');
+      const modelHash = revision ? `local-model@${revision}` : 'local-model';
+      await fs.writeFile(
+        path.join(getStoragePaths(root).storagePath, 'meta.json'),
+        JSON.stringify({
+          model_hash: modelHash,
+          embedding_revision: revision,
+          stats: { embeddings: 2 },
+        }),
+      );
+      vi.mocked(executeQuery).mockResolvedValue([]);
+      vi.mocked(countCachedEmbeddings).mockResolvedValue(2);
+      vi.mocked(runEmbeddingPipeline).mockResolvedValue({
+        didRebuildVectorIndex: true,
+        vectorIndexReady: true,
+        completenessVerified: true,
+        vectorIndexDigest: 'verified-digest',
+        cacheHits: 1,
+        generated: 1,
+      });
+      await build();
+      const generation = (await fs.readFile(path.join(overlay, 'CURRENT'), 'utf8')).trim();
+      const base = JSON.parse(
+        await fs.readFile(path.join(overlay, generation, 'base.json'), 'utf8'),
+      );
+      expect(base.workspaceEmbeddings).toMatchObject({
+        status: 'ready',
+        count: 2,
+        modelHash,
+        completenessVerified: true,
+        vectorIndexDigest: 'verified-digest',
+        cacheHits: 1,
+        generated: 1,
+      });
+      expect(vi.mocked(runEmbeddingPipeline).mock.calls[0][9]).toMatchObject({
+        modelId: 'local-model',
+        revision,
+        repoPath: root,
+      });
+    },
+  );
+
+  it('does not call an HTTP embedding provider for workspace code', async () => {
+    vi.stubEnv('ONTOINDEX_EMBEDDING_URL', 'https://example.invalid');
+    vi.stubEnv('ONTOINDEX_EMBEDDING_MODEL', 'remote-model');
+    await build();
+    const generation = (await fs.readFile(path.join(overlay, 'CURRENT'), 'utf8')).trim();
+    const base = JSON.parse(await fs.readFile(path.join(overlay, generation, 'base.json'), 'utf8'));
+    expect(base.workspaceEmbeddings).toEqual({
+      status: 'unavailable',
+      count: 0,
+      reason: 'http-provider',
+    });
+    expect(runEmbeddingPipeline).not.toHaveBeenCalled();
+  });
+
+  it('discards partial vectors and publishes FTS after a local model failure', async () => {
+    vi.stubEnv('ONTOINDEX_EMBEDDING_URL', '');
+    vi.stubEnv('ONTOINDEX_EMBEDDING_MODEL', 'local-model');
+    vi.stubEnv('ONTOINDEX_EMBEDDING_REVISION', 'revision-1');
+    vi.stubEnv('ONTOINDEX_EMBEDDING_MODEL_HASH', '');
+    await fs.writeFile(
+      path.join(getStoragePaths(root).storagePath, 'meta.json'),
+      JSON.stringify({
+        model_hash: 'local-model@revision-1',
+        embedding_revision: 'revision-1',
+        stats: { embeddings: 2 },
+      }),
+    );
+    vi.mocked(executeQuery).mockResolvedValue([]);
+    vi.mocked(countCachedEmbeddings).mockResolvedValue(0);
+    vi.mocked(runEmbeddingPipeline).mockRejectedValue(new Error('model failed'));
+    await build();
+    const generation = (await fs.readFile(path.join(overlay, 'CURRENT'), 'utf8')).trim();
+    const base = JSON.parse(await fs.readFile(path.join(overlay, generation, 'base.json'), 'utf8'));
+    expect(base.workspaceEmbeddings).toEqual({
+      status: 'unavailable',
+      count: 0,
+      reason: 'build-failed',
+    });
+    expect(executeQuery).toHaveBeenCalledWith(expect.stringMatching(/MATCH \(e:.*\) DELETE e/));
+    expect(completed).toContain('fts');
   });
 
   it.each([undefined, 'unexpected', 'full', 'retained-replay'])(

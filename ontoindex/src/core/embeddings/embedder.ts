@@ -18,6 +18,8 @@ import { DEFAULT_EMBEDDING_CONFIG, type EmbeddingConfig, type ModelProgress } fr
 import { isHttpMode, getHttpDimensions, httpEmbed } from './http-client.js';
 import { isCudaAvailable } from './cuda-probe.js';
 import { createRequire } from 'node:module';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
 
 interface FeatureExtractionPipeline {
   (
@@ -191,7 +193,7 @@ export const initEmbedder = async (
       // ./node_modules/.cache inside its own install dir, which is unwritable
       // when ontoindex is installed globally (e.g. /usr/lib/node_modules/).
       // Respect HF_HOME if set, otherwise fall back to ~/.cache/huggingface.
-      env.cacheDir = process.env.HF_HOME ?? `${process.env.HOME}/.cache/huggingface`;
+      env.cacheDir = process.env.HF_HOME ?? join(homedir(), '.cache', 'huggingface');
 
       const isDev = process.env.NODE_ENV === 'development';
       if (isDev) {

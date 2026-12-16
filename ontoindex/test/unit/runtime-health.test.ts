@@ -15,7 +15,108 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { execFileSync } from 'node:child_process';
-import { computeSourceManifest } from '../../src/core/indexing/source-manifest.js';
+import {
+  computeSourceManifest,
+  sourceManifestDigest,
+  SOURCE_MANIFEST_CONTRACT,
+} from '../../src/core/indexing/source-manifest.js';
+import { writeAnalysisPublicationReceipt } from '../../src/core/analysis/analysis-publication-receipt.js';
+
+it('supersedes only a diagnostic failure followed by a confirmed completed publication', async () => {
+  const repoPath = await fs.mkdtemp(path.join(os.tmpdir(), 'checkpoint-publication-'));
+  const storagePath = path.join(repoPath, '.ontoindex');
+  const generation = path.join(storagePath, 'generations', 'generation-1');
+  const jobDir = path.join(storagePath, 'analysis-jobs');
+  try {
+    await fs.mkdir(generation, { recursive: true });
+    await fs.mkdir(jobDir, { recursive: true });
+    await fs.symlink(generation, path.join(storagePath, 'current'), 'junction');
+    const sourceManifest = await computeSourceManifest(repoPath);
+    const digest = sourceManifestDigest(sourceManifest);
+    const head = 'a'.repeat(40);
+    const meta = { repoPath, lastCommit: head, indexedAt: '2026-01-03T00:00:00Z', sourceManifest };
+    const checkpoint = {
+      status: 'failed',
+      updatedAt: '2026-01-02T00:00:00Z',
+      note: 'Diagnostic analysis checkpoint only. This is not a complete OntoIndex index and is not registered.',
+    };
+    await fs.writeFile(
+      path.join(storagePath, 'analysis-checkpoint.json'),
+      JSON.stringify(checkpoint),
+    );
+    await writeAnalysisPublicationReceipt(generation, {
+      version: 1,
+      jobId: 'job-1',
+      repoPath,
+      targetHead: head,
+      optionsDigest: 'b'.repeat(64),
+      sourceIdentity: `commit:${head}`,
+      sourceManifestDigest: digest,
+      generationId: 'generation-1',
+      requestedCapabilities: {
+        version: 1,
+        graph: true,
+        graphCapabilities: ['symbols'],
+        embeddings: false,
+        embeddingModelHash: null,
+      },
+      analyzerContractVersion: SOURCE_MANIFEST_CONTRACT,
+      publishedAt: '2026-01-03T00:00:00Z',
+    });
+    const job = {
+      id: 'job-1',
+      repoPath,
+      targetHead: head,
+      optionsDigest: 'b'.repeat(64),
+      sourceIdentity: `commit:${head}`,
+      status: 'complete',
+      exitCode: 0,
+      publicationState: 'published',
+      generationId: 'generation-1',
+      sourceManifestDigest: digest,
+      startedAt: '2026-01-02T01:00:00Z',
+      completedAt: '2026-01-03T00:01:00Z',
+    };
+    const jobPath = path.join(jobDir, 'job-1.json');
+    await fs.writeFile(jobPath, JSON.stringify(job));
+    expect(
+      (await readRuntimeHealth(repoPath, { storagePath, meta })).analysisCheckpoint.state,
+    ).toBe('superseded');
+    await fs.writeFile(jobPath, JSON.stringify({ ...job, startedAt: '2026-01-01T00:00:00Z' }));
+    expect(
+      (await readRuntimeHealth(repoPath, { storagePath, meta })).analysisCheckpoint.state,
+    ).toBe('failed');
+    await fs.writeFile(jobPath, JSON.stringify({ ...job, status: 'failed' }));
+    expect(
+      (await readRuntimeHealth(repoPath, { storagePath, meta })).analysisCheckpoint.state,
+    ).toBe('failed');
+    await fs.writeFile(jobPath, JSON.stringify(job));
+    await fs.writeFile(
+      path.join(storagePath, 'analysis-checkpoint.json'),
+      JSON.stringify({ ...checkpoint, updatedAt: '2026-01-04T00:00:00Z' }),
+    );
+    expect(
+      (await readRuntimeHealth(repoPath, { storagePath, meta })).analysisCheckpoint.state,
+    ).toBe('failed');
+    await fs.writeFile(jobPath, JSON.stringify({ ...job, sourceManifestDigest: 'c'.repeat(64) }));
+    await fs.writeFile(
+      path.join(storagePath, 'analysis-checkpoint.json'),
+      JSON.stringify(checkpoint),
+    );
+    expect(
+      (await readRuntimeHealth(repoPath, { storagePath, meta })).analysisCheckpoint.state,
+    ).toBe('failed');
+    await fs.writeFile(
+      path.join(storagePath, 'analysis-checkpoint.json'),
+      JSON.stringify({ ...checkpoint, note: 'unknown' }),
+    );
+    expect(
+      (await readRuntimeHealth(repoPath, { storagePath, meta })).analysisCheckpoint.state,
+    ).toBe('failed');
+  } finally {
+    await fs.rm(repoPath, { recursive: true, force: true });
+  }
+});
 
 describe('commitless runtime health', () => {
   let repoPath: string;
@@ -304,7 +405,8 @@ describe('deriveRuntimeHealth', () => {
       }),
     ).toEqual({
       freshnessState: 'dirty',
-      degradedReason: 'working-tree source changes are not confirmed by the indexed source manifest',
+      degradedReason:
+        'working-tree source changes are not confirmed by the indexed source manifest',
       repairCommand:
         'ontoindex analyze supports working-tree sources; ontoindex analyze --dirty-overlay provides partial file coverage, with current relationships limited to covered files',
       repairAction: {

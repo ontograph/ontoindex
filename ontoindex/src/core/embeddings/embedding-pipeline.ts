@@ -176,6 +176,8 @@ export interface EmbeddingPipelineResult {
   didRebuildVectorIndex: boolean;
   vectorIndexReady: boolean;
   completenessVerified?: boolean;
+  cacheHits?: number;
+  generated?: number;
 }
 
 type EmbeddingRowDigestState =
@@ -567,9 +569,7 @@ export const createVectorIndex = async (executeQuery: ExecuteQuery): Promise<boo
   try {
     await executeQuery(CREATE_VECTOR_INDEX_QUERY);
   } catch (error) {
-    if (isDev) {
-      console.warn('Vector index creation warning:', error);
-    }
+    console.warn('Vector index creation failed:', error);
     return false;
   }
   return true;
@@ -617,6 +617,8 @@ export const runEmbeddingPipeline = async (
         )
       : undefined;
   let insertedRows = 0;
+  let cacheHits = 0;
+  let generatedCount = 0;
   const checkpointLabel: string | undefined = undefined;
   let checkpointNodeId: string | undefined;
   const throwIfAborted = () => {
@@ -940,10 +942,12 @@ export const runEmbeddingPipeline = async (
             const missing = subTexts.flatMap((text, index) =>
               cached[index] ? [] : [{ text, index }],
             );
+            cacheHits += subTexts.length - missing.length;
             if (missing.length) {
               const generated = await embedBatch(missing.map(({ text }) => text));
               if (generated.length !== missing.length)
                 throw new Error('Embedding model returned an incomplete batch');
+              generatedCount += missing.length;
               const entries = missing.map(({ text, index }, i) => {
                 cached[index] = generated[i];
                 return { text, vector: generated[i] };
@@ -952,10 +956,7 @@ export const runEmbeddingPipeline = async (
             }
             embeddings = cached as Float32Array[];
           } catch (embedErr) {
-            console.error(
-              `❌ embedBatch failed for ${subTexts.length} texts (first: "${subTexts[0]?.substring(0, 80)}..."):`,
-              embedErr,
-            );
+            console.error(`❌ embedBatch failed for ${subTexts.length} texts.`);
             throw embedErr;
           }
           throwIfAborted();
@@ -1137,6 +1138,8 @@ export const runEmbeddingPipeline = async (
       vectorIndexDigest,
       vectorIndexReady,
       completenessVerified: Boolean(expectedChunks),
+      cacheHits,
+      generated: generatedCount,
     };
   } catch (error) {
     onProgress({

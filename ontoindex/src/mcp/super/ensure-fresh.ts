@@ -13,6 +13,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'fs';
 import path, { join } from 'path';
 import { execFileText } from '../../core/process/exec-file.js';
+import { hasOnlyEmptyIndexScaffolding } from './empty-index-storage.js';
 import {
   submitAnalysisJob,
   type AnalysisJobRecord,
@@ -342,6 +343,7 @@ interface DirtyWorktreeSummary {
   dirtyFileCount: number | null;
   trackedChangedCount: number | null;
   untrackedCount: number | null;
+  error?: string;
 }
 
 async function summarizeDirtyWorktree(repoRoot: string): Promise<DirtyWorktreeSummary> {
@@ -370,8 +372,13 @@ async function summarizeDirtyWorktree(repoRoot: string): Promise<DirtyWorktreeSu
       trackedChangedCount: summary.dirtyFileCount - untrackedCount,
       untrackedCount,
     };
-  } catch {
-    return { dirtyFileCount: null, trackedChangedCount: null, untrackedCount: null };
+  } catch (error) {
+    return {
+      dirtyFileCount: null,
+      trackedChangedCount: null,
+      untrackedCount: null,
+      error: error instanceof Error ? error.message : String(error),
+    };
   }
 }
 
@@ -857,6 +864,7 @@ async function buildEnsureFreshReport(
   }
   const isStale = currentCommit !== '' && indexedCommit !== '' && currentCommit !== indexedCommit;
   const dirtyWorktree = await summarizeDirtyWorktree(repoRoot);
+  if (dirtyWorktree.error) warnings.push(`git status probe failed: ${dirtyWorktree.error}`);
   const dirtyFileCount = dirtyWorktree.dirtyFileCount;
   const dirtyWorktreeBreakdown = {
     trackedChangedCount: dirtyWorktree.trackedChangedCount,
@@ -885,7 +893,9 @@ async function buildEnsureFreshReport(
   });
   const isFirstIndex =
     generationMeta.authority === 'untrusted' &&
-    generationMeta.reason === 'index-not-created' &&
+    (generationMeta.reason === 'index-not-created' ||
+      (generationMeta.reason === 'legacy-root-metadata-unavailable' &&
+        (await hasOnlyEmptyIndexScaffolding(repoStoragePath)))) &&
     !generationMeta.activeGeneration &&
     !repoMeta &&
     !registryIndexedCommit &&
@@ -972,8 +982,8 @@ async function buildEnsureFreshReport(
   const runtimeModelHash = configuredEmbeddingHash ?? pinnedModelHash;
   const verifiedIndexedEmbeddingHash =
     configuredEmbeddingHash ??
-    (pinnedModelHash && indexedEmbeddingHash === pinnedModelHash
-      ? indexedEmbeddingHash
+    (pinnedModelHash && (isFirstIndex || indexedEmbeddingHash === pinnedModelHash)
+      ? pinnedModelHash
       : undefined);
   const indexedSourceManifest = repoMeta?.sourceManifest;
   const analysisScope = params.scope ?? {

@@ -18,6 +18,7 @@ import {
   isAutomaticWorkspaceEnabled,
   evictOverlayState,
   withPinnedOverlay,
+  withPinnedBaseSnapshot,
   withCommittedRead,
   getOverlaySnapshot,
   type OverlaySnapshot,
@@ -161,6 +162,7 @@ import {
   forgetWorkspaceRuntime,
   hasWorkspaceBuild,
   prepareWorkspaceRead,
+  verifyWorkspaceBaseManifest,
   workspacePreparationDeadlineMs,
   resolveRepoFromHandles,
   safeRefusalPath,
@@ -2700,7 +2702,26 @@ export class LocalBackend implements BackendPort {
               workspaceMeta?.activeGeneration?.lbugPath ?? path.join(repo.storagePath, 'lbug'),
             );
             try {
-              return await withPinnedGeneration(repo.id, pin.dbPath, runOperation);
+              const result = await withPinnedGeneration(repo.id, pin.dbPath, () =>
+                withPinnedBaseSnapshot(repo.id, snapshot, runOperation),
+              );
+              if (snapshot.baseVerifiedDirty) {
+                const current = await readActiveGenerationMeta(repo.storagePath);
+                if (
+                  (current.activeGeneration?.generationId ?? null) !== snapshot.baseGenerationId ||
+                  !(await verifyWorkspaceBaseManifest(repo, snapshot.baseGenerationId ?? null))
+                ) {
+                  throw workspacePreparationError(
+                    new WorkspacePreparationError(
+                      'workspace_coverage_incomplete',
+                      undefined,
+                      undefined,
+                      { reason: 'workspace inputs or index generation changed during read; retry' },
+                    ),
+                  );
+                }
+              }
+              return result;
             } finally {
               await pin.release();
             }
@@ -2763,6 +2784,9 @@ export class LocalBackend implements BackendPort {
           {
             needsRelationships: RELATIONSHIP_TOOLS.has(method),
             wantsWorkspaceGraph: WORKSPACE_GRAPH_TOOLS.has(method),
+            ...(SYMBOL_OVERLAY_FALLBACK_TOOLS.has(method) && isAutomaticWorkspaceEnabled()
+              ? { readMode: 'workspace' as const }
+              : {}),
           },
           async () => {
             preparationNote = getReadRequestContext()?.snapshot.preparationNote;

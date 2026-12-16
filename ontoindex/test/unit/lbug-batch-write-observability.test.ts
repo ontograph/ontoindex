@@ -68,4 +68,28 @@ describe('executeWithReusedStatement — batch write observability', () => {
       executeWithReusedStatement('MERGE (n {a: $a})', paramsList),
     ).resolves.toBeUndefined();
   });
+
+  it('stops after a native timeout and preserves the timeout error', async () => {
+    await initLbug(DB_PATH);
+    vi.useFakeTimers();
+    try {
+      fakeConn.prepare.mockClear();
+      fakeConn.execute.mockReset().mockReturnValue(new Promise(() => {}));
+      const pending = executeWithReusedStatement('MERGE (n {a: $a})', [
+        { a: 1 },
+        { a: 2 },
+        { a: 3 },
+        { a: 4 },
+        { a: 5 },
+      ]);
+      const assertion = expect(pending).rejects.toThrow(
+        'executeWithReusedStatement execute timed out after 30000ms',
+      );
+      await vi.advanceTimersByTimeAsync(30_001);
+      await assertion;
+      expect(fakeConn.prepare).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

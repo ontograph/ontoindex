@@ -22,6 +22,10 @@ vi.mock('fs', () => ({
   readFileSync: vi.fn(),
 }));
 
+vi.mock('../../../src/mcp/super/empty-index-storage.js', () => ({
+  hasOnlyEmptyIndexScaffolding: vi.fn().mockResolvedValue(false),
+}));
+
 vi.mock('../../../src/storage/repo-manager.js', () => ({
   getGlobalRegistryPath: vi.fn(
     () => `${process.env.ONTOINDEX_HOME || '/home/testuser/.ontoindex'}/registry.json`,
@@ -62,6 +66,7 @@ vi.mock('../../../src/mcp/shared/target-context.js', async (importOriginal) => (
 import { EventEmitter } from 'events';
 import { execFile, spawn } from 'child_process';
 import { readFileSync } from 'fs';
+import { hasOnlyEmptyIndexScaffolding } from '../../../src/mcp/super/empty-index-storage.js';
 import { gnEnsureFresh, resetFreshnessCache } from '../../../src/mcp/super/ensure-fresh.js';
 import { dispatchFacade } from '../../../src/mcp/facade/dispatch.js';
 import { ONTOINDEX_FACADE_TOOLS } from '../../../src/mcp/facade/tool-definitions.js';
@@ -1077,6 +1082,53 @@ describe('gnEnsureFresh', () => {
     expect(report.analysisSubmission.status).toBe('queued');
   });
 
+  it('creates the first index when only empty job scaffolding remains', async () => {
+    setupExecFile({ currentCommit: CURRENT_COMMIT, statusOutput: '?? draft.md\n' });
+    mockReadFileSync.mockReturnValue(makeRegistry({ lastCommit: '' }) as any);
+    mockReadActiveGenerationMeta.mockResolvedValue({
+      activeGeneration: null,
+      meta: null,
+      authority: 'untrusted',
+      reason: 'legacy-root-metadata-unavailable',
+    });
+    mockReadRuntimeHealth.mockResolvedValue({
+      ...makeRuntimeHealth('untrusted'),
+      dirtyWorktree: true,
+      hasRuntimeArtifacts: false,
+    });
+    vi.mocked(hasOnlyEmptyIndexScaffolding).mockResolvedValueOnce(true);
+
+    const report = await gnEnsureFresh(REPO_ID, { autoAnalyze: true, withEmbeddings: true });
+
+    expect(report.analysisSubmission.status).toBe('queued');
+    expect(mockSubmitAnalysisJob.mock.calls[0][0].args).toContain('--embeddings');
+  });
+
+  it('uses the pinned model identity for the first index', async () => {
+    setupExecFile({ currentCommit: CURRENT_COMMIT, statusOutput: '' });
+    mockReadFileSync.mockReturnValue(makeRegistry({ lastCommit: '' }) as any);
+    mockReadActiveGenerationMeta.mockResolvedValue({
+      activeGeneration: null,
+      meta: null,
+      authority: 'untrusted',
+      reason: 'index-not-created',
+    });
+    mockReadRuntimeHealth.mockResolvedValue({
+      ...makeRuntimeHealth('untrusted'),
+      hasRuntimeArtifacts: false,
+    });
+    delete process.env.ONTOINDEX_EMBEDDING_MODEL_HASH;
+    process.env.ONTOINDEX_EMBEDDING_MODEL = 'model';
+    process.env.ONTOINDEX_EMBEDDING_REVISION = 'revision';
+
+    const report = await gnEnsureFresh(REPO_ID, { autoAnalyze: true, withEmbeddings: true });
+
+    expect(report.analysisSubmission.status).toBe('queued');
+    expect(mockSubmitAnalysisJob.mock.calls[0][0].requestedCapabilities.embeddingModelHash).toBe(
+      'model@revision',
+    );
+  });
+
   it('still blocks autoAnalyze when active-generation metadata is mismatched', async () => {
     setupExecFile({ currentCommit: CURRENT_COMMIT });
     mockReadActiveGenerationMeta.mockResolvedValue({
@@ -1312,6 +1364,7 @@ describe('gnEnsureFresh', () => {
       status: 'blocked',
       reasonCode: 'WORKTREE_STATUS_UNAVAILABLE',
     });
+    expect(report.warnings).toContain('git status probe failed: status unavailable');
     expect(report.recommendations).toContain(
       'Restore the git worktree status probe before retrying autoAnalyze.',
     );

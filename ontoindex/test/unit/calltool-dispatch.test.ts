@@ -44,6 +44,9 @@ const { lbugMocks } = vi.hoisted(() => ({
     executeParameterized: vi.fn().mockResolvedValue([]),
     closeLbug: vi.fn().mockResolvedValue(undefined),
     isLbugReady: vi.fn().mockReturnValue(true),
+    withPinnedGeneration: vi.fn(async (_repo: string, _path: string, fn: () => Promise<unknown>) =>
+      fn(),
+    ),
   },
 }));
 
@@ -62,6 +65,11 @@ vi.mock('../../src/storage/repo-manager.js', () => ({
   listRegisteredRepos: vi.fn().mockResolvedValue([]),
   resolveActiveIndexGeneration: vi.fn().mockResolvedValue(null),
   readActiveGenerationMeta: vi.fn().mockResolvedValue({ meta: null, authority: 'untrusted' }),
+  isValidParserEvidence: vi.fn().mockReturnValue(false),
+  acquireIndexGenerationPin: vi.fn(async (dbPath: string) => ({
+    dbPath,
+    release: vi.fn().mockResolvedValue(undefined),
+  })),
   cleanupOldKuzuFiles: vi.fn().mockResolvedValue({ found: false, needsReindex: false }),
 }));
 
@@ -97,6 +105,8 @@ vi.mock('../../src/mcp/local/backend-overlay.js', async (importOriginal) => {
     getOverlaySnapshot: vi.fn(async () => ({
       usable: false,
       reason: 'no dirty files',
+      baseMatches: true,
+      baseProvenance: 'commit',
       dirtyPaths: new Set<string>(),
       parseErrorPaths: new Set<string>(),
       overlayPaths: new Set<string>(),
@@ -205,6 +215,8 @@ describe('request workspace gate', () => {
   const cleanSnapshot = (): OverlaySnapshot => ({
     usable: false,
     reason: 'no dirty files',
+    baseMatches: true,
+    baseProvenance: 'commit',
     dirtyPaths: new Set(),
     parseErrorPaths: new Set(),
     overlayPaths: new Set(),
@@ -478,15 +490,16 @@ describe('request workspace gate', () => {
     ['query', false],
     ['repomap', false],
   ])('prepares %s with needsRelationships=%s', async (method, needsRelationships) => {
-    (backend as any).repoToolHandlers[method as string] = async () => [];
+    (backend as any).repoToolHandlers[method as string] = async () => ({});
     await (backend as any).dispatchRepoTool(method, {});
     expect(prepareWorkspaceRead).toHaveBeenCalledWith({
       repo: expect.objectContaining({ repoPath: MOCK_REPO_ENTRY.path }),
-      needsRelationships,
+      needsRelationships: needsRelationships || method === 'query',
       beforeSnapshot: expect.any(Function),
       wantsWorkspaceGraph: needsRelationships || method === 'query' || method === 'repomap',
       deadline: expect.any(Number),
       signal: undefined,
+      ...(method === 'query' ? { requireVerifiedBase: true } : {}),
     });
   });
 

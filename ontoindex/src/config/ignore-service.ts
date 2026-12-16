@@ -2,7 +2,38 @@ import ignore, { type Ignore } from 'ignore';
 import fs from 'fs/promises';
 import { constants as fsConstants } from 'fs';
 import nodePath from 'path';
+import os from 'node:os';
 import type { Path } from 'path-scurry';
+
+/** Location of the active global registry relative to this repository. */
+export function globalRegistryScope(repoPath: string): string {
+  const globalDir = process.env.ONTOINDEX_HOME || nodePath.join(os.homedir(), '.ontoindex');
+  const relative = nodePath.relative(nodePath.resolve(repoPath), nodePath.resolve(globalDir));
+  if (
+    relative === '..' ||
+    relative.startsWith(`..${nodePath.sep}`) ||
+    nodePath.isAbsolute(relative)
+  ) {
+    return '../';
+  }
+  return relative.split(nodePath.sep).join('/') || '.';
+}
+
+function isGlobalRegistryPath(scope: string, filePath: string): boolean {
+  if (scope === '../') return false;
+  const normalized = filePath.replace(/\\/g, '/');
+  const parent = scope === '.' ? '' : `${scope}/`;
+  const candidate = process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+  const prefix = process.platform === 'win32' ? parent.toLowerCase() : parent;
+  if (!candidate.startsWith(prefix)) return false;
+  const name = candidate.slice(prefix.length);
+  return (
+    name === 'registry.json' ||
+    name === 'registry.json.lock' ||
+    name === 'registry.json.lock.reclaim' ||
+    /^registry\.json\.\d+\.\d+\.[a-z0-9]+\.tmp$/.test(name)
+  );
+}
 
 export type FileScopeReason =
   | 'included-extension'
@@ -663,6 +694,16 @@ export const explainPathScope = async (
     throw err;
   }
 
+  if (isGlobalRegistryPath(globalRegistryScope(repoPath), relativePath)) {
+    return {
+      repoPath,
+      filePath: relativePath,
+      included: false,
+      reason: 'builtin-ignore',
+      matchedPattern: 'global-ontoindex-registry',
+      source: 'builtin',
+    };
+  }
   const { ignoreRules, includedBinSourcePaths } = await loadIgnorePolicy(repoPath, options);
   const builtin = explainBuiltinPathScope(relativePath, includedBinSourcePaths.has(relativePath));
   if (builtin.ignored) {
@@ -750,6 +791,7 @@ export const createIgnoreFilter = async (
   options?: IgnoreOptions & { includeFiles?: readonly string[] },
 ) => {
   const { ignoreRules: ig, includedBinSourcePaths } = await loadIgnorePolicy(repoPath, options);
+  const registryScope = globalRegistryScope(repoPath);
   const includedBinDirectories = new Set<string>();
   for (const filePath of includedBinSourcePaths) {
     const parts = filePath.split('/');
@@ -767,6 +809,7 @@ export const createIgnoreFilter = async (
       // which is what the `ignore` package expects. No explicit normalization needed.
       const rel = p.relative();
       if (!rel) return false;
+      if (isGlobalRegistryPath(registryScope, rel)) return true;
       // Check .gitignore / .ontoindexignore patterns
       if (ig && ig.ignores(rel)) return true;
       if (includedBinDirectories.has(rel) && p.isDirectory()) return false;

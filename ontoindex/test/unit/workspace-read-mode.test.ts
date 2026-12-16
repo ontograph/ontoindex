@@ -19,6 +19,30 @@ const snapshot = (baseProvenance: OverlaySnapshot['baseProvenance']): OverlaySna
 afterEach(() => vi.unstubAllEnvs());
 
 describe('verified workspace base', () => {
+  it('uses the base only after verifying dirty contents on each request', async () => {
+    vi.stubEnv('ONTOINDEX_AUTO_WORKSPACE', '1');
+    const verify = vi.fn(async () => true);
+    const build = vi.fn(async () => {});
+    const dirty = { ...snapshot('working-tree'), dirtyPaths: new Set(['changed.ts']) };
+    const options = {
+      repo,
+      needsRelationships: true,
+      requireVerifiedBase: true,
+      dependencies: {
+        getSnapshot: async () => dirty,
+        verifyBaseMatchesWorkingTree: verify,
+        buildWorkspaceGraph: build,
+      },
+    };
+    for (let i = 0; i < 2; i++) {
+      const result = await actualRuntime.prepareWorkspaceRead(options);
+      expect(result).toMatchObject({ usable: false, baseVerified: true, baseVerifiedDirty: true });
+      expect(result.dirtyPaths.size).toBe(0);
+    }
+    expect(verify).toHaveBeenCalledTimes(2);
+    expect(build).not.toHaveBeenCalled();
+  });
+
   it.each(['working-tree', 'unknown'] as const)(
     'verifies a clean base for %s provenance',
     async (provenance) => {
@@ -42,38 +66,52 @@ describe('verified workspace base', () => {
     },
   );
 
-  it.each([false, 'throws'] as const)(
-    'refuses a base when verification returns %s',
-    async (outcome) => {
-      vi.stubEnv('ONTOINDEX_AUTO_WORKSPACE', '1');
-      const build = vi.fn();
-      const verify = vi.fn(async () => {
-        if (outcome === 'throws') throw new Error('failed');
-        return false;
-      });
-      await expect(
-        actualRuntime.prepareWorkspaceRead({
-          repo,
-          needsRelationships: true,
-          requireVerifiedBase: true,
-          dependencies: {
-            getSnapshot: async () => snapshot('unknown'),
-            verifyBaseMatchesWorkingTree: verify,
-            buildWorkspaceGraph: build,
-          },
-        }),
-      ).rejects.toMatchObject({
-        code: 'workspace_coverage_incomplete',
-        diagnostics: {
-          reason:
-            outcome === 'throws'
-              ? 'committed index verification failed'
-              : 'committed index bytes differ from the clean working tree; refresh with ontoindex analyze',
+  it.each(['throws'] as const)('refuses a base when verification returns %s', async (outcome) => {
+    vi.stubEnv('ONTOINDEX_AUTO_WORKSPACE', '1');
+    const build = vi.fn();
+    const verify = vi.fn(async () => {
+      if (outcome === 'throws') throw new Error('failed');
+      return false;
+    });
+    await expect(
+      actualRuntime.prepareWorkspaceRead({
+        repo,
+        needsRelationships: true,
+        requireVerifiedBase: true,
+        dependencies: {
+          getSnapshot: async () => snapshot('unknown'),
+          verifyBaseMatchesWorkingTree: verify,
+          buildWorkspaceGraph: build,
         },
-      });
-      expect(build).not.toHaveBeenCalled();
-    },
-  );
+      }),
+    ).rejects.toMatchObject({
+      code: 'workspace_coverage_incomplete',
+      diagnostics: {
+        reason: 'committed index verification failed',
+      },
+    });
+    expect(build).not.toHaveBeenCalled();
+  });
+
+  it('uses a matching workspace graph when the clean Git tree differs from the base', async () => {
+    vi.stubEnv('ONTOINDEX_AUTO_WORKSPACE', '1');
+    const graph = {
+      ...snapshot('working-tree'),
+      usable: true,
+      capability: 'workspace-graph' as const,
+      coverage: 'complete' as const,
+    };
+    const result = await actualRuntime.prepareWorkspaceRead({
+      repo,
+      needsRelationships: true,
+      requireVerifiedBase: true,
+      dependencies: {
+        getSnapshot: async () => graph,
+        verifyBaseMatchesWorkingTree: async () => false,
+      },
+    });
+    expect(result).toBe(graph);
+  });
 
   it('reuses a verified commit base', async () => {
     vi.stubEnv('ONTOINDEX_AUTO_WORKSPACE', '1');

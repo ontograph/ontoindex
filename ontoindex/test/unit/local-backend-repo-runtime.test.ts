@@ -12,6 +12,7 @@ import {
   resolveRepoFromHandles,
   committedGraphNotice,
   prepareWorkspaceRead,
+  verifyWorkspaceBaseManifest,
   WorkspacePreparationError,
   stopWorkspaceBuild,
   acquireWorkspaceWatch,
@@ -641,7 +642,7 @@ describe('compiled surviving-build admission', () => {
 describe('workspace read preparation', () => {
   afterEach(() => vi.unstubAllEnvs());
   let sequence = 0;
-  it('invalidates cached clean-base verification when the ignore environment changes', async () => {
+  it('rechecks legacy base contents and ignore policy on every verification', async () => {
     vi.stubEnv('ONTOINDEX_AUTO_WORKSPACE', '1');
     vi.stubEnv('ONTOINDEX_NO_GITIGNORE', '0');
     const root = await fs.mkdtemp(path.join(os.tmpdir(), 'workspace-base-policy-'));
@@ -654,29 +655,15 @@ describe('workspace read preparation', () => {
         path.join(repo.storagePath, 'meta.json'),
         JSON.stringify({ sourceManifest }),
       );
-      const snapshot = {
-        usable: false,
-        reason: null,
-        dirtyPaths: new Set<string>(),
-        tombstones: new Set<string>(),
-        currentHead: 'same-head',
-        baseProvenance: 'working-tree',
-      } as unknown as OverlaySnapshot;
-      const options = {
-        repo,
-        needsRelationships: false,
-        requireVerifiedBase: true,
-        dependencies: { getSnapshot: async () => snapshot },
-      };
-      await expect(prepareWorkspaceRead(options)).resolves.toMatchObject({ baseVerified: true });
+      await expect(verifyWorkspaceBaseManifest(repo)).resolves.toBe(true);
+      await expect(verifyWorkspaceBaseManifest(repo, 'different-generation')).resolves.toBe(false);
       await fs.writeFile(path.join(root, 'source.ts'), 'export const edited = 2;');
-      await expect(prepareWorkspaceRead(options)).resolves.toMatchObject({ baseVerified: true });
+      await expect(verifyWorkspaceBaseManifest(repo)).resolves.toBe(false);
+      await fs.writeFile(path.join(root, 'source.ts'), 'export const baseline = 1;');
       vi.stubEnv('ONTOINDEX_NO_GITIGNORE', '1');
-      await expect(prepareWorkspaceRead(options)).rejects.toMatchObject({
-        code: 'workspace_coverage_incomplete',
-      });
+      await expect(verifyWorkspaceBaseManifest(repo)).resolves.toBe(false);
       vi.stubEnv('ONTOINDEX_NO_GITIGNORE', '0');
-      await expect(prepareWorkspaceRead(options)).resolves.toMatchObject({ baseVerified: true });
+      await expect(verifyWorkspaceBaseManifest(repo)).resolves.toBe(true);
     } finally {
       await fs.rm(root, { recursive: true, force: true });
     }

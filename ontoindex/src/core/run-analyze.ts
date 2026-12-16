@@ -164,6 +164,28 @@ interface AnalyzeCallbacks {
   onLog?: (message: string) => void;
 }
 
+export type WorkspaceEmbeddings =
+  | {
+      status: 'ready';
+      count: number;
+      modelHash: string;
+      revision?: string;
+      vectorIndexDigest: string;
+      completenessVerified: true;
+      cacheHits: number;
+      generated: number;
+    }
+  | {
+      status: 'unavailable';
+      count: 0;
+      reason:
+        | 'http-provider'
+        | 'base-unavailable'
+        | 'model-mismatch'
+        | 'build-failed'
+        | 'node-limit';
+    };
+
 export interface RunFullAnalysisDependencies {
   analyzeRuntime?: AnalyzeRuntime;
   scopeRetention?: ScopeRetentionRequest;
@@ -1199,6 +1221,100 @@ async function runWorkspaceAnalysis(
       }
       ftsDurationMs = performance.now() - ftsStart;
     }
+    let workspaceEmbeddings: WorkspaceEmbeddings = {
+      status: 'unavailable',
+      count: 0,
+      reason: 'base-unavailable',
+    };
+    if (workspaceGraph) {
+      const { isHttpMode } = await import('./embeddings/http-client.js');
+      const revision = getConfiguredEmbeddingRevision();
+      const modelId = getConfiguredEmbeddingModelId();
+      const modelHash = activeBase.meta?.model_hash?.trim();
+      if (isHttpMode()) {
+        workspaceEmbeddings = { status: 'unavailable', count: 0, reason: 'http-provider' };
+      } else if (
+        activeBase.authority === 'untrusted' ||
+        (activeBase.meta?.stats?.embeddings ?? 0) <= 0 ||
+        !modelHash
+      ) {
+        workspaceEmbeddings = { status: 'unavailable', count: 0, reason: 'base-unavailable' };
+      } else if (
+        modelHash !== (revision ? `${modelId}@${revision}` : modelId) ||
+        getEmbeddingRevisionMismatch(
+          activeBase.meta?.embedding_revision,
+          revision,
+          modelHash,
+          process.env.ONTOINDEX_EMBEDDING_MODEL_HASH,
+          modelId,
+        )
+      ) {
+        workspaceEmbeddings = { status: 'unavailable', count: 0, reason: 'model-mismatch' };
+      } else {
+        const checkpointPath = path.join(generationPath, 'workspace-embedding-checkpoint.json');
+        try {
+          const embeddableCount = (await countEmbeddableGraphNodes()) ?? stats.nodes;
+          if (embeddableCount > embeddingNodeLimit()) {
+            workspaceEmbeddings = { status: 'unavailable', count: 0, reason: 'node-limit' };
+          } else {
+            const { runEmbeddingPipeline } = await import('./embeddings/embedding-pipeline.js');
+            const { readServerMapping } = await import('./embeddings/server-mapping.js');
+            const repoName = path.basename(repoPath);
+            const serverName = await readServerMapping(repoName);
+            const result = await runEmbeddingPipeline(
+              executeQuery,
+              executeWithReusedStatement,
+              () => {},
+              { modelId },
+              undefined,
+              { repoName, serverName },
+              undefined,
+              dependencies.scopeRetention?.signal,
+              undefined,
+              {
+                path: checkpointPath,
+                embeddingTextVersion: EMBEDDING_TEXT_VERSION,
+                modelHash,
+                headCommit: overlayBase.head ?? '',
+                repoPath,
+                modelId,
+                revision,
+                verifyCompleteness: true,
+              },
+            );
+            const count = await countCachedEmbeddings();
+            if (
+              !result.vectorIndexReady ||
+              !result.completenessVerified ||
+              !result.vectorIndexDigest ||
+              count <= 0
+            ) {
+              throw new Error('Workspace vector index is incomplete');
+            }
+            workspaceEmbeddings = {
+              status: 'ready',
+              count,
+              modelHash,
+              revision,
+              vectorIndexDigest: result.vectorIndexDigest,
+              completenessVerified: true,
+              cacheHits: result.cacheHits ?? 0,
+              generated: result.generated ?? 0,
+            };
+          }
+        } catch (error) {
+          if (dependencies.scopeRetention?.signal?.aborted) throw error;
+          // A failed pipeline may have written a subset of rows; publish none of them.
+          await executeQuery(`MATCH (e:${EMBEDDING_TABLE_NAME}) DELETE e`);
+          if ((await countCachedEmbeddings()) !== 0)
+            throw new Error('Could not discard incomplete workspace embeddings');
+          workspaceEmbeddings = { status: 'unavailable', count: 0, reason: 'build-failed' };
+        } finally {
+          await fs.rm(checkpointPath, { force: true });
+        }
+      }
+      Object.assign(overlayBase, { workspaceEmbeddings });
+    }
     // A swallowed native close failure must not be followed by publication of the generation.
     await closeLbugForPath(overlayDbPath, { strict: true });
     const databaseDigest = await digestDatabaseFile(overlayDbPath);
@@ -1276,9 +1392,12 @@ async function runWorkspaceAnalysis(
       stats: {
         ...stats,
         files: pipelineResult.totalFileCount,
-        embeddings: 0,
+        embeddings: workspaceEmbeddings.count,
       },
-      embeddingLifecycle: { mode: 'off', state: 'absent' },
+      embeddingLifecycle:
+        workspaceEmbeddings.status === 'ready'
+          ? { mode: 'refresh', state: 'available', completeness: 'verified' }
+          : { mode: 'off', state: 'absent' },
       pipelineResult,
     };
   } catch (err) {
