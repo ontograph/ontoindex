@@ -5,6 +5,7 @@ import { realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { readHookObservation } from './context-capture-state.mjs';
+import { profileFor } from './context-capture-profile.mjs';
 
 const script = fileURLToPath(new URL('./context-capture-hook.mjs', import.meta.url));
 const cwd = realpathSync(process.cwd());
@@ -122,6 +123,48 @@ try {
   if (groups?.length !== 1 || !Array.isArray(groups[0].hooks) || groups[0].errors?.length)
     throw new Error('Hook inventory is unavailable or ambiguous for this directory.');
   let ok = true;
+  const selected = profileFor(cwd);
+  console.log(
+    `profile: ${selected.profile}${selected.root ? ` (${selected.root})` : ' (default)'}`,
+  );
+  if (selected.error) {
+    console.log(`warning: profile configuration is invalid: ${selected.error}; using standalone`);
+    ok = false;
+  }
+  const lean = groups[0].hooks.filter((item) => {
+    const parts = commandWords(item.command);
+    let matchesBash = false;
+    try {
+      matchesBash = new RegExp(item.matcher).test('Bash');
+    } catch {
+      /* Unknown matcher. */
+    }
+    return (
+      item.eventName === 'preToolUse' &&
+      parts.length === 3 &&
+      path.basename(parts[0]) === 'lean-ctx' &&
+      parts[1] === 'hook' &&
+      parts[2] === 'codex-pretooluse' &&
+      matchesBash &&
+      item.enabled === true &&
+      item.trustStatus === 'trusted' &&
+      !item.errors?.length
+    );
+  });
+  if (selected.profile === 'lean-ctx' && lean.length === 0) {
+    console.log(
+      'warning: Lean-ctx Bash hook is not confirmed enabled and trusted; Git output will not be captured by OntoIndex.',
+    );
+    ok = false;
+  } else if (selected.profile === 'standalone' && lean.length) {
+    console.log(
+      'warning: Lean-ctx and Capture can both rewrite git log and git diff; select the lean-ctx profile for this project to avoid overlap.',
+    );
+    ok = false;
+  }
+  if (selected.profile === 'lean-ctx' && process.env.ONTOINDEX_CAPTURE_SOURCES === '1') {
+    console.log('warning: optional source capture can overlap with Lean-ctx source commands.');
+  }
   for (const [phase, eventName] of [
     ['pre', 'preToolUse'],
     ['post', 'postToolUse'],

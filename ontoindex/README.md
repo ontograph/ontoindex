@@ -73,6 +73,29 @@ claude mcp add ontoindex -- cmd /c npx -y ontoindex@latest mcp
 codex mcp add ontoindex -- npx -y ontoindex@latest mcp
 ```
 
+#### Using OntoIndex with Lean-ctx
+
+OntoIndex and [Lean-ctx](https://github.com/yvgude/lean-ctx) can work together. Use OntoIndex for task discovery, graph relationships and impact. Use Lean-ctx for targeted source reads and literal searches. Reuse the results from either tool instead of repeating the same search. If one tool cannot provide the needed evidence, use the other for that gap.
+
+In a local pilot of ten coding tasks with Codex and Terra 6.1 High, explicit role instructions reduced agent actions from 91 to 82 and uncached input tokens from 155,836 to 142,254 compared with OntoIndex alone. Both configurations passed six tasks. Each task had one run per configuration, so these results do not establish savings for every project or model. The pilot used an earlier OntoIndex build, and the complete local experiment artifacts are not included in this repository. Token counts are not subscription charges.
+
+Add project-specific guidance to `AGENTS.md` or to the shared instructions used by your agent. For example:
+
+```markdown
+## Code navigation and verification
+
+- Use the exact absolute root of the current Git worktree as the OntoIndex `repo`.
+- For an unfamiliar task, start with `gn_context` action `context` and reuse one `task_id` throughout the task. Use `scope` when the relevant directory is known.
+- Before relying on graph results, check index freshness with `manage` action `ensure_fresh` and follow any pending analysis job to completion. Use semantic results only when embeddings are available and match the configured model.
+- Read only missing methods or line ranges with Lean-ctx `ctx_read`. Use `ctx_search` for new literal patterns. Use OntoIndex for callers, dependencies and impact. If a tool fails or returns incomplete evidence, use the other tool for that gap.
+- Reuse earlier results. Repeat a lookup only when evidence is missing, a source has changed, or verification requires it.
+- After editing, run the checks appropriate to the project and report failures, warnings and skips. Use the project's review and impact rules. If there are no tests, choose another appropriate way to verify the change.
+```
+
+If Codex hooks are enabled, check their registration and trust with `/hooks`. OntoIndex Capture can compact supported checks and large source reads; Lean-ctx also offers command and read hooks. Enable only the hooks you intend to use, check their matchers and test representative commands before relying on them together. Hook behavior depends on the client and configuration. Use the installed capture doctor's diagnostics described below and keep full output available for verification.
+
+The optional `gn_context` `output` and `resume` actions can associate a client-provided Jest or Vitest report with scenarios already delivered in a task. They are supplementary evidence, not proof that all requirements or unreported scenarios passed. A scenario marked `unverified` needs separate verification. See [BEHAVIOR-CHECKS.md](BEHAVIOR-CHECKS.md).
+
 ### Ontocode (Codex fork, full support — MCP + skills)
 
 ```bash
@@ -379,6 +402,8 @@ Each explicit file must be a regular, non-symlink UTF-8 source file inside the c
 Immediately before launching a source command, capture checks the working directory, path components and file identity again and stops if they changed. This does not eliminate a concurrent path replacement after that check; use a stable, trusted checkout.
 
 From the checkout directory, run `node /absolute/path/to/ontoindex/scripts/context-capture-doctor.mjs` for a read-only diagnosis of the selected build. It asks Codex app-server for the hook registration and trust status and reports local PreToolUse/PostToolUse observation timestamps when available. Observation markers require `ONTOINDEX_CAPTURE_DIAGNOSTICS=1` in the hook environment; without it doctor cannot establish hook activity from those markers. It does not grant trust or prove that Codex accepted a rewritten command. A missing event means no observation is available; run a harmless Bash command in Codex after reviewing `/hooks`, then check again. The selected installed script and the script being diagnosed must be the same copy.
+
+Capture defaults to standalone operation. To hand `git log` and `git diff` to a trusted Lean-ctx Bash hook for one project, run `node /absolute/path/to/ontoindex/scripts/context-capture-profile.mjs set lean-ctx /absolute/project/root`. The closest configured parent applies to subdirectories, but not across a nested Git checkout. A linked Git worktree inherits its main checkout's profile unless it has an explicit profile. A top-level `shell_hook_disabled = true` in its `.lean-ctx.toml` selects standalone even when a joint profile was configured. This setting controls Capture only; confirm separately that the Lean-ctx hook respects the opt-out. Other projects retain standalone behavior. Run the same command with `standalone` to restore Capture's Git handling, and run it with `show` from a project to inspect the effective profile. Settings are stored outside the installation in `${XDG_CONFIG_HOME:-~/.config}/ontoindex/capture-profiles.json`, so replacing the package does not reset them. The doctor warns when a trusted Lean-ctx hook conflicts with the standalone profile or is absent from the joint profile. These checks cover Codex hook inventory, not other clients. Optional `ONTOINDEX_CAPTURE_SOURCES=1` may overlap with Lean-ctx source commands.
 
 Run supported checks such as `npm test`, `vitest run` or `pytest` as standalone commands. The hook skips explicit capture and recognized watch or machine-readable modes. Use `ONTOINDEX_CAPTURE=0 npm test` to opt out. Check the exit code, warnings and skips before reporting success. PostToolUse associates eligible results with the current task when the MCP response includes a session key. Without a trusted hook, use explicit capture.
 

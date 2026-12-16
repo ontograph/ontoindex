@@ -13,6 +13,7 @@ import {
   accessSync,
 } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { profileFor } from './context-capture-profile.mjs';
 import {
   recordContext,
   recordCat,
@@ -311,6 +312,7 @@ function rewrite(command, event) {
   } else if (
     !prefix.length &&
     name === 'git' &&
+    profileFor(event?.cwd).profile !== 'lean-ctx' &&
     ['log', 'diff'].includes(tokens[1]) &&
     tokens.slice(2).every((arg) => /^(?:--stat|--oneline|--no-color|--no-pager|-\d+)$/.test(arg))
   ) {
