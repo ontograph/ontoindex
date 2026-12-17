@@ -36,6 +36,7 @@ export async function openRootedFile(root: NativeRootedDirectory, relativePath: 
 }
 
 export interface OntoIndexNativeModule {
+  processPhysicalFootprint?: (pid: number) => number;
   openRootedDirectory?: (root: string) => NativeRootedDirectory;
   tryAcquireFileLock?: (lockPath: string) => NativeFileLock | null;
   createCsvRowWriter?: CsvRowWriterFactory;

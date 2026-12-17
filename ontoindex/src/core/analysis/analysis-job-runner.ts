@@ -1,12 +1,15 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
+import { totalmem } from 'node:os';
 import { analysisTimeoutMs } from './analysis-timeout.js';
 import { waitForAnalysisSlot } from './analysis-capacity.js';
+import { analysisMemoryLimit, macProcessTreeFootprint } from './analysis-memory.js';
 import { getGlobalDir } from '../../storage/repo-manager.js';
 
 import {
   claimAnalysisJobRunner,
   completeAnalysisJob,
+  resetManagedAnalyzerForRetry,
   type AnalysisJobRecord,
   type AnalysisJobRunnerOwner,
 } from './analysis-coordinator.js';
@@ -33,7 +36,7 @@ async function main(): Promise<void> {
   const expectedRunner = runnerOwner(job);
 
   // Assigned after cancellation handlers are defined so early signals remain safe.
-  // eslint-disable-next-line prefer-const
+
   let child: ReturnType<typeof spawn> | undefined;
   let terminal = false;
   let cancelling = false;
@@ -79,71 +82,155 @@ async function main(): Promise<void> {
   // Also released by the OS on abnormal exit. Keep the handle alive until
   // analyzer shutdown, including process-group cleanup after cancellation.
   process.once('exit', () => slot.release());
-  child = spawn(job.command, job.args, {
-    cwd: job.repoPath,
-    detached: process.platform !== 'win32',
-    stdio: ['ignore', 'pipe', 'pipe'],
-    env: managedAnalysisEnvironment(job),
-  });
-  if (cancelling) stopChild();
+  const memoryLimit =
+    process.platform === 'darwin'
+      ? analysisMemoryLimit(process.env.ONTOINDEX_ANALYSIS_MEMORY_MB, totalmem())
+      : undefined;
   const timeout = setTimeout(
     () => cancel(`Analysis timed out (${JOB_TIMEOUT_MS} ms limit)`),
     JOB_TIMEOUT_MS,
   );
   timeout.unref?.();
-  child.stdout?.on('data', (chunk: Buffer) => void append(chunk));
-  child.stderr?.on('data', (chunk: Buffer) => void append(chunk));
-  child.once('error', async (error) => {
-    if (terminal) return;
-    terminal = true;
-    clearTimeout(timeout);
-    await appendQueue.catch(() => {});
-    await completeAnalysisJob(
-      jobFile,
-      {
-        status: 'failed',
-        completedAt: new Date().toISOString(),
-        error: error.message,
-      },
-      expectedRunner,
-    );
-  });
-  child.once('exit', async (code, signal) => {
-    if (terminal) return;
-    terminal = true;
-    clearTimeout(timeout);
-    await appendQueue.catch(() => {});
-    if (cancelling) {
-      const analyzerGroupStopped = await waitForAnalyzerGroupExit(child.pid);
-      if (killTimer) clearTimeout(killTimer);
+  try {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      if (cancelling) break;
+      const env = managedAnalysisEnvironment(job);
+      if (memoryLimit !== undefined && !(env.NODE_OPTIONS ?? '').includes('--max-old-space-size')) {
+        const heapMb = Math.max(
+          256,
+          Math.min(1536, Math.floor((memoryLimit / (1024 * 1024)) * 0.4)),
+        );
+        env.NODE_OPTIONS = `${env.NODE_OPTIONS ?? ''} --max-old-space-size=${heapMb}`.trim();
+      }
+      if (attempt > 0) {
+        env.ONTOINDEX_EMBEDDING_DEVICE = 'cpu';
+        env.ONTOINDEX_EMBED_SUB_BATCH = '1';
+        env.ONTOINDEX_LBUG_BUFFER_MB = '512';
+      }
+      child = spawn(job.command, job.args, {
+        cwd: job.repoPath,
+        detached: process.platform !== 'win32',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env,
+      });
+      const activeChild = child;
+      child.stdout?.on('data', (chunk: Buffer) => void append(chunk));
+      child.stderr?.on('data', (chunk: Buffer) => void append(chunk));
+      let exceeded = false;
+      let attemptDone = false;
+      let monitorError: string | undefined;
+      let sampling = false;
+      const monitor =
+        memoryLimit === undefined
+          ? undefined
+          : setInterval(() => {
+              if (sampling || exceeded || cancelling) return;
+              sampling = true;
+              void macProcessTreeFootprint(process.pid)
+                .then((bytes) => {
+                  if (!attemptDone && bytes > memoryLimit && !exceeded && !cancelling) {
+                    exceeded = true;
+                    void append(
+                      Buffer.from(
+                        `Analysis memory budget exceeded: ${bytes} > ${memoryLimit} bytes.\n`,
+                      ),
+                    );
+                    stopChild();
+                  }
+                })
+                .catch((error: unknown) => {
+                  if (attemptDone) return;
+                  monitorError = error instanceof Error ? error.message : String(error);
+                  cancel(`Cannot monitor analysis memory: ${monitorError}`);
+                })
+                .finally(() => {
+                  sampling = false;
+                });
+            }, 500);
+      monitor?.unref();
+      if (cancelling) stopChild();
+      const outcome = await new Promise<{
+        code: number | null;
+        signal: NodeJS.Signals | null;
+        error?: string;
+      }>((resolve) => {
+        activeChild.once('error', (error) =>
+          resolve({ code: null, signal: null, error: error.message }),
+        );
+        activeChild.once('exit', (code, signal) => resolve({ code, signal }));
+      });
+      attemptDone = true;
+      if (monitor) clearInterval(monitor);
+      await appendQueue.catch(() => {});
+      const interrupted =
+        process.platform === 'darwin' && outcome.signal !== null && !cancelling && !exceeded;
+      if (cancelling || exceeded || interrupted) {
+        if (interrupted) stopChild();
+        const stopped = await waitForAnalyzerGroupExit(activeChild.pid);
+        if (killTimer) clearTimeout(killTimer);
+        if ((exceeded || interrupted) && !cancelling && stopped && attempt === 0) {
+          await resetManagedAnalyzerForRetry(jobFile, expectedRunner, activeChild.pid);
+          await append(
+            Buffer.from(
+              'Retrying interrupted analysis from durable cache with reduced memory settings.\n',
+            ),
+          );
+          continue;
+        }
+        terminal = true;
+        const status = cancelling && stopped && !monitorError ? 'cancelled' : 'failed';
+        await completeAnalysisJob(
+          jobFile,
+          {
+            status,
+            completedAt: new Date().toISOString(),
+            exitCode: outcome.code,
+            signal: outcome.signal,
+            error: !stopped
+              ? 'Analysis process group remained active after shutdown.'
+              : exceeded
+                ? 'Analysis exceeded its memory budget.'
+                : interrupted
+                  ? 'Analysis stopped unexpectedly after retry.'
+                  : (job.error ?? 'Analysis cancelled'),
+          },
+          expectedRunner,
+        );
+        process.exitCode = status === 'cancelled' ? 143 : 1;
+        return;
+      }
+      terminal = true;
       await completeAnalysisJob(
         jobFile,
         {
-          status: analyzerGroupStopped ? 'cancelled' : 'failed',
+          status: outcome.code === 0 ? 'complete' : 'failed',
           completedAt: new Date().toISOString(),
-          exitCode: code,
-          signal,
-          error: analyzerGroupStopped
-            ? (job.error ?? 'Analysis cancelled')
-            : `Analysis process group remained active after ${PROCESS_GROUP_EXIT_TIMEOUT_MS}ms shutdown limit.`,
+          exitCode: outcome.code,
+          signal: outcome.signal,
+          ...(outcome.code === 0
+            ? {}
+            : { error: outcome.error ?? `analyze exited with code ${outcome.code ?? 'null'}` }),
         },
         expectedRunner,
       );
-      process.exitCode = analyzerGroupStopped ? 143 : 1;
       return;
     }
-    await completeAnalysisJob(
-      jobFile,
-      {
-        status: code === 0 ? 'complete' : 'failed',
-        completedAt: new Date().toISOString(),
-        exitCode: code,
-        signal,
-        ...(code === 0 ? {} : { error: `analyze exited with code ${code ?? 'null'}` }),
-      },
-      expectedRunner,
-    );
-  });
+    if (cancelling && !terminal) {
+      terminal = true;
+      await completeAnalysisJob(
+        jobFile,
+        {
+          status: 'cancelled',
+          completedAt: new Date().toISOString(),
+          error: job.error ?? 'Analysis cancelled',
+        },
+        expectedRunner,
+      );
+      process.exitCode = 143;
+    }
+  } finally {
+    clearTimeout(timeout);
+  }
 }
 
 async function waitForAnalyzerGroupExit(pid: number | undefined): Promise<boolean> {

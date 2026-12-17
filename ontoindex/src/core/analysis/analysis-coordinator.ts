@@ -389,6 +389,49 @@ export async function claimManagedAnalysisAnalyzer(
   });
 }
 
+/** Release only the exited analyzer claim while retaining the same live runner. */
+export async function resetManagedAnalyzerForRetry(
+  jobFile: string,
+  expectedRunner: AnalysisJobRunnerOwner,
+  exitedAnalyzerPid: number | undefined,
+): Promise<void> {
+  const supplied = await readJobFile(jobFile);
+  const repoPath = path.resolve(supplied.repoPath);
+  if (path.resolve(jobFile) !== jobPath(repoPath, supplied.id))
+    throw fencedAttempt('Invalid job file.');
+  await withActiveMutationLock(repoPath, async () => {
+    const active = await readActiveSnapshotLocked(repoPath);
+    const current = active?.job;
+    if (
+      !current ||
+      active.markerId !== supplied.id ||
+      current.status !== 'running' ||
+      current.runnerPid !== expectedRunner.pid ||
+      current.runnerProcessStartIdentity !== expectedRunner.processStartIdentity ||
+      current.publicationState ||
+      (current.analyzerPid !== undefined && current.analyzerPid !== exitedAnalyzerPid)
+    ) {
+      throw fencedAttempt('Analysis retry ownership is no longer valid.');
+    }
+    if (exitedAnalyzerPid) {
+      try {
+        process.kill(exitedAnalyzerPid, 0);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ESRCH') {
+          const next = { ...current };
+          delete next.analyzerPid;
+          delete next.analyzerProcessStartIdentity;
+          await writeJob(next);
+          return;
+        }
+        throw error;
+      }
+      throw fencedAttempt('Previous analysis process is still alive.');
+    }
+    throw fencedAttempt('Analysis retry requires a recorded exited process.');
+  });
+}
+
 export async function beginManagedAnalysisPublication(
   repoPath: string,
   context: ManagedAnalysisContext,

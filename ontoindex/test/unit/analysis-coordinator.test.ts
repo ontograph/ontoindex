@@ -8,6 +8,7 @@ import {
   cancelAnalysisJob,
   completeAnalysisJob,
   getAnalysisJob,
+  resetManagedAnalyzerForRetry,
   submitAnalysisJob as submitAnalysisJobCore,
 } from '../../src/core/analysis/analysis-coordinator.js';
 import type {
@@ -43,6 +44,7 @@ const tempDirs: string[] = [];
 afterEach(async () => {
   delete process.env.ONTOINDEX_ANALYSIS_JOB_RUNNER_PATH;
   delete process.env.ONTOINDEX_TEST_INHERITED_ANALYSIS_ENV;
+  delete process.env.ONTOINDEX_ANALYSIS_MEMORY_MB;
   await Promise.all(
     tempDirs
       .splice(0)
@@ -51,6 +53,19 @@ afterEach(async () => {
 });
 
 describe('analysis coordinator', () => {
+  it('refuses retry after publication has started', async () => {
+    const repoPath = await makeRepo();
+    const job = makeJob(repoPath, {
+      runnerPid: process.pid,
+      analyzerPid: process.pid,
+      publicationState: 'publishing',
+    });
+    await writeJobFixture(job);
+    await expect(
+      resetManagedAnalyzerForRetry(jobFile(job), { pid: process.pid }, process.pid),
+    ).rejects.toThrow();
+    expect(JSON.parse(await fs.readFile(jobFile(job), 'utf8')).publicationState).toBe('publishing');
+  });
   it.each(['repository', 'id'])(
     'refuses cancellation when the persisted %s identity differs',
     async (field) => {
@@ -687,6 +702,95 @@ await fs.writeFile(process.argv[2], JSON.stringify({
       embeddingModelHash: EMBEDDING_MODEL_HASH,
     });
   });
+
+  it.skipIf(process.platform !== 'darwin')(
+    'retries an over-budget process with reduced settings',
+    async () => {
+      const repoPath = await makeRepo();
+      const analyzer = path.join(repoPath, 'memory-analyzer.mjs');
+      const marker = path.join(repoPath, 'retry.json');
+      await fs.writeFile(
+        analyzer,
+        `import fs from 'node:fs';
+if (process.env.ONTOINDEX_EMBED_SUB_BATCH === '1') {
+  fs.writeFileSync(${JSON.stringify(marker)}, JSON.stringify({ device: process.env.ONTOINDEX_EMBEDDING_DEVICE, buffer: process.env.ONTOINDEX_LBUG_BUFFER_MB }));
+} else {
+  const buffer = Buffer.alloc(560 * 1024 * 1024, 1);
+  setInterval(() => { if (!buffer[0]) process.exit(1); }, 1000);
+}`,
+      );
+      process.env.ONTOINDEX_ANALYSIS_MEMORY_MB = '512';
+      process.env.ONTOINDEX_ANALYSIS_JOB_RUNNER_PATH = path.resolve(
+        'dist/core/analysis/analysis-job-runner.js',
+      );
+      const submitted = await submitAnalysisJob({
+        repoPath,
+        targetHead: TEST_HEAD,
+        command: process.execPath,
+        args: [analyzer],
+        options: {},
+        sourceIdentity: SOURCE_IDENTITY,
+      });
+      const result = await waitFor(
+        async () => {
+          try {
+            return JSON.parse(await fs.readFile(marker, 'utf8'));
+          } catch {
+            return undefined;
+          }
+        },
+        1000,
+        20,
+      );
+      expect(result).toEqual({ device: 'cpu', buffer: '512' });
+      await waitFor(
+        async () => {
+          const job = await getAnalysisJob(repoPath, submitted.job.id);
+          return job?.status === 'failed' ? job : undefined;
+        },
+        1000,
+        20,
+      );
+    },
+    30_000,
+  );
+
+  it.skipIf(process.platform !== 'darwin')(
+    'retries an unexpectedly terminated analyzer',
+    async () => {
+      const repoPath = await makeRepo();
+      const analyzer = path.join(repoPath, 'interrupted.mjs');
+      const marker = path.join(repoPath, 'retried');
+      await fs.writeFile(
+        analyzer,
+        `import fs from 'node:fs';
+if (process.env.ONTOINDEX_EMBED_SUB_BATCH === '1') fs.writeFileSync(${JSON.stringify(marker)}, 'retried');
+else process.kill(process.pid, 'SIGKILL');`,
+      );
+      process.env.ONTOINDEX_ANALYSIS_JOB_RUNNER_PATH = path.resolve(
+        'dist/core/analysis/analysis-job-runner.js',
+      );
+      const submitted = await submitAnalysisJob({
+        repoPath,
+        targetHead: TEST_HEAD,
+        command: process.execPath,
+        args: [analyzer],
+        options: {},
+        sourceIdentity: SOURCE_IDENTITY,
+      });
+      await waitFor(async () => ((await exists(marker)) ? true : undefined), 1000, 20);
+      expect(await fs.readFile(marker, 'utf8')).toBe('retried');
+      await waitFor(
+        async () => {
+          const job = await getAnalysisJob(repoPath, submitted.job.id);
+          return job?.status === 'failed' ? job : undefined;
+        },
+        1000,
+        20,
+      );
+    },
+    30_000,
+  );
 
   it.skipIf(process.platform === 'win32')(
     'submits when a dirty status entry is a dangling symlink',

@@ -6,6 +6,7 @@ use std::io::{BufWriter, Write};
 
 mod file_lock;
 pub mod heritage;
+mod process_memory;
 mod rooted_file;
 
 fn write_line(out: &mut impl Write, line: &str) -> std::io::Result<()> {
