@@ -59,6 +59,8 @@ import { parseManagedAnalysisContextFromEnv } from '../core/analysis/analysis-pu
 import { acquireNativeFileLock } from '../native/file-lock.js';
 import { readRuntimeHealth } from '../core/runtime/runtime-health.js';
 import type { GeneratedSkillInfo } from './skill-gen.js';
+import { superviseDirectAnalysis } from '../core/analysis/analysis-direct-supervisor.js';
+import { startParentWatchdog } from '../core/parent-watchdog.js';
 
 const HEAP_MB = 8192;
 const HEAP_FLAG = `--max-old-space-size=${HEAP_MB}`;
@@ -596,6 +598,17 @@ export async function prepareWorkspaceGraphCommand(
 }
 
 export const analyzeCommand = async (inputPath?: string, options?: AnalyzeOptions) => {
+  const directParent = Number(process.env.ONTOINDEX_DIRECT_ANALYSIS_PARENT);
+  if (Number.isSafeInteger(directParent) && directParent > 1) startParentWatchdog(directParent);
+  if (
+    process.platform === 'darwin' &&
+    !directParent &&
+    !process.env.ONTOINDEX_ANALYSIS_JOB_ID &&
+    process.argv.slice(2).includes('analyze')
+  ) {
+    process.exitCode = await superviseDirectAnalysis();
+    return;
+  }
   if (options?.workspaceGraph) {
     const controller = new AbortController();
     let signalExitCode: number | undefined;
@@ -910,8 +923,7 @@ export const analyzeCommand = async (inputPath?: string, options?: AnalyzeOption
       skipAgentsMd: experimentalFileDeltaPlan?.safeToBound ? true : options?.skipAgentsMd,
       // `--skills` updates these files after the first graph. Keep the prior
       // context intact until generation, then index that final content below.
-      skipAiContext:
-        options?.skills && !managedAnalysis ? true : options?.skipAiContext,
+      skipAiContext: options?.skills && !managedAnalysis ? true : options?.skipAiContext,
       noStats: experimentalFileDeltaPlan?.safeToBound ? true : options?.noStats,
       skipNativeClose: process.env.ONTOINDEX_ANALYZE_NATIVE_CLOSE !== '1',
       registryName: options?.name,

@@ -13,6 +13,10 @@
 
 import { runFullAnalysis, type AnalyzeOptions, type AnalyzeResult } from '../core/run-analyze.js';
 import { closeLbug } from '../core/lbug/lbug-adapter.js';
+import { startParentWatchdog } from '../core/parent-watchdog.js';
+
+const resourceParent = Number(process.env.ONTOINDEX_HTTP_ANALYSIS_PARENT);
+if (Number.isSafeInteger(resourceParent) && resourceParent > 1) startParentWatchdog(resourceParent);
 
 interface StartMessage {
   type: 'start';

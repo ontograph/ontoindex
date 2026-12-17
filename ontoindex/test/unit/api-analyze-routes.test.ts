@@ -11,6 +11,15 @@ import { MAX_GIT_URL_LENGTH } from '../../src/server/git-clone.js';
 
 const forkMockState = vi.hoisted(() => ({
   fork: vi.fn(),
+  exceeded: undefined as ((used: number, limit: number) => void) | undefined,
+}));
+
+vi.mock('../../src/core/analysis/analysis-resource-monitor.js', () => ({
+  monitorAnalysisMemory: (_pid: number, exceeded: (used: number, limit: number) => void) => {
+    forkMockState.exceeded = exceeded;
+    return () => {};
+  },
+  waitForAnalysisGroupExit: async () => true,
 }));
 
 vi.mock('child_process', async (importOriginal) => {
@@ -24,6 +33,7 @@ describe('mountAnalyzeRoutes cancellation lifecycle', () => {
 
   beforeEach(() => {
     forkMockState.fork.mockReset();
+    forkMockState.exceeded = undefined;
     jobManager = new JobManager();
   });
 
@@ -51,6 +61,51 @@ describe('mountAnalyzeRoutes cancellation lifecycle', () => {
       });
       server.on('error', reject);
     });
+
+  it.skipIf(process.platform !== 'darwin')(
+    'retries HTTP analysis with smaller settings after a shared memory excess',
+    async () => {
+      const app = express();
+      app.use(express.json());
+      const makeChild = () => {
+        const child = new EventEmitter() as ChildProcess;
+        child.send = vi.fn();
+        child.kill = vi.fn(() => true);
+        return child;
+      };
+      const first = makeChild();
+      const second = makeChild();
+      forkMockState.fork.mockReturnValueOnce(first).mockReturnValueOnce(second);
+      const lock = { repoPath: path.join(os.tmpdir(), 'memory-route-test'), token: Symbol('lock') };
+      mountAnalyzeRoutes(
+        app,
+        jobManager,
+        { init: vi.fn().mockResolvedValue(true) },
+        () => lock,
+        vi.fn(),
+      );
+      const base = await listen(app);
+      await fetch(`${base}/api/analyze`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ path: lock.repoPath }),
+      });
+      await vi.waitFor(() => expect(forkMockState.fork).toHaveBeenCalledOnce());
+      forkMockState.exceeded?.(600, 512);
+      first.emit('message', {
+        type: 'error',
+        message: 'Analysis cancelled (worker received SIGTERM)',
+      });
+      first.emit('exit', 0, null);
+      await vi.waitFor(() => expect(forkMockState.fork).toHaveBeenCalledTimes(2), {
+        timeout: 5000,
+      });
+      const options = forkMockState.fork.mock.calls[1][2];
+      expect(options.env.ONTOINDEX_EMBED_SUB_BATCH).toBe('1');
+      second.emit('message', { type: 'complete', result: { repoName: 'fixture' } });
+      second.emit('exit', 0, null);
+    },
+  );
 
   it.each([MAX_GIT_URL_LENGTH + 1, 200_000])(
     'rejects a %i-character URL before creating a job',
@@ -143,6 +198,7 @@ describe('mountAnalyzeRoutes cancellation lifecycle', () => {
     expect(startResponse.status).toBe(202);
     const { jobId } = (await startResponse.json()) as { jobId: string };
     expect(acquireRepoLock).toHaveBeenCalledTimes(1);
+    await vi.waitFor(() => expect(forkMockState.fork).toHaveBeenCalledOnce());
 
     const cancelResponse = await fetch(`${baseUrl}/api/analyze/${jobId}`, { method: 'DELETE' });
     expect(cancelResponse.status).toBe(200);
@@ -185,6 +241,7 @@ describe('mountAnalyzeRoutes cancellation lifecycle', () => {
     });
     expect(response.status).toBe(202);
     await response.json();
+    await vi.waitFor(() => expect(forkMockState.fork).toHaveBeenCalledOnce());
     vi.useFakeTimers();
     try {
       const disposed = jobManager.dispose();

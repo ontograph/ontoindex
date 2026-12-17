@@ -4,7 +4,17 @@ import { fork } from 'child_process';
 import { fileURLToPath, pathToFileURL } from 'url';
 import { createRequire } from 'node:module';
 import { JobManager, AnalyzeCapacityError } from './analyze-job.js';
-import { getStoragePath } from '../storage/repo-manager.js';
+import { getGlobalDir, getStoragePath } from '../storage/repo-manager.js';
+import { waitForAnalysisSlot } from '../core/analysis/analysis-capacity.js';
+import { analysisTimeoutMs } from '../core/analysis/analysis-timeout.js';
+import { analysisMemoryLimit } from '../core/analysis/analysis-memory.js';
+import { registerAnalysisService } from '../core/analysis/analysis-services.js';
+import {
+  monitorAnalysisMemory,
+  waitForAnalysisGroupExit,
+} from '../core/analysis/analysis-resource-monitor.js';
+import { totalmem } from 'node:os';
+import type { NativeFileLock } from '../native/module.js';
 import {
   extractRepoName,
   getCloneDir,
@@ -186,6 +196,7 @@ export function mountAnalyzeRoutes(
         let targetPath = repoLocalPath;
         let analyzeLock: RepoWriteLock | null = null;
         let unregisterCancelHandler: (() => void) | null = null;
+        let resourceSlot: NativeFileLock | undefined;
         let retryTimer: ReturnType<typeof setTimeout> | null = null;
         const clearRetryTimer = () => {
           if (!retryTimer) return;
@@ -253,6 +264,29 @@ export function mountAnalyzeRoutes(
           }
           analyzeLock = lock;
 
+          if (process.platform === 'darwin') {
+            await registerAnalysisService();
+            delete process.env.ONTOINDEX_MEMORY_SERVICE_REGISTRATION_FAILED;
+            resourceSlot = await waitForAnalysisSlot(
+              getGlobalDir(),
+              analysisTimeoutMs(process.env.ONTOINDEX_ANALYSIS_TIMEOUT_MS),
+              () => {
+                const current = jobManager.getJob(job.id);
+                return (
+                  jobManager.shuttingDown ||
+                  !current ||
+                  current.status === 'failed' ||
+                  current.progress.phase === 'cancelling'
+                );
+              },
+            );
+            if (!resourceSlot) {
+              releaseRepoLock(analyzeLock);
+              analyzeLock = null;
+              return;
+            }
+          }
+
           jobManager.updateJob(job.id, { repoPath: targetPath, status: 'analyzing' });
 
           // ── Worker fork with auto-retry ──────────────────────────────
@@ -288,10 +322,15 @@ export function mountAnalyzeRoutes(
             }
           };
           let workerProcessActive = false;
+          const releaseResourceSlot = () => {
+            resourceSlot?.release();
+            resourceSlot = undefined;
+          };
           unregisterCancelHandler = jobManager.registerCancelHandler(job.id, () => {
             clearRetryTimer();
             if (!workerProcessActive) {
               releaseAnalyzeLock();
+              releaseResourceSlot();
             }
           });
 
@@ -306,15 +345,72 @@ export function mountAnalyzeRoutes(
               currentJob.progress.phase === 'cancelling'
             ) {
               releaseAnalyzeLock();
+              releaseResourceSlot();
               return;
             }
 
+            const memoryMb =
+              process.platform === 'darwin'
+                ? Math.max(
+                    256,
+                    Math.min(
+                      1536,
+                      Math.floor(
+                        (analysisMemoryLimit(process.env.ONTOINDEX_ANALYSIS_MEMORY_MB, totalmem()) /
+                          1024 /
+                          1024) *
+                          0.4,
+                      ),
+                    ),
+                  )
+                : 8192;
+            const workerEnv: NodeJS.ProcessEnv = { ...process.env };
+            if (process.platform === 'darwin')
+              workerEnv.ONTOINDEX_HTTP_ANALYSIS_PARENT = String(process.pid);
+            if (currentJob.retryCount > 0) {
+              workerEnv.ONTOINDEX_EMBEDDING_DEVICE = 'cpu';
+              workerEnv.ONTOINDEX_EMBED_SUB_BATCH = '1';
+              workerEnv.ONTOINDEX_LBUG_BUFFER_MB = '512';
+            }
             const child = fork(workerPath, [], {
               detached: process.platform !== 'win32',
-              execArgv: [...tsxHookArgs, '--max-old-space-size=8192'],
+              execArgv: [...tsxHookArgs, `--max-old-space-size=${memoryMb}`],
+              env: workerEnv,
               stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
             });
             workerProcessActive = true;
+            let memoryExceeded = false;
+            let monitorFailure: unknown;
+            let killTimer: NodeJS.Timeout | undefined;
+            const stopForMemory = () => {
+              if (!child.pid || killTimer) return;
+              try {
+                process.kill(-child.pid, 'SIGTERM');
+              } catch {}
+              const pid = child.pid;
+              killTimer = setTimeout(() => {
+                try {
+                  process.kill(-pid, 'SIGKILL');
+                } catch {}
+              }, 5000);
+              killTimer.unref();
+            };
+            const stopMonitor =
+              process.platform === 'darwin'
+                ? monitorAnalysisMemory(
+                    process.pid,
+                    (used, limit) => {
+                      if (memoryExceeded) return;
+                      memoryExceeded = true;
+                      console.error(`Analysis memory budget exceeded: ${used} > ${limit} bytes.`);
+                      stopForMemory();
+                    },
+                    (error) => {
+                      monitorFailure = error;
+                      stopForMemory();
+                    },
+                  )
+                : () => {};
 
             // Capture stderr for crash diagnostics
             let stderrChunks = '';
@@ -363,6 +459,7 @@ export function mountAnalyzeRoutes(
                   });
                 jobManager.trackWork(reloadWork);
               } else if (msg.type === 'error') {
+                if (memoryExceeded || monitorFailure) return;
                 if (jobManager.shuttingDown) return;
                 if (!workerProcessActive) {
                   releaseAnalyzeLock();
@@ -375,6 +472,17 @@ export function mountAnalyzeRoutes(
             });
 
             child.on('error', (err) => {
+              if (process.platform === 'darwin' && child.pid) {
+                stopForMemory();
+                jobManager.updateJob(job.id, {
+                  status: 'failed',
+                  error: `Worker process error: ${err.message}`,
+                });
+                return;
+              }
+              stopMonitor();
+              if (killTimer) clearTimeout(killTimer);
+              releaseResourceSlot();
               releaseAnalyzeLock();
               jobManager.updateJob(job.id, {
                 status: 'failed',
@@ -382,13 +490,47 @@ export function mountAnalyzeRoutes(
               });
             });
 
-            child.on('exit', (code) => {
+            child.on('exit', async (code) => {
+              stopMonitor();
+              if (
+                process.platform === 'darwin' &&
+                child.pid &&
+                !(await waitForAnalysisGroupExit(child.pid))
+              ) {
+                if (killTimer) clearTimeout(killTimer);
+                workerProcessActive = false;
+                releaseAnalyzeLock();
+                releaseResourceSlot();
+                jobManager.updateJob(job.id, {
+                  status: 'failed',
+                  error: 'Analysis process group remained active after shutdown.',
+                });
+                return;
+              }
+              if (killTimer) clearTimeout(killTimer);
               workerProcessActive = false;
               const j = jobManager.getJob(job.id);
-              if (workerCompleted) return;
-              if (!j || j.status === 'complete' || j.status === 'failed') return;
+              if (workerCompleted) {
+                releaseResourceSlot();
+                return;
+              }
+              if (!j || j.status === 'complete' || j.status === 'failed') {
+                releaseAnalyzeLock();
+                releaseResourceSlot();
+                return;
+              }
+              if (monitorFailure) {
+                releaseAnalyzeLock();
+                releaseResourceSlot();
+                jobManager.updateJob(job.id, {
+                  status: 'failed',
+                  error: `Cannot monitor analysis memory: ${String(monitorFailure)}`,
+                });
+                return;
+              }
               if (jobManager.shuttingDown || j.progress.phase === 'cancelling') {
                 releaseAnalyzeLock();
+                releaseResourceSlot();
                 return;
               }
 
@@ -416,9 +558,12 @@ export function mountAnalyzeRoutes(
               } else {
                 // Exhausted retries — permanent failure
                 releaseAnalyzeLock();
+                releaseResourceSlot();
                 jobManager.updateJob(job.id, {
                   status: 'failed',
-                  error: `Worker crashed ${MAX_WORKER_RETRIES + 1} times (code ${code})${stderrChunks ? ': ' + stderrChunks.trim().split('\n').pop() : ''}`,
+                  error: memoryExceeded
+                    ? 'Analysis exceeded the shared memory budget after retries.'
+                    : `Worker crashed ${MAX_WORKER_RETRIES + 1} times (code ${code})${stderrChunks ? ': ' + stderrChunks.trim().split('\n').pop() : ''}`,
                 });
               }
             });
@@ -439,6 +584,7 @@ export function mountAnalyzeRoutes(
 
           forkWorker();
         } catch (err: unknown) {
+          resourceSlot?.release();
           clearRetryTimer();
           unregisterCancelHandler?.();
           if (analyzeLock) releaseRepoLock(analyzeLock);
