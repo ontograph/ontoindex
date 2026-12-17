@@ -54,7 +54,12 @@ export async function waitForAnalysisSlot(
   await fs.mkdir(folder, { recursive: true, mode: 0o700 });
   const deadline = Date.now() + timeoutMs;
   while (!cancelled()) {
-    const slot = await tryAnalysisSlot(folder, analysisCapacity());
+    // macOS jobs share one physical-memory budget, so only one managed job
+    // may allocate against it at a time across processes using this home.
+    const slot = await tryAnalysisSlot(
+      folder,
+      process.platform === 'darwin' ? 1 : analysisCapacity(),
+    );
     if (slot) return slot;
     const remaining = deadline - Date.now();
     if (remaining <= 0) throw new Error('Timed out waiting for analysis capacity');

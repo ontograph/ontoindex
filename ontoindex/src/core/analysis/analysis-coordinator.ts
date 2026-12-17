@@ -1,15 +1,29 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { spawn } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
+import { promisify } from 'node:util';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { getStoragePaths } from '../../storage/repo-manager.js';
+import {
+  getStoragePaths,
+  loadMeta,
+  registerRepo,
+  resolveActiveIndexGeneration,
+} from '../../storage/repo-manager.js';
 import { resolveContainedMetadataPath } from '../../mcp/local/path-util.js';
 import { readAnalyzeLock } from '../runtime/runtime-health.js';
 import { acquireNativeFileLock } from '../../native/file-lock.js';
+import { loadOntoIndexNativeModule } from '../../native/module.js';
+import {
+  hasPendingAnalysis,
+  registerPendingAnalysis,
+  removePendingAnalysis,
+} from './analysis-pending.js';
+import { computeSourceManifest, sourceManifestDigest } from '../indexing/source-manifest.js';
 import {
   ANALYSIS_REQUESTED_CAPABILITIES_VERSION,
+  analysisPublicationReceiptPath,
   assertValidManagedAnalysisContext,
   isValidSourceIdentity,
   type AnalysisRequestedCapabilities,
@@ -49,6 +63,8 @@ export interface AnalysisJobRecord {
   generationId?: string;
   publicationState?: AnalysisJobPublicationState;
   error?: string;
+  cancellationRequestedAt?: string;
+  recoveryCount?: number;
 }
 
 export interface SubmitAnalysisJobInput {
@@ -235,8 +251,9 @@ export async function submitAnalysisJob(
       createdAt: new Date().toISOString(),
       launchDeadlineAt: new Date(Date.now() + RUNNER_LAUNCH_TIMEOUT_MS).toISOString(),
     };
-    await writeJob(job);
+    await registerPendingAnalysis(repoPath, id);
     try {
+      await writeJob(job);
       await fs.writeFile(activePath(repoPath), id, {
         encoding: 'utf8',
         flag: 'wx',
@@ -244,6 +261,7 @@ export async function submitAnalysisJob(
       });
     } catch (error: unknown) {
       await fs.rm(jobPath(repoPath, id), { force: true }).catch(() => {});
+      await removePendingAnalysis(id).catch(() => {});
       throw error;
     }
     return { job, reused: false };
@@ -273,6 +291,267 @@ export async function submitAnalysisJob(
   return submission;
 }
 
+/** Recover a durable managed job only after its old owners and inputs are verified. */
+export async function recoverPendingAnalysis(
+  repoPath: string,
+  id: string,
+): Promise<'started' | 'waiting' | 'finished'> {
+  const resolvedRepo = path.resolve(repoPath);
+  const snapshot = await readJobFile(jobPath(resolvedRepo, id)).catch(() => null);
+  let safelyReplayPublishing = false;
+  if (snapshot?.publicationState && snapshot.status !== 'cancelled') {
+    if (
+      snapshot.runnerPid &&
+      (await processOwnerState(snapshot.runnerPid, snapshot.runnerProcessStartIdentity)) !== 'stale'
+    )
+      return 'waiting';
+    if (
+      snapshot.analyzerPid &&
+      (await processOwnerState(snapshot.analyzerPid, snapshot.analyzerProcessStartIdentity)) !==
+        'stale'
+    ) {
+      const target = await verifiedCancellationTarget(
+        snapshot.analyzerPid,
+        snapshot.analyzerProcessStartIdentity,
+      );
+      if (target.verified) {
+        try {
+          process.kill(
+            process.platform === 'win32' ? snapshot.analyzerPid : -snapshot.analyzerPid,
+            'SIGTERM',
+          );
+        } catch {
+          /* Recheck later. */
+        }
+      }
+      return 'waiting';
+    }
+    try {
+      const { verifyPublishedJob } = await import('../../mcp/super/analyze-job.js');
+      let verified = await verifyPublishedJob(snapshot, resolvedRepo);
+      if (
+        verified.reasonCode === 'POSTCHECK_TARGET_MISMATCH' &&
+        verified.receipt &&
+        verified.postCheck?.warnings?.some((warning: string) =>
+          warning.includes('repo not in registry'),
+        )
+      ) {
+        const storage = getStoragePaths(resolvedRepo).storagePath;
+        const meta = await loadMeta(storage);
+        const { stdout } = await promisify(execFile)(
+          'git',
+          ['-C', resolvedRepo, 'rev-parse', 'HEAD'],
+          { timeout: 10000 },
+        );
+        const manifest = sourceManifestDigest(await computeSourceManifest(resolvedRepo));
+        if (
+          meta &&
+          meta.lastCommit === snapshot.targetHead &&
+          meta.generationId === verified.receipt.generationId &&
+          stdout.trim() === snapshot.targetHead &&
+          manifest === snapshot.sourceManifestDigest &&
+          (!snapshot.requestedCapabilities.embeddings ||
+            (meta.model_hash === snapshot.requestedCapabilities.embeddingModelHash &&
+              (meta.stats?.embeddings ?? 0) > 0))
+        ) {
+          await registerRepo(resolvedRepo, meta, { ifAbsent: true });
+          verified = await verifyPublishedJob(snapshot, resolvedRepo);
+        }
+      }
+      if (verified.disposition !== 'REFRESHED' || !verified.receipt) {
+        if (snapshot.publicationState !== 'publishing') return 'waiting';
+        const storage = getStoragePaths(resolvedRepo).storagePath;
+        const generation = await resolveActiveIndexGeneration(storage);
+        if (generation) {
+          const generations = await fs.realpath(path.join(storage, 'generations'));
+          if (path.dirname(generation.generationPath) !== generations) return 'waiting';
+        }
+        const candidate = generation
+          ? analysisPublicationReceiptPath(generation.generationPath, id)
+          : path.join(storage, 'current');
+        try {
+          await fs.lstat(candidate);
+          return 'waiting';
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return 'waiting';
+          safelyReplayPublishing = true;
+        }
+      } else {
+        const completed = await withActiveMutationLock(resolvedRepo, async () => {
+          const current = await readJobFile(jobPath(resolvedRepo, id));
+          const active = await readActiveSnapshotLocked(resolvedRepo);
+          if (
+            current.id !== snapshot.id ||
+            current.generationId !== snapshot.generationId ||
+            current.optionsDigest !== snapshot.optionsDigest ||
+            current.status === 'cancelled' ||
+            current.publicationState !== snapshot.publicationState ||
+            current.runnerPid !== snapshot.runnerPid ||
+            current.runnerProcessStartIdentity !== snapshot.runnerProcessStartIdentity ||
+            current.analyzerPid !== snapshot.analyzerPid ||
+            current.analyzerProcessStartIdentity !== snapshot.analyzerProcessStartIdentity ||
+            (active && active.markerId !== id)
+          )
+            return false;
+          const next = {
+            ...current,
+            status: 'complete' as const,
+            publicationState: 'published' as const,
+            generationId: verified.receipt!.generationId,
+            exitCode: 0,
+            signal: null,
+            completedAt: new Date().toISOString(),
+          };
+          delete next.error;
+          await writeJob(next);
+          if (active) await clearActiveLocked(resolvedRepo, id);
+          return true;
+        });
+        if (completed) {
+          await removePendingAnalysis(id).catch(() => {});
+          return 'finished';
+        }
+      }
+    } catch {
+      /* Publication remains unconfirmed and must not be replayed blindly. */
+    }
+    if (!safelyReplayPublishing) return 'waiting';
+  }
+  const outcome = await withActiveMutationLock(resolvedRepo, async () => {
+    const file = jobPath(resolvedRepo, id);
+    const job = await readJobFile(file).catch(() => null);
+    if (!job || job.repoPath !== resolvedRepo || job.id !== id) return 'finished' as const;
+    if (
+      job.status === 'complete' ||
+      job.status === 'cancelled' ||
+      (job.status === 'failed' && job.error !== 'Analysis runner is no longer active.')
+    )
+      return 'finished' as const;
+    if (job.publicationState && !(safelyReplayPublishing && job.publicationState === 'publishing'))
+      return 'waiting' as const;
+    const active = await readActiveSnapshotLocked(resolvedRepo);
+    if (active && active.markerId !== id) return 'waiting' as const;
+    if (job.status === 'queued' && !launchDeadlineExpired(job)) return 'waiting' as const;
+    if (
+      job.runnerPid &&
+      (await processOwnerState(job.runnerPid, job.runnerProcessStartIdentity)) !== 'stale'
+    )
+      return 'waiting' as const;
+    if (job.analyzerPid) {
+      const state = await processOwnerState(job.analyzerPid, job.analyzerProcessStartIdentity);
+      if (state !== 'stale') {
+        const target = await verifiedCancellationTarget(
+          job.analyzerPid,
+          job.analyzerProcessStartIdentity,
+        );
+        if (target.verified) {
+          try {
+            process.kill(
+              process.platform === 'win32' ? job.analyzerPid : -job.analyzerPid,
+              'SIGTERM',
+            );
+          } catch {
+            /* Recheck later. */
+          }
+        }
+        return 'waiting' as const;
+      }
+    }
+    const analyzeLock = await readAnalyzeLock(getStoragePaths(resolvedRepo).storagePath, []);
+    if (analyzeLock.state === 'active' || analyzeLock.state === 'unknown')
+      return 'waiting' as const;
+    if (job.cancellationRequestedAt) {
+      await writeJob({
+        ...job,
+        status: 'cancelled',
+        completedAt: new Date().toISOString(),
+        error: 'Analysis cancelled',
+      });
+      if (active) await clearActiveLocked(resolvedRepo, id);
+      return 'finished' as const;
+    }
+    if ((job.recoveryCount ?? 0) >= 3) {
+      await writeJob({
+        ...job,
+        status: 'failed',
+        completedAt: new Date().toISOString(),
+        error: 'Analysis recovery retry limit reached.',
+      });
+      if (active) await clearActiveLocked(resolvedRepo, id);
+      return 'finished' as const;
+    }
+    let unchanged = false;
+    try {
+      const { stdout } = await promisify(execFile)(
+        'git',
+        ['-C', resolvedRepo, 'rev-parse', 'HEAD'],
+        { timeout: 10000 },
+      );
+      const manifest = sourceManifestDigest(await computeSourceManifest(resolvedRepo));
+      unchanged = stdout.trim() === job.targetHead && manifest === job.sourceManifestDigest;
+    } catch {
+      return 'waiting' as const;
+    }
+    if (!unchanged) {
+      await writeJob({
+        ...job,
+        status: 'failed',
+        completedAt: new Date().toISOString(),
+        error: 'Source changed while analysis was interrupted.',
+      });
+      if (active) await clearActiveLocked(resolvedRepo, id);
+      return 'finished' as const;
+    }
+    if (!active) await fs.writeFile(activePath(resolvedRepo), id, { flag: 'wx', mode: 0o600 });
+    const next = {
+      ...job,
+      status: 'queued' as const,
+      recoveryCount: (job.recoveryCount ?? 0) + 1,
+      launchDeadlineAt: new Date(Date.now() + RUNNER_LAUNCH_TIMEOUT_MS).toISOString(),
+    };
+    delete next.runnerPid;
+    delete next.runnerProcessStartIdentity;
+    delete next.analyzerPid;
+    delete next.analyzerProcessStartIdentity;
+    delete next.startedAt;
+    delete next.completedAt;
+    delete next.exitCode;
+    delete next.signal;
+    delete next.error;
+    if (safelyReplayPublishing) delete next.publicationState;
+    await writeJob(next);
+    return 'launch' as const;
+  });
+  if (outcome === 'finished') {
+    await removePendingAnalysis(id).catch(() => {});
+    return 'finished';
+  }
+  if (outcome !== 'launch') return 'waiting';
+  const runnerPath =
+    process.env.ONTOINDEX_ANALYSIS_JOB_RUNNER_PATH ??
+    fileURLToPath(new URL('./analysis-job-runner.js', import.meta.url));
+  try {
+    const child = spawn(process.execPath, [runnerPath, jobPath(resolvedRepo, id)], {
+      cwd: resolvedRepo,
+      detached: true,
+      stdio: 'ignore',
+    });
+    await new Promise<void>((resolve, reject) => {
+      child.once('spawn', resolve);
+      child.once('error', reject);
+    });
+    child.unref();
+    return 'started';
+  } catch (error) {
+    await failAnalysisJobLaunch(
+      resolvedRepo,
+      id,
+      error instanceof Error ? error.message : String(error),
+    );
+    return 'finished';
+  }
+}
+
 export async function failAnalysisJobLaunch(
   repoPath: string,
   id: string,
@@ -294,6 +573,7 @@ export async function failAnalysisJobLaunch(
     };
     await writeJob(failed);
     await clearActiveLocked(resolvedRepoPath, id);
+    await removePendingAnalysis(id).catch(() => {});
     return failed;
   });
 }
@@ -308,6 +588,10 @@ export async function getAnalysisJob(
     await cleanupExpiredJobs(jobsDir(repoPath));
     const job = await readJobFile(jobPath(repoPath, id));
     if (!isTerminal(job.status) && !(await isActive(job))) {
+      if (await hasPendingAnalysis(job.id, job.repoPath)) {
+        await recoverPendingAnalysis(job.repoPath, job.id);
+        return await readJobFile(jobPath(job.repoPath, job.id));
+      }
       return completeAnalysisJob(jobPath(job.repoPath, job.id), {
         status: 'failed',
         completedAt: new Date().toISOString(),
@@ -386,6 +670,40 @@ export async function claimManagedAnalysisAnalyzer(
     };
     await writeJob(claimed);
     return claimed;
+  });
+}
+
+/** Record the child before releasing its startup barrier. */
+export async function recordManagedAnalyzerLaunch(
+  jobFile: string,
+  owner: AnalysisJobRunnerOwner,
+  pid: number,
+): Promise<void> {
+  const supplied = await readJobFile(jobFile);
+  const repoPath = path.resolve(supplied.repoPath);
+  if (path.resolve(jobFile) !== jobPath(repoPath, supplied.id))
+    throw fencedAttempt('Invalid job file.');
+  const identity = await readProcessStartIdentity(pid);
+  if (!identity) throw fencedAttempt('Cannot verify new analyzer identity.');
+  await withActiveMutationLock(repoPath, async () => {
+    const active = await readActiveSnapshotLocked(repoPath);
+    const current = active?.job;
+    if (
+      !current ||
+      active.markerId !== supplied.id ||
+      current.status !== 'running' ||
+      current.runnerPid !== owner.pid ||
+      current.runnerProcessStartIdentity !== owner.processStartIdentity ||
+      current.publicationState ||
+      current.cancellationRequestedAt
+    )
+      throw fencedAttempt('Analyzer launch ownership is no longer valid.');
+    if (
+      current.analyzerPid !== undefined &&
+      (current.analyzerPid !== pid || current.analyzerProcessStartIdentity !== identity)
+    )
+      throw fencedAttempt('Another analyzer is already claimed.');
+    await writeJob({ ...current, analyzerPid: pid, analyzerProcessStartIdentity: identity });
   });
 }
 
@@ -512,6 +830,7 @@ export async function cancelAnalysisJob(
       };
       await writeJob(cancelled);
       await clearActiveLocked(resolvedRepoPath, id);
+      await removePendingAnalysis(id).catch(() => {});
       return { job: cancelled, cancelled: true };
     }
 
@@ -520,14 +839,22 @@ export async function cancelAnalysisJob(
       job.runnerProcessStartIdentity,
     );
     if (runnerTarget.verified && job.runnerPid) {
-      return signalCancellationTarget(job, job.runnerPid, false, 'runner');
+      const requested = { ...job, cancellationRequestedAt: new Date().toISOString() };
+      await writeJob(requested);
+      const result = await signalCancellationTarget(requested, job.runnerPid, false, 'runner');
+      if (!result.cancelled) await writeJob(job);
+      return result;
     }
     const analyzerTarget = await verifiedCancellationTarget(
       job.analyzerPid,
       job.analyzerProcessStartIdentity,
     );
     if (analyzerTarget.verified && job.analyzerPid) {
-      return signalCancellationTarget(job, job.analyzerPid, true, 'analyzer');
+      const requested = { ...job, cancellationRequestedAt: new Date().toISOString() };
+      await writeJob(requested);
+      const result = await signalCancellationTarget(requested, job.analyzerPid, true, 'analyzer');
+      if (!result.cancelled) await writeJob(job);
+      return result;
     }
     const refusal = runnerTarget.reason ?? analyzerTarget.reason ?? 'PROCESS_IDENTITY_UNAVAILABLE';
     return cancellationRefusal(
@@ -587,6 +914,8 @@ export async function completeAnalysisJob(
     await writeJob(next);
     if (isTerminal(next.status) || !(await isActive(next))) {
       await clearActiveLocked(repoPath, next.id);
+      if (isTerminal(next.status) && next.error !== 'Analysis runner is no longer active.')
+        await removePendingAnalysis(next.id).catch(() => {});
     }
     return next;
   });
@@ -1019,6 +1348,14 @@ async function isActiveMutationLockOwnerActive(
 }
 
 async function readProcessStartIdentity(pid: number): Promise<string | null> {
+  if (process.platform === 'darwin') {
+    try {
+      const native = await loadOntoIndexNativeModule();
+      return native.processStartIdentity?.(pid) ?? null;
+    } catch {
+      return null;
+    }
+  }
   if (process.platform !== 'linux') return null;
   try {
     const stat = await fs.readFile(`/proc/${pid}/stat`, 'utf8');
@@ -1059,12 +1396,27 @@ async function writeJob(job: AnalysisJobRecord): Promise<void> {
   await fs.mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
   const temp = `${file}.${process.pid}.${randomUUID()}.tmp`;
   await resolveContainedMetadataPath(job.repoPath, temp);
-  await fs.writeFile(temp, JSON.stringify(job, null, 2), {
-    encoding: 'utf8',
-    mode: 0o600,
-    flag: 'wx',
-  });
-  await fs.rename(temp, file);
+  const handle = await fs.open(temp, 'wx', 0o600);
+  try {
+    await handle.writeFile(JSON.stringify(job, null, 2), 'utf8');
+    if (process.platform === 'darwin') await handle.sync();
+  } finally {
+    await handle.close();
+  }
+  try {
+    await fs.rename(temp, file);
+    if (process.platform === 'darwin') {
+      const directory = await fs.open(path.dirname(file), 'r');
+      try {
+        await directory.sync();
+      } finally {
+        await directory.close();
+      }
+    }
+  } catch (error) {
+    await fs.rm(temp, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 async function cleanupExpiredJobs(dir: string): Promise<void> {
@@ -1077,6 +1429,7 @@ async function cleanupExpiredJobs(dir: string): Promise<void> {
         const file = path.join(dir, entry.name);
         const job = await readJobFile(file).catch(() => null);
         if (!job || !isTerminal(job.status) || !job.completedAt) return;
+        if (await hasPendingAnalysis(job.id, job.repoPath)) return;
         if (now - Date.parse(job.completedAt) <= JOB_TTL_MS) return;
         const log = path.join(dir, `${path.basename(entry.name, '.json')}.log`);
         await resolveContainedMetadataPath(job.repoPath, log);

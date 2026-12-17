@@ -1,4 +1,5 @@
 import { createServer } from '../server/api.js';
+import { startAnalysisRecovery } from '../core/analysis/analysis-recovery-service.js';
 
 function getThrownField(value: unknown, field: 'code' | 'message' | 'stack'): unknown {
   if (value && (typeof value === 'object' || typeof value === 'function') && field in value) {
@@ -31,6 +32,7 @@ export const serveCommand = async (options?: { port?: string; host?: string }) =
 
   try {
     await createServer(port, host);
+    await startAnalysisRecovery();
   } catch (err: unknown) {
     console.error(`\nFailed to start OntoIndex server:\n`);
     console.error(`  ${getThrownField(err, 'message') || err}\n`);

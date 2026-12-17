@@ -8,6 +8,7 @@
 
 import { startMCPServer, withShutdownGrace } from '../mcp/server.js';
 import { LocalBackend } from '../mcp/local/local-backend.js';
+import { startAnalysisRecovery } from '../core/analysis/analysis-recovery-service.js';
 import {
   formatMcpStartupMismatchError,
   formatRepoResolutionError,
@@ -96,6 +97,7 @@ function selectProjectCandidate<T extends { path: string }>(
 export const mcpCommand = async (
   options: { full?: boolean; repo?: string; project?: string; confirmWrites?: boolean } = {},
 ) => {
+  await startAnalysisRecovery();
   const cwd = path.resolve(process.cwd());
   const inferredProjectPath = getProjectPathFromCwd();
   const explicitProjectPath = options.project?.trim() ? path.resolve(options.project.trim()) : null;

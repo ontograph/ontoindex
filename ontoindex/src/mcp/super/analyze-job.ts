@@ -124,7 +124,7 @@ async function observeRecovery(
   return verifyPublishedJob(job, resolvedRepoPath);
 }
 
-async function verifyPublishedJob(
+export async function verifyPublishedJob(
   job: AnalysisJobRecord,
   resolvedRepoPath: string,
 ): Promise<AnalysisRecovery> {
@@ -424,7 +424,7 @@ function validatePostCheck(
       dirtyCount! < 0 ||
       !Number.isSafeInteger(targetContext.dirtyFileCount) ||
       targetContext.dirtyFileCount !== dirtyCount ||
-      targetContext.dirtyWorktree !== (dirtyCount! > 0)
+      targetContext.dirtyWorktree !== dirtyCount! > 0
     ) {
       return mismatch(
         'POSTCHECK_WORKTREE_STATE_MISMATCH',

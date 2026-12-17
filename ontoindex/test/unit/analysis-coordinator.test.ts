@@ -8,9 +8,14 @@ import {
   cancelAnalysisJob,
   completeAnalysisJob,
   getAnalysisJob,
+  recoverPendingAnalysis,
   resetManagedAnalyzerForRetry,
   submitAnalysisJob as submitAnalysisJobCore,
 } from '../../src/core/analysis/analysis-coordinator.js';
+import {
+  registerPendingAnalysis,
+  removePendingAnalysis,
+} from '../../src/core/analysis/analysis-pending.js';
 import type {
   AnalysisJobLifecycleUpdate,
   AnalysisJobRecord,
@@ -53,6 +58,55 @@ afterEach(async () => {
 });
 
 describe('analysis coordinator', () => {
+  it('does not restart an explicitly cancelled job after its owner exits', async () => {
+    const repoPath = await makeRepo();
+    const job = makeJob(repoPath, {
+      runnerPid: 2147483647,
+      runnerProcessStartIdentity: 'old',
+      cancellationRequestedAt: new Date().toISOString(),
+    });
+    await writeJobFixture(job);
+    await registerPendingAnalysis(repoPath, job.id);
+    expect(await recoverPendingAnalysis(repoPath, job.id)).toBe('finished');
+    expect(JSON.parse(await fs.readFile(jobFile(job), 'utf8')).status).toBe('cancelled');
+  });
+
+  it('does not replay a job when its source changed while stopped', async () => {
+    const repoPath = await makeRepo();
+    await runGit(repoPath, ['init', '-q']);
+    await fs.writeFile(path.join(repoPath, 'sample.js'), 'export const x = 1;\n');
+    await runGit(repoPath, ['add', 'sample.js']);
+    await runGit(repoPath, [
+      '-c',
+      'user.name=Test',
+      '-c',
+      'user.email=test@example.invalid',
+      'commit',
+      '-qm',
+      'fixture',
+    ]);
+    const job = makeJob(repoPath, { runnerPid: 2147483647, runnerProcessStartIdentity: 'old' });
+    await writeJobFixture(job);
+    await registerPendingAnalysis(repoPath, job.id);
+    expect(await recoverPendingAnalysis(repoPath, job.id)).toBe('finished');
+    expect(JSON.parse(await fs.readFile(jobFile(job), 'utf8')).error).toBe(
+      'Source changed while analysis was interrupted.',
+    );
+  });
+
+  it('does not replay an unconfirmed publication', async () => {
+    const repoPath = await makeRepo();
+    const job = makeJob(repoPath, {
+      runnerPid: 2147483647,
+      runnerProcessStartIdentity: 'old',
+      publicationState: 'publishing',
+    });
+    await writeJobFixture(job);
+    await registerPendingAnalysis(repoPath, job.id);
+    expect(await recoverPendingAnalysis(repoPath, job.id)).toBe('waiting');
+    expect(JSON.parse(await fs.readFile(jobFile(job), 'utf8')).publicationState).toBe('publishing');
+    await removePendingAnalysis(job.id);
+  });
   it('refuses retry after publication has started', async () => {
     const repoPath = await makeRepo();
     const job = makeJob(repoPath, {
@@ -524,7 +578,7 @@ setTimeout(() => {}, 30000);
     await expect(fs.access(repoPath)).rejects.toThrow();
   });
 
-  it.skipIf(process.platform !== 'linux')(
+  it.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')(
     'rejects a reused pid when the process start identity differs',
     async () => {
       const repoPath = await makeRepo();
@@ -813,7 +867,7 @@ else process.kill(process.pid, 'SIGKILL');`,
     },
   );
 
-  it.skipIf(process.platform !== 'linux')(
+  it.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')(
     'does not report cancellation until the analyzer process group exits',
     async () => {
       const repoPath = await makeRepo();

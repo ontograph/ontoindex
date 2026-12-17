@@ -16,7 +16,7 @@ export function analysisMemoryLimit(raw: string | undefined, total: number): num
   return Math.max(1024 * MIB, Math.min(4096 * MIB, Math.floor(total / 4)));
 }
 
-export function descendantPids(table: string, root: number): number[] {
+export function descendantPids(table: string, root: number | readonly number[]): number[] {
   const children = new Map<number, number[]>();
   for (const line of table.split('\n')) {
     const match = /^\s*(\d+)\s+(\d+)\s*$/.exec(line);
@@ -27,8 +27,9 @@ export function descendantPids(table: string, root: number): number[] {
     existing.push(pid);
     children.set(parent, existing);
   }
-  const seen = new Set([root]);
-  const queue = [root];
+  const roots = typeof root === 'number' ? [root] : root;
+  const seen = new Set(roots);
+  const queue = [...seen];
   for (let i = 0; i < queue.length; i++) {
     for (const pid of children.get(queue[i]) ?? []) {
       if (!seen.has(pid)) {
@@ -40,7 +41,7 @@ export function descendantPids(table: string, root: number): number[] {
   return queue;
 }
 
-export async function macProcessTreeFootprint(root: number): Promise<number> {
+export async function macProcessTreeFootprint(root: number | readonly number[]): Promise<number> {
   const native = await loadOntoIndexNativeModule();
   if (!native.processPhysicalFootprint) throw new Error('Native process footprint is unavailable');
   const { stdout } = await run('/bin/ps', ['-axo', 'pid=,ppid='], {

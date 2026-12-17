@@ -97,6 +97,7 @@ module.exports = {
   NativeFileLock: native.NativeFileLock,
   tryAcquireFileLock: native.tryAcquireFileLock,
   processPhysicalFootprint: native.processPhysicalFootprint,
+  processStartIdentity: native.processStartIdentity,
   createCsvRowWriter,
   createNativeCsvRowWriter: createCsvRowWriter,
   NativeHeritageMap: native.NativeHeritageMap,

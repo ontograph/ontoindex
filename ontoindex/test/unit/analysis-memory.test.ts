@@ -4,6 +4,7 @@ import {
   descendantPids,
   macProcessTreeFootprint,
 } from '../../src/core/analysis/analysis-memory.js';
+import { loadOntoIndexNativeModule } from '../../src/native/module.js';
 
 describe('analysis memory budget', () => {
   it('uses a bounded default and validates an explicit limit', () => {
@@ -13,11 +14,14 @@ describe('analysis memory budget', () => {
   });
   it('includes children and grandchildren but excludes unrelated processes', () => {
     expect(descendantPids(' 12 1\n 13 12\n 14 13\n 15 1\n', 12)).toEqual([12, 13, 14]);
+    expect(descendantPids(' 12 1\n 13 12\n 14 13\n 15 1\n', [12, 13])).toEqual([12, 13, 14]);
   });
   it.skipIf(process.platform !== 'darwin')(
     'reads the real process tree footprint on macOS',
     async () => {
       expect(await macProcessTreeFootprint(process.pid)).toBeGreaterThan(0);
+      const native = await loadOntoIndexNativeModule();
+      expect(native.processStartIdentity?.(process.pid)).toMatch(/^macos:\d+:\d+$/);
     },
   );
 });

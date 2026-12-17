@@ -1,5 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
-import { analysisCapacity, tryAnalysisSlot } from '../../src/core/analysis/analysis-capacity.js';
+import {
+  analysisCapacity,
+  tryAnalysisSlot,
+  waitForAnalysisSlot,
+} from '../../src/core/analysis/analysis-capacity.js';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
 
 describe('analysis resource admission', () => {
   it('combines the configured ceiling with memory and allows one job under pressure', () => {
@@ -38,4 +45,27 @@ describe('analysis resource admission', () => {
     await expect(tryAnalysisSlot('home', 2, acquire)).rejects.toThrow('I/O');
     expect(release).toHaveBeenCalledOnce();
   });
+  it.skipIf(process.platform !== 'darwin')(
+    'serializes managed jobs sharing the same memory budget',
+    async () => {
+      const home = await fs.mkdtemp(path.join(os.tmpdir(), 'ontoindex-shared-slot-'));
+      const first = await waitForAnalysisSlot(home, 5000, () => false);
+      let granted = false;
+      const pending = waitForAnalysisSlot(home, 5000, () => false).then((slot) => {
+        granted = true;
+        return slot;
+      });
+      try {
+        await new Promise((resolve) => setTimeout(resolve, 150));
+        expect(granted).toBe(false);
+        first!.release();
+        const second = await pending;
+        expect(second).toBeDefined();
+        second!.release();
+      } finally {
+        first?.release();
+        await fs.rm(home, { recursive: true, force: true });
+      }
+    },
+  );
 });

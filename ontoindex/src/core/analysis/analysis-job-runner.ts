@@ -1,15 +1,20 @@
 import { spawn } from 'node:child_process';
 import fs from 'node:fs/promises';
-import { totalmem } from 'node:os';
+import { totalmem, tmpdir } from 'node:os';
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { analysisTimeoutMs } from './analysis-timeout.js';
 import { waitForAnalysisSlot } from './analysis-capacity.js';
 import { analysisMemoryLimit, macProcessTreeFootprint } from './analysis-memory.js';
+import { analysisServiceBudgets } from './analysis-services.js';
 import { getGlobalDir } from '../../storage/repo-manager.js';
 
 import {
   claimAnalysisJobRunner,
   completeAnalysisJob,
   resetManagedAnalyzerForRetry,
+  recordManagedAnalyzerLaunch,
   type AnalysisJobRecord,
   type AnalysisJobRunnerOwner,
 } from './analysis-coordinator.js';
@@ -82,6 +87,12 @@ async function main(): Promise<void> {
   // Also released by the OS on abnormal exit. Keep the handle alive until
   // analyzer shutdown, including process-group cleanup after cancellation.
   process.once('exit', () => slot.release());
+  if (
+    process.platform === 'darwin' &&
+    process.env.ONTOINDEX_MEMORY_SERVICE_REGISTRATION_FAILED === '1'
+  ) {
+    throw new Error('Cannot start analysis without shared memory service registration.');
+  }
   const memoryLimit =
     process.platform === 'darwin'
       ? analysisMemoryLimit(process.env.ONTOINDEX_ANALYSIS_MEMORY_MB, totalmem())
@@ -107,13 +118,41 @@ async function main(): Promise<void> {
         env.ONTOINDEX_EMBED_SUB_BATCH = '1';
         env.ONTOINDEX_LBUG_BUFFER_MB = '512';
       }
-      child = spawn(job.command, job.args, {
+      const needsBarrier = process.platform === 'darwin' && job.command === process.execPath;
+      const barrierDirectory = needsBarrier
+        ? await fs.mkdtemp(path.join(tmpdir(), 'ontoindex-launch-'))
+        : undefined;
+      const barrierToken = barrierDirectory ? randomUUID() : undefined;
+      if (barrierDirectory && barrierToken) {
+        env.ONTOINDEX_ANALYSIS_BARRIER_DIR = barrierDirectory;
+        env.ONTOINDEX_ANALYSIS_BARRIER_TOKEN = barrierToken;
+        env.ONTOINDEX_ANALYSIS_BARRIER_PARENT = String(process.pid);
+      }
+      const args = barrierDirectory
+        ? [
+            '--import',
+            pathToFileURL(fileURLToPath(new URL('./analysis-launch-barrier.js', import.meta.url)))
+              .href,
+            ...job.args,
+          ]
+        : job.args;
+      child = spawn(job.command, args, {
         cwd: job.repoPath,
         detached: process.platform !== 'win32',
         stdio: ['ignore', 'pipe', 'pipe'],
         env,
       });
       const activeChild = child;
+      const outcomePromise = new Promise<{
+        code: number | null;
+        signal: NodeJS.Signals | null;
+        error?: string;
+      }>((resolve) => {
+        activeChild.once('error', (error) =>
+          resolve({ code: null, signal: null, error: error.message }),
+        );
+        activeChild.once('exit', (code, signal) => resolve({ code, signal }));
+      });
       child.stdout?.on('data', (chunk: Buffer) => void append(chunk));
       child.stderr?.on('data', (chunk: Buffer) => void append(chunk));
       let exceeded = false;
@@ -126,14 +165,16 @@ async function main(): Promise<void> {
           : setInterval(() => {
               if (sampling || exceeded || cancelling) return;
               sampling = true;
-              void macProcessTreeFootprint(process.pid)
-                .then((bytes) => {
-                  if (!attemptDone && bytes > memoryLimit && !exceeded && !cancelling) {
+              void analysisServiceBudgets()
+                .then(async (services) => ({
+                  bytes: await macProcessTreeFootprint([process.pid, ...services.pids]),
+                  limit: Math.min(memoryLimit, services.budget),
+                }))
+                .then(({ bytes, limit }) => {
+                  if (!attemptDone && bytes > limit && !exceeded && !cancelling) {
                     exceeded = true;
                     void append(
-                      Buffer.from(
-                        `Analysis memory budget exceeded: ${bytes} > ${memoryLimit} bytes.\n`,
-                      ),
+                      Buffer.from(`Analysis memory budget exceeded: ${bytes} > ${limit} bytes.\n`),
                     );
                     stopChild();
                   }
@@ -148,19 +189,27 @@ async function main(): Promise<void> {
                 });
             }, 500);
       monitor?.unref();
+      if (barrierDirectory && barrierToken) {
+        try {
+          if (!activeChild.pid) throw new Error('Analysis child did not start');
+          await recordManagedAnalyzerLaunch(jobFile, expectedRunner, activeChild.pid);
+          await fs.writeFile(path.join(barrierDirectory, 'release'), barrierToken, {
+            flag: 'wx',
+            mode: 0o600,
+          });
+        } catch (error) {
+          stopChild();
+          await outcomePromise;
+          await fs.rm(barrierDirectory, { recursive: true, force: true }).catch(() => {});
+          if (!exceeded && !cancelling) throw error;
+        }
+      }
       if (cancelling) stopChild();
-      const outcome = await new Promise<{
-        code: number | null;
-        signal: NodeJS.Signals | null;
-        error?: string;
-      }>((resolve) => {
-        activeChild.once('error', (error) =>
-          resolve({ code: null, signal: null, error: error.message }),
-        );
-        activeChild.once('exit', (code, signal) => resolve({ code, signal }));
-      });
+      const outcome = await outcomePromise;
       attemptDone = true;
       if (monitor) clearInterval(monitor);
+      if (barrierDirectory)
+        await fs.rm(barrierDirectory, { recursive: true, force: true }).catch(() => {});
       await appendQueue.catch(() => {});
       const interrupted =
         process.platform === 'darwin' && outcome.signal !== null && !cancelling && !exceeded;
@@ -301,6 +350,11 @@ function managedAnalysisEnvironment(job: AnalysisJobRecord): NodeJS.ProcessEnv {
     [MANAGED_ANALYSIS_ENV.sourceManifestDigest]: context.sourceManifestDigest,
     [MANAGED_ANALYSIS_ENV.requestedCapabilities]: JSON.stringify(context.requestedCapabilities),
   };
+  if ((job.recoveryCount ?? 0) > 0) {
+    env.ONTOINDEX_EMBEDDING_DEVICE = 'cpu';
+    env.ONTOINDEX_EMBED_SUB_BATCH = '1';
+    env.ONTOINDEX_LBUG_BUFFER_MB = '512';
+  }
   if (context.requestedCapabilities.embeddings) {
     env.ONTOINDEX_EMBEDDING_MODEL_HASH = context.requestedCapabilities.embeddingModelHash as string;
   } else {
