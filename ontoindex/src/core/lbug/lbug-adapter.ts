@@ -805,10 +805,26 @@ const doInitLbug = async (
   const parentDir = path.dirname(dbPath);
   await fs.mkdir(parentDir, { recursive: true });
 
-  db =
-    opts?.maxDBSize === undefined
-      ? new lbug.Database(dbPath)
-      : new lbug.Database(dbPath, undefined, undefined, undefined, opts.maxDBSize);
+  // The writer must not use LadybugDB's automatic memory budget: it shares
+  // this process with the source graph and the embedding model. Respect the
+  // same explicit override used by the read pool.
+  const rawBufferMb = process.env.ONTOINDEX_LBUG_BUFFER_MB;
+  const requestedBufferMb = Number(rawBufferMb);
+  const writerBufferMb =
+    rawBufferMb &&
+    /^\d+$/.test(rawBufferMb) &&
+    Number.isSafeInteger(requestedBufferMb) &&
+    requestedBufferMb >= 1 &&
+    requestedBufferMb <= 16384
+      ? requestedBufferMb
+      : 1024;
+  db = new lbug.Database(
+    dbPath,
+    writerBufferMb * 1024 * 1024,
+    undefined,
+    undefined,
+    opts?.maxDBSize,
+  );
   currentDbPath = dbPath;
   onDatabaseOpened?.();
   conn = new lbug.Connection(db);
