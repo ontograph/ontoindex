@@ -8,7 +8,24 @@ import { disposeEmbedder, embedBatch, initEmbedder } from '../../src/core/embedd
 describe('embedding provider fallback', () => {
   afterEach(async () => {
     await disposeEmbedder();
+    delete process.env.ONTOINDEX_EMBEDDING_DEVICE;
     mocks.pipeline.mockReset();
+  });
+
+  it('uses the configured device and allows an explicit device to take precedence', async () => {
+    process.env.ONTOINDEX_EMBEDDING_DEVICE = 'cpu';
+    mocks.pipeline.mockResolvedValue(vi.fn().mockResolvedValue({ data: [1, 0, 0] }));
+    await initEmbedder(undefined, { modelId: 'test-model', dimensions: 3 }, 'coreml');
+    expect(mocks.pipeline.mock.calls[0][2].device).toBe('coreml');
+    await disposeEmbedder();
+    await initEmbedder(undefined, { modelId: 'test-model', dimensions: 3 });
+    expect(mocks.pipeline.mock.calls[1][2].device).toBe('cpu');
+  });
+
+  it('rejects invalid configured devices before initialization', async () => {
+    process.env.ONTOINDEX_EMBEDDING_DEVICE = 'invalid';
+    await expect(initEmbedder()).rejects.toThrow('Invalid ONTOINDEX_EMBEDDING_DEVICE');
+    expect(mocks.pipeline).not.toHaveBeenCalled();
   });
 
   it('retries on CPU when GPU inference fails after a successful probe', async () => {

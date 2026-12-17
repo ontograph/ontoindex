@@ -143,6 +143,13 @@ export const initEmbedder = async (
   }
 
   const finalConfig = { ...DEFAULT_EMBEDDING_CONFIG, ...config };
+  const configuredDevice = process.env.ONTOINDEX_EMBEDDING_DEVICE;
+  if (
+    configuredDevice &&
+    !['auto', 'cpu', 'wasm', 'dml', 'cuda', 'coreml'].includes(configuredDevice)
+  ) {
+    throw new Error(`Invalid ONTOINDEX_EMBEDDING_DEVICE: ${configuredDevice}`);
+  }
   const identity = JSON.stringify([
     finalConfig.modelId,
     process.env.ONTOINDEX_EMBEDDING_REVISION ?? '',
@@ -180,7 +187,12 @@ export const initEmbedder = async (
         ? 'cuda'
         : 'cpu';
   const requestedDevice =
-    forceDevice || (finalConfig.device === 'auto' ? gpuDevice : finalConfig.device);
+    forceDevice ||
+    (finalConfig.device === 'auto'
+      ? configuredDevice && configuredDevice !== 'auto'
+        ? (configuredDevice as Device)
+        : gpuDevice
+      : finalConfig.device);
 
   initPromise = (async () => {
     try {

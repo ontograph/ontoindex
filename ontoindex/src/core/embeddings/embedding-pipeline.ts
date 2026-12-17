@@ -12,6 +12,7 @@
 import { createHash } from 'crypto';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { freemem } from 'node:os';
 import {
   initEmbedder,
   embedBatch,
@@ -118,6 +119,24 @@ const resolveEmbedSubBatch = (): number => {
   }
 
   return parsed;
+};
+
+/** Limit padded input size as well as batch count. Explicit batch settings remain authoritative. */
+export const adaptiveEmbeddingBatchSize = (
+  texts: readonly string[],
+  maxBatch: number,
+  availableBytes: number,
+): number => {
+  if (texts.length === 0) return 0;
+  const maxPaddedCharacters = availableBytes < 2 * 1024 ** 3 ? 2400 : 9600;
+  let longest = 0;
+  let count = 0;
+  for (const text of texts.slice(0, maxBatch)) {
+    longest = Math.max(longest, text.length);
+    if (count > 0 && longest * (count + 1) > maxPaddedCharacters) break;
+    count++;
+  }
+  return Math.max(1, count);
 };
 
 /**
@@ -931,10 +950,19 @@ export const runEmbeddingPipeline = async (
 
         // Embed in sub-batches
         const embedSubBatch = resolveEmbedSubBatch();
-        for (let si = 0; si < allTexts.length; si += embedSubBatch) {
+        for (let si = 0; si < allTexts.length; ) {
           throwIfAborted();
-          const subTexts = allTexts.slice(si, si + embedSubBatch);
-          const subUpdates = allUpdates.slice(si, si + embedSubBatch);
+          const batchSize =
+            process.env.ONTOINDEX_EMBED_SUB_BATCH === undefined && !isHttpMode()
+              ? adaptiveEmbeddingBatchSize(
+                  allTexts.slice(si, si + embedSubBatch),
+                  embedSubBatch,
+                  freemem(),
+                )
+              : embedSubBatch;
+          const subTexts = allTexts.slice(si, si + batchSize);
+          const subUpdates = allUpdates.slice(si, si + batchSize);
+          si += batchSize;
 
           let embeddings: Float32Array[];
           try {
