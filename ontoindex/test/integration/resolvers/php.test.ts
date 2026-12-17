@@ -327,6 +327,17 @@ describe('PHP receiver-constrained resolution', () => {
     expect(userSave!.source).toBe('processEntities');
     expect(repoSave!.source).toBe('processEntities');
   });
+
+  it('exposes the typed caller on each distinct save target for upstream impact', () => {
+    const calls = getRelationships(result, 'CALLS');
+    for (const target of ['app/Models/User.php', 'app/Models/Repo.php']) {
+      expect(
+        calls
+          .filter((edge) => edge.target === 'save' && edge.targetFilePath === target)
+          .map((edge) => edge.source),
+      ).toEqual(['processEntities']);
+    }
+  });
 });
 
 // ---------------------------------------------------------------------------

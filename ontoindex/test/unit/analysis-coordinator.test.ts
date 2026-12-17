@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -13,6 +14,7 @@ import {
   submitAnalysisJob as submitAnalysisJobCore,
 } from '../../src/core/analysis/analysis-coordinator.js';
 import {
+  hasPendingAnalysis,
   registerPendingAnalysis,
   removePendingAnalysis,
 } from '../../src/core/analysis/analysis-pending.js';
@@ -21,7 +23,16 @@ import type {
   AnalysisJobRecord,
   SubmitAnalysisJobInput,
 } from '../../src/core/analysis/analysis-coordinator.js';
-import type { AnalysisRequestedCapabilities } from '../../src/core/analysis/analysis-publication-receipt.js';
+import type {
+  AnalysisPublicationReceipt,
+  AnalysisRequestedCapabilities,
+} from '../../src/core/analysis/analysis-publication-receipt.js';
+import { writeAnalysisPublicationReceipt } from '../../src/core/analysis/analysis-publication-receipt.js';
+import {
+  computeSourceManifest,
+  sourceManifestDigest,
+  SOURCE_MANIFEST_CONTRACT,
+} from '../../src/core/indexing/source-manifest.js';
 
 const TEST_HEAD = 'a'.repeat(40);
 const TEST_HEAD_B = 'b'.repeat(40);
@@ -47,6 +58,7 @@ const GRAPH_AND_EMBEDDINGS: AnalysisRequestedCapabilities = {
 const tempDirs: string[] = [];
 
 afterEach(async () => {
+  await removePendingAnalysis('00000000-0000-4000-8000-000000000002');
   delete process.env.ONTOINDEX_ANALYSIS_JOB_RUNNER_PATH;
   delete process.env.ONTOINDEX_TEST_INHERITED_ANALYSIS_ENV;
   delete process.env.ONTOINDEX_ANALYSIS_MEMORY_MB;
@@ -58,6 +70,155 @@ afterEach(async () => {
 });
 
 describe('analysis coordinator', () => {
+  it('does not recover a publication record whose stored identity differs', async () => {
+    const repoPath = await makeRepo();
+    const job = makeJob(repoPath, { publicationState: 'published' });
+    await writeJobFixture(job);
+    const poisoned = { ...job, id: '00000000-0000-4000-8000-000000000003' };
+    await fs.writeFile(jobFile(job), JSON.stringify(poisoned));
+    expect(await recoverPendingAnalysis(repoPath, job.id)).toBe('waiting');
+    expect(JSON.parse(await fs.readFile(jobFile(job), 'utf8'))).toEqual(poisoned);
+  });
+  it.each(['current', 'changed', 'changed-direct', 'superseded', 'live', 'missing'] as const)(
+    'recovers publication with %s evidence without disturbing another marker',
+    async (scenario) => {
+      const repoPath = await makeRepo();
+      await runGit(repoPath, ['init', '-q']);
+      await fs.writeFile(path.join(repoPath, 'sample.js'), 'export const x = 1;\n');
+      await runGit(repoPath, ['add', 'sample.js']);
+      await runGit(repoPath, [
+        '-c',
+        'user.name=Test',
+        '-c',
+        'user.email=test@example.invalid',
+        'commit',
+        '-qm',
+        'fixture',
+      ]);
+      const head = execFileSync('git', ['rev-parse', 'HEAD'], {
+        cwd: repoPath,
+        encoding: 'utf8',
+      }).trim();
+      const manifest = await computeSourceManifest(repoPath);
+      const digest = sourceManifestDigest(manifest);
+      const storage = path.join(repoPath, '.ontoindex');
+      const oldDir = path.join(storage, 'generations', 'old');
+      await fs.mkdir(oldDir, { recursive: true });
+      const { loadOntoIndexNativeModule } = await import('../../src/native/module.js');
+      const liveIdentity =
+        process.platform === 'darwin'
+          ? (await loadOntoIndexNativeModule()).processStartIdentity?.(process.pid)
+          : process.platform === 'linux'
+            ? (await fs.readFile(`/proc/${process.pid}/stat`, 'utf8'))
+                .split(') ')[1]
+                .split(/\s+/)[19]
+            : undefined;
+      const job = makeJob(repoPath, {
+        id: '00000000-0000-4000-8000-000000000002',
+        targetHead: head,
+        sourceIdentity: `commit:${head}`,
+        sourceManifestDigest: digest,
+        generationId: 'old',
+        publicationState: 'published',
+        runnerPid: scenario === 'live' ? process.pid : 2147483647,
+        runnerProcessStartIdentity: scenario === 'live' ? liveIdentity : 'old',
+      });
+      const receipt: AnalysisPublicationReceipt = {
+        version: 1 as const,
+        jobId: job.id,
+        repoPath,
+        targetHead: head,
+        optionsDigest: job.optionsDigest,
+        sourceIdentity: job.sourceIdentity,
+        sourceManifestDigest: digest,
+        generationId: 'old',
+        requestedCapabilities: GRAPH_ONLY,
+        analyzerContractVersion: SOURCE_MANIFEST_CONTRACT,
+        publishedAt: '2026-01-01T00:00:00.000Z',
+      };
+      if (scenario !== 'missing') await writeAnalysisPublicationReceipt(oldDir, receipt);
+      await writeJobFixture(job);
+      let activeDir = oldDir;
+      if (
+        scenario === 'changed' ||
+        scenario === 'changed-direct' ||
+        scenario === 'missing' ||
+        scenario === 'live'
+      )
+        await fs.writeFile(path.join(repoPath, 'sample.js'), 'export const x = 2;\n');
+      if (scenario === 'changed-direct') {
+        activeDir = path.join(storage, 'generations', 'direct');
+        await fs.mkdir(activeDir, { recursive: true });
+      }
+      if (scenario === 'superseded') {
+        activeDir = path.join(storage, 'generations', 'new');
+        await fs.mkdir(activeDir, { recursive: true });
+        const newer = makeJob(repoPath, {
+          id: '00000000-0000-4000-8000-000000000003',
+          targetHead: head,
+          sourceIdentity: `commit:${head}`,
+          sourceManifestDigest: digest,
+          generationId: 'new',
+          publicationState: 'published',
+          status: 'complete',
+          exitCode: 0,
+        });
+        await writeAnalysisPublicationReceipt(activeDir, {
+          ...receipt,
+          jobId: newer.id,
+          generationId: 'new',
+          publishedAt: '2026-01-02T00:00:00.000Z',
+        });
+        await fs.writeFile(
+          path.join(activeDir, 'meta.json'),
+          JSON.stringify({ generationId: 'new', lastCommit: head, sourceManifest: manifest }),
+        );
+        await fs.writeFile(jobFile(newer), JSON.stringify(newer));
+        await fs.writeFile(path.join(storage, 'analysis-jobs', 'active'), newer.id);
+      }
+      await fs.symlink(activeDir, path.join(storage, 'current'));
+      await registerPendingAnalysis(repoPath, job.id);
+      const result = await recoverPendingAnalysis(repoPath, job.id);
+      if (scenario === 'changed' || scenario === 'changed-direct' || scenario === 'superseded') {
+        expect(result).toBe('finished');
+        expect(JSON.parse(await fs.readFile(jobFile(job), 'utf8')).status).toBe('failed');
+        expect(await hasPendingAnalysis(job.id, repoPath)).toBe(false);
+        if (scenario === 'changed') {
+          await fs.writeFile(path.join(repoPath, 'sample.js'), 'export const x = 1;\n');
+          expect(await recoverPendingAnalysis(repoPath, job.id)).toBe('finished');
+          expect(JSON.parse(await fs.readFile(jobFile(job), 'utf8')).status).toBe('failed');
+        }
+        if (scenario === 'superseded')
+          expect(await fs.readFile(path.join(storage, 'analysis-jobs', 'active'), 'utf8')).toBe(
+            '00000000-0000-4000-8000-000000000003',
+          );
+      } else {
+        expect(result).toBe('waiting');
+        const persisted = JSON.parse(await fs.readFile(jobFile(job), 'utf8'));
+        expect(persisted.status).toBe('running');
+        if (scenario === 'missing') {
+          expect(persisted.publicationRecoveryAttempts).toBe(1);
+          expect(await recoverPendingAnalysis(repoPath, job.id)).toBe('waiting');
+          expect(
+            JSON.parse(await fs.readFile(jobFile(job), 'utf8')).publicationRecoveryAttempts,
+          ).toBe(1);
+          for (const expected of [2, 3, 3]) {
+            const retry = JSON.parse(await fs.readFile(jobFile(job), 'utf8'));
+            retry.publicationRecoveryNextAt = new Date(0).toISOString();
+            await fs.writeFile(jobFile(job), JSON.stringify(retry));
+            expect(await recoverPendingAnalysis(repoPath, job.id)).toBe('waiting');
+            const updated = JSON.parse(await fs.readFile(jobFile(job), 'utf8'));
+            expect(updated.publicationRecoveryAttempts).toBe(expected);
+            if (expected === 3)
+              expect(Date.parse(updated.publicationRecoveryNextAt) - Date.now()).toBeGreaterThan(
+                290_000,
+              );
+          }
+        }
+        await removePendingAnalysis(job.id);
+      }
+    },
+  );
   it('does not restart an explicitly cancelled job after its owner exits', async () => {
     const repoPath = await makeRepo();
     const job = makeJob(repoPath, {

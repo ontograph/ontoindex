@@ -156,4 +156,24 @@ describe('workspace vector fallback over the real MCP SDK', () => {
       }
     }, 120_000);
   }
+
+  it('keeps an unchanged exact-match symbol searchable when another file is dirty', async () => {
+    const response = await client.callTool({
+      name: 'search',
+      arguments: { action: 'semantic', repo: repoName, query: 'baseline' },
+    });
+    expect(response.isError).not.toBe(true);
+    const text = (response.content as Array<{ type: string; text?: string }>)
+      .filter((block) => block.type === 'text')
+      .map((block) => block.text ?? '')
+      .join('\n');
+    const result = JSON.parse(text.split('\n\n---\n')[0]) as {
+      definitions?: Array<{ name: string; filePath: string }>;
+    };
+    expect(result.definitions?.slice(0, 5)).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ name: 'baseline', filePath: 'src/base.ts' }),
+      ]),
+    );
+  }, 120_000);
 });

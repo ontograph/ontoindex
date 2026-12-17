@@ -16,6 +16,7 @@ import {
   type OverlaySnapshot,
 } from './backend-overlay.js';
 import { WorkspaceBuildError } from './workspace-build-supervisor.js';
+import { analysisMemoryLimit } from '../../core/analysis/analysis-memory.js';
 import {
   workspaceConfigurationIdentity,
   WorkspaceInputCaptureError,
@@ -187,6 +188,23 @@ export function workspacePreparationDeadlineMs(env = process.env): number {
 }
 
 export const WORKSPACE_PREPARATION_DEADLINE_MS = workspacePreparationDeadlineMs();
+// Retain the kernel lock until the process group is confirmed gone.
+const fencedAnalysisSlots = new Set<{ release(): void }>();
+function fenceAnalysisSlot(slot: { release(): void }, pid?: number): void {
+  fencedAnalysisSlots.add(slot);
+  if (!pid) return;
+  const timer = setInterval(() => {
+    try {
+      process.kill(-pid, 0);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ESRCH') return;
+      clearInterval(timer);
+      fencedAnalysisSlots.delete(slot);
+      slot.release();
+    }
+  }, 1000);
+  timer.unref();
+}
 
 function workspaceBuildTimeoutMs(env = process.env): number {
   const configured = Number(env.ONTOINDEX_WORKSPACE_BUILD_TIMEOUT_MS);
@@ -208,19 +226,16 @@ export function workspaceBuildChildEnv(
   };
 }
 
-export function workspaceBuildNodeOptions(nodeOptions = process.env.NODE_OPTIONS ?? ''): string {
-  let hasSufficientHeap = false;
-  const options = nodeOptions.replace(
-    /(^|\s)--max-old-space-size=(\d+)(?=\s|$)/g,
-    (flag, prefix, heap) => {
-      if (Number(heap) >= 8192) {
-        hasSufficientHeap = true;
-        return flag;
-      }
-      return prefix;
-    },
-  );
-  return hasSufficientHeap ? options : `${options.trimEnd()} --max-old-space-size=8192`.trimStart();
+export function workspaceBuildNodeOptions(
+  nodeOptions = process.env.NODE_OPTIONS ?? '',
+  platform = process.platform,
+): string {
+  if (/(?:^|\s)--max[-_]old[-_]space[-_]size(?:=|\s)/.test(nodeOptions)) return nodeOptions;
+  if (platform !== 'darwin')
+    return `${nodeOptions.trimEnd()} --max-old-space-size=8192`.trimStart();
+  const budget = analysisMemoryLimit(process.env.ONTOINDEX_ANALYSIS_MEMORY_MB, os.totalmem());
+  const heap = Math.max(256, Math.min(1536, Math.floor((budget / 1024 / 1024) * 0.4)));
+  return `${nodeOptions.trimEnd()} --max-old-space-size=${heap}`.trimStart();
 }
 
 export async function buildWorkspaceGraph(
@@ -235,7 +250,7 @@ export async function buildWorkspaceGraph(
     const { superviseWorkspaceBuild } = await import('./workspace-build-supervisor.js');
     const symbolsJson =
       build?.workspaceGraph === false ? JSON.stringify([...build.includePaths].sort()) : undefined;
-    await superviseWorkspaceBuild({
+    const options = {
       command: process.execPath,
       args: [
         child,
@@ -251,7 +266,92 @@ export async function buildWorkspaceGraph(
       signal,
       retryNativeCrash: true,
       timeoutMs: workspaceBuildTimeoutMs(),
-    });
+    };
+    if (process.platform !== 'darwin') {
+      await superviseWorkspaceBuild(options);
+      return;
+    }
+    // The direct CLI parent already owns and monitors the slot for this process tree.
+    if (Number(process.env.ONTOINDEX_DIRECT_ANALYSIS_PARENT) === process.ppid) {
+      await superviseWorkspaceBuild(options);
+      return;
+    }
+    const { tryAnalysisSlot } = await import('../../core/analysis/analysis-capacity.js');
+    const { monitorAnalysisMemory } =
+      await import('../../core/analysis/analysis-resource-monitor.js');
+    const { getGlobalDir } = await import('../../storage/repo-manager.js');
+    if (signal?.aborted)
+      throw new WorkspaceBuildError('cancelled', 'Workspace graph build was cancelled.');
+    const folder = path.join(getGlobalDir(), 'analysis-slots');
+    await fs.mkdir(folder, { recursive: true, mode: 0o700 });
+    const slot = await tryAnalysisSlot(folder, 1);
+    if (!slot) throw new Error('Analysis capacity is busy; retry workspace graph preparation.');
+    let safeToRelease = true;
+    let childPid: number | undefined;
+    try {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        childPid = undefined;
+        const controller = new AbortController();
+        const abort = () => controller.abort();
+        signal?.addEventListener('abort', abort, { once: true });
+        if (signal?.aborted) abort();
+        let exceeded = false;
+        let monitorError: unknown;
+        let stopMonitor: (() => void) | undefined;
+        try {
+          stopMonitor = monitorAnalysisMemory(
+            process.pid,
+            () => {
+              exceeded = true;
+              controller.abort();
+            },
+            (error) => {
+              monitorError = error;
+              controller.abort();
+            },
+          );
+          await superviseWorkspaceBuild({
+            ...options,
+            onSpawn: (pid) => {
+              childPid = pid;
+            },
+            signal: controller.signal,
+            env: {
+              ...options.env,
+              ...(attempt
+                ? {
+                    ONTOINDEX_MAX_WORKERS: '1',
+                    ONTOINDEX_LBUG_BUFFER_MB: '512',
+                    ONTOINDEX_EMBEDDING_DEVICE: 'cpu',
+                    ONTOINDEX_EMBED_SUB_BATCH: '1',
+                  }
+                : {}),
+            },
+          });
+          if (monitorError) throw monitorError;
+          if (exceeded)
+            throw new Error('Workspace graph build exceeded the analysis memory budget.');
+          return;
+        } catch (error) {
+          if (error instanceof Error && 'kind' in error && error.kind === 'unstoppable')
+            safeToRelease = false;
+          if (!safeToRelease || signal?.aborted) throw error;
+          if (monitorError) throw monitorError;
+          if (exceeded && attempt === 0) continue;
+          if (exceeded)
+            throw new Error('Workspace graph build exceeded the analysis memory budget.', {
+              cause: error,
+            });
+          throw error;
+        } finally {
+          stopMonitor?.();
+          signal?.removeEventListener('abort', abort);
+        }
+      }
+    } finally {
+      if (safeToRelease) slot.release();
+      else fenceAnalysisSlot(slot, childPid);
+    }
     return;
   }
   if (requireSupervised) {

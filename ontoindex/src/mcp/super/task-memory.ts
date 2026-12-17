@@ -340,8 +340,9 @@ async function fingerprint(root: string, value: unknown): Promise<Evidence | und
   const resolved = path.resolve(root, value);
   if (!resolved.startsWith(`${root}${path.sep}`)) return;
   try {
+    const realRoot = await fs.realpath(root);
     const real = await fs.realpath(resolved);
-    if (!real.startsWith(`${root}${path.sep}`)) return;
+    if (!real.startsWith(`${realRoot}${path.sep}`)) return;
     const stat = await fs.stat(real);
     if (!stat.isFile() || stat.size > MAX_FILE_BYTES) return;
     return {
@@ -362,15 +363,16 @@ async function safeBehaviorFile(
   if (path.isAbsolute(value) || !path.resolve(root, value).startsWith(`${root}${path.sep}`)) return;
   let handle: fs.FileHandle | undefined;
   try {
+    const realRoot = await fs.realpath(root);
     const real = await fs.realpath(path.resolve(root, value));
-    if (!real.startsWith(`${root}${path.sep}`)) return;
+    if (!real.startsWith(`${realRoot}${path.sep}`)) return;
     handle = await fs.open(real, constants.O_RDONLY | constants.O_NOFOLLOW);
     const stat = await handle.stat();
     const again = await fs.realpath(path.resolve(root, value));
     const current = await fs.stat(again);
     if (
       again !== real ||
-      !again.startsWith(`${root}${path.sep}`) ||
+      !again.startsWith(`${realRoot}${path.sep}`) ||
       stat.ino !== current.ino ||
       stat.dev !== current.dev ||
       !stat.isFile() ||

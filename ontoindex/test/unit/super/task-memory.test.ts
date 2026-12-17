@@ -22,6 +22,57 @@ afterEach(async () => {
 });
 
 describe('session task memory', () => {
+  it('accepts a symlinked root while rejecting paths escaping it', async () => {
+    const dir = await root();
+    const outside = await root();
+    const link = path.join(outside, 'project-link');
+    await fs.symlink(dir, link, 'dir');
+    await fs.symlink(path.join(outside, 'a.ts'), path.join(dir, 'escape.ts'));
+    const memory = new TaskMemory();
+    const sha256 = createHash('sha256').update('first').digest('hex');
+    await memory.delivered(
+      link,
+      'task',
+      { action: 'context', query: 'parcel queue' },
+      { files: [{ path: 'a.ts' }] },
+    );
+    for (const file of ['a.ts', 'escape.ts', '../a.ts']) {
+      await memory.delivered(
+        link,
+        'task',
+        { action: 'read', path: file, format: 'symbol', symbol: 'load' },
+        {
+          path: file,
+          format: 'symbol',
+          linesText: '1|first',
+          provenance: { readMode: 'workspace', sha256 },
+        },
+      );
+    }
+    expect(
+      memory.rankingHistory(link, 'task', 'parcel queue')?.reads.map((entry) => entry.path),
+    ).toEqual(['a.ts']);
+    await memory.delivered(
+      link,
+      'behavior',
+      { action: 'context', query: 'parcel queue' },
+      {
+        navigation: {
+          checks: ['a.ts', 'escape.ts', '../a.ts'].map((file) => ({
+            kind: 'scenario',
+            path: file,
+            line: 1,
+            text: 'first',
+          })),
+        },
+      },
+    );
+    expect((await memory.resume(link, 'behavior')).behaviorChecks).toMatchObject([
+      { path: 'a.ts', sourceStatus: 'present' },
+      { path: 'escape.ts', sourceStatus: 'unavailable' },
+      { path: '../a.ts', sourceStatus: 'unavailable' },
+    ]);
+  });
   it('keeps new accounting and checkpoint work disabled unless explicitly enabled', async () => {
     vi.stubEnv('ONTOINDEX_TASK_MEMORY_V2', 'true');
     vi.stubEnv('ONTOINDEX_USAGE_V2', 'true');

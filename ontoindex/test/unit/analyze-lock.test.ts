@@ -29,6 +29,28 @@ afterEach(async () => {
 });
 
 describe('analyze lock lifecycle', () => {
+  it.skipIf(process.platform !== 'darwin')(
+    'records and verifies the native macOS owner identity',
+    async () => {
+      const repo = await makeRepo();
+      const lock = await acquireAnalyzeLock(repo);
+      try {
+        const { loadOntoIndexNativeModule } = await import('../../src/native/module.js');
+        const native = await loadOntoIndexNativeModule();
+        const identity = native.processStartIdentity?.(process.pid);
+        expect(identity).toBeTruthy();
+        const record = JSON.parse(
+          await fs.readFile(path.join(repo, '.ontoindex', 'analyze.lock'), 'utf8'),
+        );
+        expect(record.processStartIdentity).toBe(identity);
+        const { readAnalyzeLock } = await import('../../src/core/runtime/runtime-health.js');
+        expect((await readAnalyzeLock(path.join(repo, '.ontoindex'), [])).state).toBe('active');
+        await expect(acquireAnalyzeLock(repo)).rejects.toThrow('already running');
+      } finally {
+        await lock.release();
+      }
+    },
+  );
   it.each(['fresh', 'recovered'])(
     'refuses a surviving workspace group after %s lock acquisition',
     async (state) => {

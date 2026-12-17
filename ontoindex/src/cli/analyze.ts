@@ -180,6 +180,15 @@ function isProcessAlive(pid: number): boolean | null {
 }
 
 async function readProcessStartIdentity(pid: number): Promise<string | null> {
+  if (process.platform === 'darwin') {
+    try {
+      const { loadOntoIndexNativeModule } = await import('../native/module.js');
+      const native = await loadOntoIndexNativeModule();
+      return native.processStartIdentity?.(pid) || null;
+    } catch {
+      return null;
+    }
+  }
   if (process.platform !== 'linux') return null;
   try {
     const stat = await fs.readFile(`/proc/${pid}/stat`, 'utf-8');

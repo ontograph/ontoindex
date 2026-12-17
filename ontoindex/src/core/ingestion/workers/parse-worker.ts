@@ -1352,7 +1352,7 @@ const processFileMatches = (state: FileProcessingState, result: ParseWorkerResul
   // Track start indices of definition nodes already processed by higher-priority captures
   // (e.g. @definition.function) to avoid duplicate nodes when @definition.const/@definition.variable
   // patterns overlap with the same source range.
-  const processedDefinitionNodes = new Set<number>();
+  const processedDefinitionNodes = new Set<string>();
   // Name identifiers already defined by a function/class/… pattern. The export and
   // bare declaration patterns capture different definition nodes for the same
   // name, so the start-index check above alone misses `export const f = () => …`.
@@ -1741,19 +1741,28 @@ const processFileMatches = (state: FileProcessingState, result: ParseWorkerResul
         : null;
     let nodeLabel = extractedClassSymbol?.type ?? defaultNodeLabel;
 
+    // JS/TS declarations can contain several names at the same definition position.
+    const definitionKey = definitionNode
+      ? `${definitionNode.startIndex}:${
+          language === SupportedLanguages.TypeScript || language === SupportedLanguages.JavaScript
+            ? (nameNode?.startIndex ?? '')
+            : ''
+        }`
+      : undefined;
     // Dedup: variable captures (Const/Static/Variable) may overlap with higher-priority
     // captures (e.g. `const fn = () => {}` matches both @definition.function and @definition.const).
     // Skip variable captures whose definition node was already processed.
     if (
       (nodeLabel === 'Const' || nodeLabel === 'Static' || nodeLabel === 'Variable') &&
       definitionNode &&
-      processedDefinitionNodes.has(definitionNode.startIndex)
+      definitionKey !== undefined &&
+      processedDefinitionNodes.has(definitionKey)
     ) {
       continue;
     }
     if (isShadowedVariableDefinition(nodeLabel, nameNode, nonVariableNameStarts)) continue;
-    if (definitionNode) {
-      processedDefinitionNodes.add(definitionNode.startIndex);
+    if (definitionKey !== undefined) {
+      processedDefinitionNodes.add(definitionKey);
     }
 
     // Synthesize name for constructors without explicit @name capture (e.g. Swift init)

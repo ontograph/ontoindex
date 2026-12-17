@@ -26,6 +26,7 @@ import {
   analysisPublicationReceiptPath,
   assertValidManagedAnalysisContext,
   isValidSourceIdentity,
+  readAnalysisPublicationReceipt,
   type AnalysisRequestedCapabilities,
   type ManagedAnalysisContext,
 } from './analysis-publication-receipt.js';
@@ -65,6 +66,8 @@ export interface AnalysisJobRecord {
   error?: string;
   cancellationRequestedAt?: string;
   recoveryCount?: number;
+  publicationRecoveryAttempts?: number;
+  publicationRecoveryNextAt?: string;
 }
 
 export interface SubmitAnalysisJobInput {
@@ -297,9 +300,29 @@ export async function recoverPendingAnalysis(
   id: string,
 ): Promise<'started' | 'waiting' | 'finished'> {
   const resolvedRepo = path.resolve(repoPath);
-  const snapshot = await readJobFile(jobPath(resolvedRepo, id)).catch(() => null);
+  let snapshot: AnalysisJobRecord | null;
+  try {
+    snapshot = await readJobFile(jobPath(resolvedRepo, id));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return 'waiting';
+    snapshot = null;
+  }
+  if (snapshot && (snapshot.id !== id || snapshot.repoPath !== resolvedRepo)) return 'waiting';
+  if (
+    snapshot?.publicationState &&
+    isTerminal(snapshot.status) &&
+    !(snapshot.status === 'failed' && snapshot.error === 'Analysis runner is no longer active.')
+  ) {
+    await removePendingAnalysis(id).catch(() => {});
+    return 'finished';
+  }
   let safelyReplayPublishing = false;
   if (snapshot?.publicationState && snapshot.status !== 'cancelled') {
+    if (
+      snapshot.publicationRecoveryNextAt &&
+      Date.parse(snapshot.publicationRecoveryNextAt) > Date.now()
+    )
+      return 'waiting';
     if (
       snapshot.runnerPid &&
       (await processOwnerState(snapshot.runnerPid, snapshot.runnerProcessStartIdentity)) !== 'stale'
@@ -359,21 +382,28 @@ export async function recoverPendingAnalysis(
         }
       }
       if (verified.disposition !== 'REFRESHED' || !verified.receipt) {
-        if (snapshot.publicationState !== 'publishing') return 'waiting';
+        if (await finishObsoletePublication(resolvedRepo, snapshot)) {
+          await removePendingAnalysis(id).catch(() => {});
+          return 'finished';
+        }
+        if (snapshot.publicationState !== 'publishing')
+          return deferPublicationRecovery(resolvedRepo, snapshot);
         const storage = getStoragePaths(resolvedRepo).storagePath;
         const generation = await resolveActiveIndexGeneration(storage);
         if (generation) {
           const generations = await fs.realpath(path.join(storage, 'generations'));
-          if (path.dirname(generation.generationPath) !== generations) return 'waiting';
+          if (path.dirname(generation.generationPath) !== generations)
+            return deferPublicationRecovery(resolvedRepo, snapshot);
         }
         const candidate = generation
           ? analysisPublicationReceiptPath(generation.generationPath, id)
           : path.join(storage, 'current');
         try {
           await fs.lstat(candidate);
-          return 'waiting';
+          return deferPublicationRecovery(resolvedRepo, snapshot);
         } catch (error) {
-          if ((error as NodeJS.ErrnoException).code !== 'ENOENT') return 'waiting';
+          if ((error as NodeJS.ErrnoException).code !== 'ENOENT')
+            return deferPublicationRecovery(resolvedRepo, snapshot);
           safelyReplayPublishing = true;
         }
       } else {
@@ -415,7 +445,7 @@ export async function recoverPendingAnalysis(
     } catch {
       /* Publication remains unconfirmed and must not be replayed blindly. */
     }
-    if (!safelyReplayPublishing) return 'waiting';
+    if (!safelyReplayPublishing) return deferPublicationRecovery(resolvedRepo, snapshot);
   }
   const outcome = await withActiveMutationLock(resolvedRepo, async () => {
     const file = jobPath(resolvedRepo, id);
@@ -550,6 +580,140 @@ export async function recoverPendingAnalysis(
     );
     return 'finished';
   }
+}
+
+/** Limit expensive uncertain checks across service restarts without claiming success or failure. */
+async function deferPublicationRecovery(
+  repoPath: string,
+  snapshot: AnalysisJobRecord,
+): Promise<'waiting'> {
+  await withActiveMutationLock(repoPath, async () => {
+    const current = await readJobFile(jobPath(repoPath, snapshot.id));
+    if (stableJson(current) !== stableJson(snapshot)) return;
+    const attempts = Math.min((current.publicationRecoveryAttempts ?? 0) + 1, 3);
+    const delay = [5_000, 30_000, 300_000][attempts - 1];
+    await writeJob({
+      ...current,
+      publicationRecoveryAttempts: attempts,
+      publicationRecoveryNextAt: new Date(Date.now() + delay).toISOString(),
+    });
+  });
+  return 'waiting';
+}
+
+/** Fail an obsolete result only when its receipt and current inputs prove it is no longer current. */
+async function finishObsoletePublication(
+  repoPath: string,
+  snapshot: AnalysisJobRecord,
+): Promise<boolean> {
+  const current = snapshot;
+  if (
+    current.repoPath !== repoPath ||
+    (isTerminal(current.status) &&
+      !(current.status === 'failed' && current.error === 'Analysis runner is no longer active.'))
+  )
+    return false;
+  const storage = getStoragePaths(repoPath).storagePath;
+  const lock = await readAnalyzeLock(storage, []);
+  if (lock.state === 'active' || lock.state === 'unknown') return false;
+  const active = await resolveActiveIndexGeneration(storage);
+  if (!active) return false;
+  const generationId = current.generationId ?? active.generationId;
+  if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(generationId)) return false;
+  const generationsPath = await fs.realpath(path.join(storage, 'generations'));
+  const generationPath = await fs.realpath(path.join(generationsPath, generationId));
+  if (path.dirname(generationPath) !== generationsPath) return false;
+  const receipt = await readAnalysisPublicationReceipt(generationPath, current.id);
+  if (
+    !receipt ||
+    receipt.repoPath !== repoPath ||
+    receipt.generationId !== generationId ||
+    receipt.targetHead !== current.targetHead ||
+    receipt.optionsDigest !== current.optionsDigest ||
+    receipt.sourceIdentity !== current.sourceIdentity ||
+    receipt.sourceManifestDigest !== current.sourceManifestDigest ||
+    !sameRequestedCapabilities(receipt.requestedCapabilities, current.requestedCapabilities)
+  )
+    return false;
+  const { stdout } = await promisify(execFile)('git', ['-C', repoPath, 'rev-parse', 'HEAD'], {
+    timeout: 10000,
+  });
+  const digest = sourceManifestDigest(await computeSourceManifest(repoPath));
+  const changed = stdout.trim() !== current.targetHead || digest !== current.sourceManifestDigest;
+  let superseded = false;
+  if (!changed && active.generationId !== generationId) {
+    const meta = await loadMeta(storage);
+    if (
+      meta?.generationId === active.generationId &&
+      meta.lastCommit === stdout.trim() &&
+      meta.sourceManifest &&
+      sourceManifestDigest(meta.sourceManifest) === digest
+    ) {
+      const entries = await fs.readdir(path.join(active.generationPath, 'analysis-receipts'));
+      for (const entry of entries) {
+        if (!/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.json$/.test(entry)) continue;
+        const other = await readAnalysisPublicationReceipt(
+          active.generationPath,
+          entry.slice(0, -5),
+        );
+        if (
+          !other ||
+          other.repoPath !== repoPath ||
+          other.generationId !== active.generationId ||
+          other.targetHead !== meta.lastCommit ||
+          other.sourceManifestDigest !== digest ||
+          Date.parse(other.publishedAt) <= Date.parse(receipt.publishedAt)
+        )
+          continue;
+        const job = await readJobFile(jobPath(repoPath, other.jobId)).catch(() => null);
+        if (
+          job?.status === 'complete' &&
+          job.exitCode === 0 &&
+          job.publicationState === 'published' &&
+          job.repoPath === repoPath &&
+          job.generationId === other.generationId &&
+          job.targetHead === other.targetHead &&
+          job.sourceIdentity === other.sourceIdentity &&
+          job.sourceManifestDigest === other.sourceManifestDigest &&
+          job.optionsDigest === other.optionsDigest &&
+          sameRequestedCapabilities(job.requestedCapabilities, other.requestedCapabilities)
+        ) {
+          superseded = true;
+          break;
+        }
+      }
+    }
+  }
+  if (!changed && !superseded) return false;
+  return withActiveMutationLock(repoPath, async () => {
+    const latest = await readJobFile(jobPath(repoPath, current.id));
+    if (stableJson(latest) !== stableJson(current)) return false;
+    if (
+      latest.runnerPid &&
+      (await processOwnerState(latest.runnerPid, latest.runnerProcessStartIdentity)) !== 'stale'
+    )
+      return false;
+    if (
+      latest.analyzerPid &&
+      (await processOwnerState(latest.analyzerPid, latest.analyzerProcessStartIdentity)) !== 'stale'
+    )
+      return false;
+    const latestLock = await readAnalyzeLock(storage, []);
+    if (latestLock.state === 'active' || latestLock.state === 'unknown') return false;
+    const finalActive = await resolveActiveIndexGeneration(storage);
+    if (finalActive?.generationId !== active.generationId) return false;
+    const marker = await readActiveSnapshotLocked(repoPath);
+    await writeJob({
+      ...latest,
+      status: 'failed',
+      completedAt: new Date().toISOString(),
+      error: superseded
+        ? 'Analysis publication was superseded.'
+        : 'Source changed after analysis publication.',
+    });
+    if (marker?.markerId === latest.id) await clearActiveLocked(repoPath, latest.id);
+    return true;
+  });
 }
 
 export async function failAnalysisJobLaunch(

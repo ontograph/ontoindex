@@ -32,11 +32,182 @@ import {
   WorkspaceBuildError,
 } from '../../src/mcp/local/workspace-build-supervisor.js';
 import * as workspaceBuildSupervisor from '../../src/mcp/local/workspace-build-supervisor.js';
+import * as capacity from '../../src/core/analysis/analysis-capacity.js';
+import * as resources from '../../src/core/analysis/analysis-resource-monitor.js';
 
 const { createWatchCommand } = vi.hoisted(() => ({ createWatchCommand: vi.fn() }));
 vi.mock('../../src/cli/watch.js', () => ({ createWatchCommand }));
 
 describe('workspace build child environment', () => {
+  it.skipIf(process.platform !== 'darwin')(
+    'does not start a build when shared capacity is occupied',
+    async () => {
+      const exists = vi.spyOn(syncFs, 'existsSync').mockReturnValue(true);
+      const slot = vi.spyOn(capacity, 'tryAnalysisSlot').mockResolvedValue(undefined);
+      const supervise = vi.spyOn(workspaceBuildSupervisor, 'superviseWorkspaceBuild');
+      try {
+        await expect(
+          buildWorkspaceGraph({
+            id: 'fixture',
+            repoPath: '/fixture',
+            storagePath: '/fixture/.ontoindex',
+          }),
+        ).rejects.toThrow('Analysis capacity is busy');
+        expect(supervise).not.toHaveBeenCalled();
+      } finally {
+        exists.mockRestore();
+        slot.mockRestore();
+        supervise.mockRestore();
+      }
+    },
+  );
+
+  it.skipIf(process.platform !== 'darwin')(
+    'stops and retries a memory-limited build before releasing its slot',
+    async () => {
+      const exists = vi.spyOn(syncFs, 'existsSync').mockReturnValue(true);
+      const release = vi.fn();
+      const slot = vi.spyOn(capacity, 'tryAnalysisSlot').mockResolvedValue({ release } as never);
+      let exceed: () => void = () => {};
+      const monitor = vi
+        .spyOn(resources, 'monitorAnalysisMemory')
+        .mockImplementation((_pid, onExceeded) => {
+          exceed = () => onExceeded(2, 1);
+          return () => {};
+        });
+      const supervise = vi
+        .spyOn(workspaceBuildSupervisor, 'superviseWorkspaceBuild')
+        .mockImplementationOnce(async ({ signal }) => {
+          exceed();
+          expect(signal?.aborted).toBe(true);
+          expect(release).not.toHaveBeenCalled();
+          throw new WorkspaceBuildError('cancelled', 'stopped');
+        })
+        .mockResolvedValueOnce(undefined);
+      try {
+        await buildWorkspaceGraph({
+          id: 'fixture',
+          repoPath: '/fixture',
+          storagePath: '/fixture/.ontoindex',
+        });
+        expect(supervise).toHaveBeenCalledTimes(2);
+        expect(supervise.mock.calls[1][0].env?.ONTOINDEX_MAX_WORKERS).toBe('1');
+        expect(release).toHaveBeenCalledOnce();
+      } finally {
+        exists.mockRestore();
+        slot.mockRestore();
+        monitor.mockRestore();
+        supervise.mockRestore();
+      }
+    },
+  );
+  it.skipIf(process.platform !== 'darwin')(
+    'releases the slot after an aborted build is stopped',
+    async () => {
+      const exists = vi.spyOn(syncFs, 'existsSync').mockReturnValue(true);
+      const release = vi.fn();
+      const slot = vi.spyOn(capacity, 'tryAnalysisSlot').mockResolvedValue({ release } as never);
+      const monitor = vi.spyOn(resources, 'monitorAnalysisMemory').mockReturnValue(() => {});
+      const controller = new AbortController();
+      const supervise = vi
+        .spyOn(workspaceBuildSupervisor, 'superviseWorkspaceBuild')
+        .mockImplementation(async ({ signal }) => {
+          controller.abort();
+          expect(signal?.aborted).toBe(true);
+          expect(release).not.toHaveBeenCalled();
+          throw new WorkspaceBuildError('cancelled', 'stopped');
+        });
+      try {
+        await expect(
+          buildWorkspaceGraph(
+            { id: 'fixture', repoPath: '/fixture', storagePath: '/fixture/.ontoindex' },
+            controller.signal,
+          ),
+        ).rejects.toMatchObject({ kind: 'cancelled' });
+        expect(supervise).toHaveBeenCalledOnce();
+        expect(release).toHaveBeenCalledOnce();
+      } finally {
+        exists.mockRestore();
+        slot.mockRestore();
+        monitor.mockRestore();
+        supervise.mockRestore();
+      }
+    },
+  );
+
+  it.skipIf(process.platform !== 'darwin')(
+    'retains the slot if the child cannot be stopped',
+    async () => {
+      const exists = vi.spyOn(syncFs, 'existsSync').mockReturnValue(true);
+      const release = vi.fn();
+      const slot = vi.spyOn(capacity, 'tryAnalysisSlot').mockResolvedValue({ release } as never);
+      const monitor = vi.spyOn(resources, 'monitorAnalysisMemory').mockReturnValue(() => {});
+      const supervise = vi
+        .spyOn(workspaceBuildSupervisor, 'superviseWorkspaceBuild')
+        .mockRejectedValue(new WorkspaceBuildError('unstoppable', 'not stopped'));
+      try {
+        await expect(
+          buildWorkspaceGraph({
+            id: 'fixture',
+            repoPath: '/fixture',
+            storagePath: '/fixture/.ontoindex',
+          }),
+        ).rejects.toMatchObject({ kind: 'unstoppable' });
+        expect(release).not.toHaveBeenCalled();
+      } finally {
+        exists.mockRestore();
+        slot.mockRestore();
+        monitor.mockRestore();
+        supervise.mockRestore();
+      }
+    },
+  );
+  it.skipIf(process.platform !== 'darwin')(
+    'releases a fenced slot once the child group is gone',
+    async () => {
+      const exists = vi.spyOn(syncFs, 'existsSync').mockReturnValue(true);
+      const release = vi.fn();
+      const slot = vi.spyOn(capacity, 'tryAnalysisSlot').mockResolvedValue({ release } as never);
+      const monitor = vi.spyOn(resources, 'monitorAnalysisMemory').mockReturnValue(() => {});
+      const kill = vi.spyOn(process, 'kill').mockImplementation(() => true);
+      const supervise = vi
+        .spyOn(workspaceBuildSupervisor, 'superviseWorkspaceBuild')
+        .mockImplementation(async ({ onSpawn }) => {
+          vi.useFakeTimers();
+          onSpawn?.(12345);
+          throw new WorkspaceBuildError('unstoppable', 'not stopped');
+        });
+      try {
+        await expect(
+          buildWorkspaceGraph({
+            id: 'fixture',
+            repoPath: '/fixture',
+            storagePath: '/fixture/.ontoindex',
+          }),
+        ).rejects.toMatchObject({ kind: 'unstoppable' });
+        vi.advanceTimersByTime(1000);
+        expect(kill).toHaveBeenCalledWith(-12345, 0);
+        expect(release).not.toHaveBeenCalled();
+        kill.mockImplementation(() => {
+          throw Object.assign(new Error('uncertain'), { code: 'EPERM' });
+        });
+        vi.advanceTimersByTime(1000);
+        expect(release).not.toHaveBeenCalled();
+        kill.mockImplementation(() => {
+          throw Object.assign(new Error('gone'), { code: 'ESRCH' });
+        });
+        vi.advanceTimersByTime(3000);
+        expect(release).toHaveBeenCalledOnce();
+      } finally {
+        vi.useRealTimers();
+        exists.mockRestore();
+        slot.mockRestore();
+        monitor.mockRestore();
+        supervise.mockRestore();
+        kill.mockRestore();
+      }
+    },
+  );
   it('budgets preparation after the configured build window', () => {
     expect(workspacePreparationDeadlineMs({})).toBe(180_000);
     expect(workspacePreparationDeadlineMs({ ONTOINDEX_WORKSPACE_BUILD_TIMEOUT_MS: '45000' })).toBe(
@@ -86,21 +257,37 @@ describe('workspace build child environment', () => {
   );
 
   it.each([
-    ['', '--max-old-space-size=8192'],
-    ['--max-old-space-size=1536', '--max-old-space-size=8192'],
+    ['--max-old-space-size=1536', '--max-old-space-size=1536'],
     ['--max-old-space-size=8192', '--max-old-space-size=8192'],
     ['--max-old-space-size=16384', '--max-old-space-size=16384'],
     [
       '--enable-source-maps --max-old-space-size=1536',
-      '--enable-source-maps --max-old-space-size=8192',
+      '--enable-source-maps --max-old-space-size=1536',
     ],
-    ['--enable-source-maps', '--enable-source-maps --max-old-space-size=8192'],
+    ['--max_old_space_size 512', '--max_old_space_size 512'],
     [
       '--max-old-space-size=16384 --enable-source-maps',
       '--max-old-space-size=16384 --enable-source-maps',
     ],
-  ])('gives workspace builds sufficient heap for %j', (input, expected) => {
+  ])('preserves configured workspace heap for %j', (input, expected) => {
     expect(workspaceBuildNodeOptions(input)).toBe(expected);
+  });
+
+  it('derives the default workspace heap from the analysis budget', () => {
+    vi.stubEnv('ONTOINDEX_ANALYSIS_MEMORY_MB', '512');
+    try {
+      expect(workspaceBuildNodeOptions('--enable-source-maps', 'darwin')).toBe(
+        '--enable-source-maps --max-old-space-size=256',
+      );
+      expect(workspaceBuildNodeOptions('--enable-source-maps', 'linux')).toBe(
+        '--enable-source-maps --max-old-space-size=8192',
+      );
+      expect(workspaceBuildNodeOptions('--max-old-space-size=512', 'linux')).toBe(
+        '--max-old-space-size=512',
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it.each(['', '3'])(
@@ -122,7 +309,7 @@ describe('workspace build child environment', () => {
           expect.objectContaining({
             env: {
               ...(workspaceBuildChildEnv() ?? {}),
-              NODE_OPTIONS: '--enable-source-maps --max-old-space-size=8192',
+              NODE_OPTIONS: '--enable-source-maps --max-old-space-size=1536',
             },
           }),
         );
