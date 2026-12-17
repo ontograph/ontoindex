@@ -957,7 +957,7 @@ export const runEmbeddingPipeline = async (
               ? adaptiveEmbeddingBatchSize(
                   allTexts.slice(si, si + embedSubBatch),
                   embedSubBatch,
-                  freemem(),
+                  Math.min(freemem(), process.availableMemory?.() ?? Infinity),
                 )
               : embedSubBatch;
           const subTexts = allTexts.slice(si, si + batchSize);

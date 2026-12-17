@@ -17,6 +17,7 @@ if (!process.env.ORT_LOG_LEVEL) {
 import { DEFAULT_EMBEDDING_CONFIG, type EmbeddingConfig, type ModelProgress } from './types.js';
 import { isHttpMode, getHttpDimensions, httpEmbed } from './http-client.js';
 import { isCudaAvailable } from './cuda-probe.js';
+import { selectEmbeddingDevice } from './device-selection.js';
 import { createRequire } from 'node:module';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -186,7 +187,7 @@ export const initEmbedder = async (
       : isCudaAvailable()
         ? 'cuda'
         : 'cpu';
-  const requestedDevice =
+  let requestedDevice =
     forceDevice ||
     (finalConfig.device === 'auto'
       ? configuredDevice && configuredDevice !== 'auto'
@@ -196,6 +197,20 @@ export const initEmbedder = async (
 
   initPromise = (async () => {
     try {
+      if (
+        !forceDevice &&
+        finalConfig.device === 'auto' &&
+        (!configuredDevice || configuredDevice === 'auto') &&
+        requestedDevice !== 'cpu'
+      ) {
+        requestedDevice = await selectEmbeddingDevice(
+          requestedDevice as 'cuda' | 'dml' | 'coreml',
+          finalConfig.modelId,
+          process.env.ONTOINDEX_EMBEDDING_REVISION ?? '',
+          finalConfig.dimensions,
+          process.env.HF_HOME ?? join(homedir(), '.cache', 'huggingface'),
+        );
+      }
       const { pipeline, env } = await loadTransformers();
       const createFeatureExtractionPipeline: FeatureExtractionPipelineFactory = pipeline;
 
